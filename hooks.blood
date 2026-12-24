@@ -9102,8 +9102,8 @@ priv fn mhk_resolve_gen_ore_state(
         return cached
     }
     let resolved: u32 = match marrow.Data.find_def_id(tbl, content.id_hash(MEK_NS, path)) {
-        .Some(id) => if id != 0u32 { id } else { mek_ore_block_state_id(matched_ore) },
-        .None => mek_ore_block_state_id(matched_ore),
+        .Some(id) => marrow.mod_block_state(id),
+        .None => marrow.mod_block_state(mek_ore_block_state_id(matched_ore)),
     }
     ore_cache[slot] = resolved
     resolved
@@ -9699,8 +9699,10 @@ pub fn on_chunk_gen() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.World
                 live.chunk_gen_clay_state = marrow.Data.find_def_id(tbl, content.id_hash("minecraft", "clay")) ?? 0u32
             }
             if live.chunk_gen_salt_state == 0u32 {
-                let found_salt: u32 = marrow.Data.find_def_id(tbl, content.id_hash(MEK_NS, "block_salt")) ?? 0u32
-                live.chunk_gen_salt_state = if found_salt != 0u32 { found_salt } else { BLK_ID_BLOCK_SALT }
+                live.chunk_gen_salt_state = match marrow.Data.find_def_id(tbl, content.id_hash(MEK_NS, "block_salt")) {
+                    .Some(id) => marrow.mod_block_state(id),
+                    .None => marrow.mod_block_state(BLK_ID_BLOCK_SALT),
+                }
             }
             let had_known: bool = live.chunk_gen_stone_state != 0u32
                 || live.chunk_gen_deepslate_state != 0u32
