@@ -627,6 +627,17 @@ pub struct MekUiState {
     pub player_inv_max_stacks: [i32; 36],
     /// Bounded cache of observed sub-64 `(item_hash, meta_id) -> max_stack` values from `WorldRead.player_item_details`.
     priv item_max_stacks: Map<u64, (u64, u32, i32)>,
+    /// Bitmask of vanilla player slots (`0..36`) and cursor slot (`bit 41`) whose `player_item_details`
+    /// may be stale after Mekanism wrote a different `(key, meta_id)`. Cleared at `on_server_tick` start.
+    priv stale_details_mask: u64,
+    /// Last host-observed or host-committed item keys aligned with UI indices `0..36`.
+    priv host_inv_keys: [u64; 36],
+    /// Last host-observed or host-committed `meta_id` values aligned with UI indices `0..36`.
+    priv host_inv_metas: [u32; 36],
+    /// Last host-committed cursor item key for `stale_details_mask` bit `41`.
+    priv host_carried_key: u64,
+    /// Last host-committed cursor `meta_id` for `stale_details_mask` bit `41`.
+    priv host_carried_meta: u32,
     /// Bitmask of `0..36` player inventory slots modified locally since the last host sync/write.
     pub player_inv_dirty_mask: u64,
     /// Carried or dropped stacks that could not fit back into the 36-slot player inventory on close.
@@ -753,6 +764,11 @@ pub fn MekUiState.new() -> MekUiState {
         player_inv_metas: [0u32; 36],
         player_inv_max_stacks: [0i32; 36],
         item_max_stacks: Map.new<u64, (u64, u32, i32)>(),
+        stale_details_mask: 0u64,
+        host_inv_keys: [0u64; 36],
+        host_inv_metas: [0u32; 36],
+        host_carried_key: 0u64,
+        host_carried_meta: 0u32,
         player_inv_dirty_mask: 0u64,
         pending_carried_overflow: Vec.new<storage.SlotStack>(),
         machine_side_config_open: false,
@@ -7158,6 +7174,7 @@ priv fn mmh_slot_stack_from_res(key_bits: u64, amount: i64) -> storage.SlotStack
 
 priv const MMH_ITEM_MAX_STACK_CACHE_CAP: u64 = 4_096u64
 priv const MMH_META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+priv const MMH_STALE_DETAILS_CARRIED_BIT: u64 = 1u64 << 41u64
 
 @overflow(wrap)
 priv fn mmh_item_max_stack_key(item_hash: u64, meta_id: u32) -> u64 {
@@ -7171,6 +7188,18 @@ priv fn mmh_record_item_max_stack(mut ui_st: MekUiState, item_hash: u64, meta_id
     let k: u64 = mmh_item_max_stack_key(item_hash, meta_id)
     if ui_st.item_max_stacks.contains(k) || ui_st.item_max_stacks.len() < MMH_ITEM_MAX_STACK_CACHE_CAP {
         ui_st.item_max_stacks.insert(k, (item_hash, meta_id, max_s))
+    }
+}
+
+priv fn mmh_remove_item_max_stack(mut ui_st: MekUiState, item_hash: u64, meta_id: u32) {
+    if item_hash == 0u64 {
+        return
+    }
+    let k: u64 = mmh_item_max_stack_key(item_hash, meta_id)
+    if ui_st.item_max_stacks.lookup(k) is .Some((eh, em, _)) {
+        if eh == item_hash && em == meta_id {
+            let _: Option<(u64, u32, i32)> = ui_st.item_max_stacks.remove(k)
+        }
     }
 }
 
@@ -8837,6 +8866,7 @@ priv fn mmh_resync_companion_pools_after_load(mut st: MekModState, from_mtlv: bo
     st.session_anchors.clear()
     st.ui.has_active_session = false
     st.ui.active_session_has_backing = false
+    st.ui.stale_details_mask = 0u64
     st.ui.machine_screen_override = .None
     st.ui.teleporter_portable = false
     st.ui.active_screen_ref = active_screen_ref(st)

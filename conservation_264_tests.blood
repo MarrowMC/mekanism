@@ -1047,3 +1047,533 @@ test "conservation_264_throw_drops_set_carried_order_max_stack_and_pickup_all" {
         on_shutdown()
     }
 }
+
+test "conservation_264_throw_drop_gated_on_host_commit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let iron_raw: u64 = content.id_hash(MC_NS, "iron_ingot")
+    let want_k: u64 = mhk_port_to_res_key(iron_raw, 17u32).bits
+    let flog = mcons_fault_new(10i32, false, true)
+    defer { let _ = std.sync.Shared.release_mutex<MconsFaultLog>(move flog) }
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        mcons_place(sim, pid, "enrichment_chamber", 1i32, 64i32, 0i32)
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(iron_raw), amount: 4i64, aux_val: 17u64 })
+        mcons_interact(sim, pid, 1i32, 64i32, 0i32)
+        let h_box: u64 = mhk_load_handle()
+
+        // 1. Q throw while set_player_slot fails: must NOT emit drop_item yet.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+                assert mek_apply_gui_sdk_action(mut live, mcons_slot_click_act(MHK_PLAYER_INV_SLOT_BASE + 27u16, 7u8, 0u8), pid)
+            }
+            assert live.state.ui.active_session.dropped_items.len() == 1u64
+            assert live.pending_item_drops.len() == 0u64
+            assert live.state.ui.player_inv_dirty_mask != 0u64
+            assert live.pending_player_inv_flush
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        assert std.sync.Shared.with_mutex<MconsFaultLog, u64>(flog, |mut l: MconsFaultLog| -> u64 { l.drops.len() }) == 0u64
+
+        // 2. on_world_save while set_player_slot still fails: still must NOT emit drop_item.
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            assert on_world_save()
+        }
+        assert std.sync.Shared.with_mutex<MconsFaultLog, u64>(flog, |mut l: MconsFaultLog| -> u64 { l.drops.len() }) == 0u64
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert value.state.ui.active_session.dropped_items.len() == 1u64
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+
+        // 3. on_world_save once set_player_slot succeeds: commits slot first, then emits drop once.
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            l.allow_set_slot = true
+            l.allow_set_carried = true
+            l.order.clear()
+        })
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            assert on_world_save()
+        }
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            assert l.drops.len() == 1u64
+            let (_, _, _, _, dk, da) = l.drops[0u64]
+            assert dk == want_k && da == 1i64
+            // Order: set_carried (1), set_player_slot (2), drop_item (3).
+            assert l.order.len() == 3u64 && l.order[0u64] == 1u8 && l.order[1u64] == 2u8 && l.order[2u64] == 3u8
+        })
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 3i64
+
+        // 4. Outside-click throw while set_carried fails: stays buffered until on_server_tick succeeds.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(base) = mhk_active_player_inv_base(live.state.ui) else { mhk_test_put_live(h_box, move live); assert false; return }
+            assert MekLiveState.apply_slot_click(mut live, pid, (base + 27u16).to_i32(), .PickupLeft, 0i32) is .Some(_)
+            std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+                l.allow_set_slot = true
+                l.allow_set_carried = false
+            })
+            provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+                assert MekLiveState.apply_slot_click(mut live, pid, -999i32, .PickupRight, 0i32) is .Some(_)
+            }
+            assert live.state.ui.active_session.dropped_items.len() == 1u64
+            assert live.pending_item_drops.len() == 0u64
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        assert std.sync.Shared.with_mutex<MconsFaultLog, u64>(flog, |mut l: MconsFaultLog| -> u64 { l.drops.len() }) == 1u64
+
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            l.allow_set_carried = true
+        })
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            let _: u64 = on_server_tick()
+        }
+        assert std.sync.Shared.with_mutex<MconsFaultLog, u64>(flog, |mut l: MconsFaultLog| -> u64 { l.drops.len() }) == 2u64
+
+        // 5. Uncommitted throw followed by close_screen refunds back to player inventory (total 2 left).
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+                l.allow_set_carried = false
+            })
+            provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+                assert MekLiveState.apply_slot_click(mut live, pid, -999i32, .PickupLeft, 0i32) is .Some(_)
+            }
+            assert live.state.ui.active_session.dropped_items.len() == 1u64
+            mhk_close_active_screen(mut live)
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        assert std.sync.Shared.with_mutex<MconsFaultLog, u64>(flog, |mut l: MconsFaultLog| -> u64 { l.drops.len() }) == 2u64
+        assert mcons_count_player_item(pid, iron_raw, 17u32) == 2i64
+        on_shutdown()
+    }
+}
+
+test "conservation_264_world_save_port_reclaim_and_world_load_clears_drops" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let iron_raw: u64 = content.id_hash(MC_NS, "iron_ingot")
+    let iron_k: resource.ResourceKey = recipe_item_key(MC_NS, "iron_ingot")
+    let pkey: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 0i32, world_pool.FACE_UP, marrow.PORT_DOMAIN_ITEM)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        mcons_place(sim, pid, "enrichment_chamber", 1i32, 64i32, 0i32)
+        mcons_interact(sim, pid, 1i32, 64i32, 0i32)
+        let h_box: u64 = mhk_load_handle()
+
+        // 1. Two consecutive on_world_save() calls must NOT overwrite reclaimed PortBus items.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert storage.SlotStack.is_empty(storage.ContainerSession.get_slot(live.state.ui.active_session, 0u16))
+            mhk_buf_list_push(mut live.port_saved_bufs, pkey, iron_raw, 0u32, 6i64)
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        assert on_world_save()
+        assert on_world_save()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert resource.Inventory.get(value.state.machines.input_inv[0u64], 0u64).amount == 6i64
+            assert storage.ContainerSession.get_slot(value.state.ui.active_session, 0u16).count == 6i32
+            // Stage 4 more for on_block_interact Configurator drain (non-dismantling, screen stays open).
+            let live: MekLiveState = move value
+            live.state.player_configurator.mode = .Rotate
+            mhk_buf_list_push(mut live.port_saved_bufs, pkey, iron_raw, 0u32, 4i64)
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        let cev: marrow.EventContext = marrow.event_context_empty()
+        cev.hook_id = 22u16; cev.player_id = pid; cev.x = 1i32; cev.y = 64i32; cev.z = 0i32
+        cev.face = world_pool.FACE_NORTH
+        cev.item_hash = content.id_hash(MEK_NS, "configurator")
+        marrow.sim_set_event_context(sim, cev)
+        on_block_interact()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert value.state.ui.has_active_session
+            assert resource.Inventory.get(value.state.machines.input_inv[0u64], 0u64).amount == 10i64
+            assert storage.ContainerSession.get_slot(value.state.ui.active_session, 0u16).count == 10i32
+            // Stage 3 more for on_item_action CardboardBox drain (empty hand, wrap rejected, screen stays open).
+            let live: MekLiveState = move value
+            mhk_buf_list_push(mut live.port_saved_bufs, pkey, iron_raw, 0u32, 3i64)
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        let wev: marrow.EventContext = marrow.event_context_empty()
+        wev.hook_id = 35u16; wev.player_id = pid; wev.x = 1i32; wev.y = 64i32; wev.z = 0i32
+        wev.item_hash = content.id_hash(MEK_NS, "cardboard_box")
+        marrow.sim_set_event_context(sim, wev)
+        on_item_action()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert value.state.ui.has_active_session
+            assert resource.Inventory.get(value.state.machines.input_inv[0u64], 0u64).amount == 13i64
+            assert storage.ContainerSession.get_slot(value.state.ui.active_session, 0u16).count == 13i32
+            // 2. on_world_load clears pending_item_drops on .Loaded.
+            let live: MekLiveState = move value
+            live.pending_item_drops.push(MhkPendingItemDrop { dim: 0i32, x: 1.5f64, y: 64.5f64, z: 0.5f64, key: iron_k, count: 5i64 })
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        assert on_world_load()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert value.pending_item_drops.len() == 0u64
+            // Saved blob from the second on_world_save() kept the 6 reclaimed items.
+            assert resource.Inventory.get(value.state.machines.input_inv[0u64], 0u64).amount == 6i64
+            // Also verify .Absent clears pending_item_drops.
+            let live: MekLiveState = move value
+            live.pending_item_drops.push(MhkPendingItemDrop { dim: 0i32, x: 1.5f64, y: 64.5f64, z: 0.5f64, key: iron_k, count: 2i64 })
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        mhk_clear_blob(save.world_save_schema_hash(MEK_NS))
+        assert !on_world_load()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert value.pending_item_drops.len() == 0u64
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+        on_shutdown()
+    }
+}
+
+test "conservation_264_max_stack_cache_no_stale_mid1_poisoning" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let pick_raw: u64 = content.id_hash(MC_NS, "diamond_pickaxe")
+    let cobble_raw: u64 = content.id_hash(MC_NS, "cobblestone")
+    let gold_raw: u64 = content.id_hash(MC_NS, "gold_ingot")
+    let pearl_raw: u64 = content.id_hash(MC_NS, "ender_pearl")
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        mcons_place(sim, pid, "enrichment_chamber", 1i32, 64i32, 0i32)
+
+        // Slot 0: pickaxe (max 1). Slot 1: 1 cobble (max 64). Slot 2: 5 gold with bogus MID1 max 1 (< amount 5).
+        // Slot 3: 4 ender pearls (max 16).
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(pick_raw), amount: 1i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 1u16, marrow.StackHandle { key: resource.key_from_bits(cobble_raw), amount: 1i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 2u16, marrow.StackHandle { key: resource.key_from_bits(gold_raw), amount: 5i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 3u16, marrow.StackHandle { key: resource.key_from_bits(pearl_raw), amount: 4i64, aux_val: 0u64 })
+        mcons_sim_set_max_stack(sim, pid, 0u16, 1u32)
+        mcons_sim_set_max_stack(sim, pid, 1u16, 64u32)
+        mcons_sim_set_max_stack(sim, pid, 2u16, 1u32)
+        mcons_sim_set_max_stack(sim, pid, 3u16, 16u32)
+
+        mcons_interact(sim, pid, 1i32, 64i32, 0i32)
+        let h_box: u64 = mhk_load_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            // 1. raw_max (1) < sh.amount (5) rejected: gold not poisoned.
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, gold_raw, 0u32).is_none()
+            assert live.state.ui.player_inv_max_stacks[29u64] == 64i32
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, pick_raw, 0u32) == .Some(1i32)
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, pearl_raw, 0u32) == .Some(16i32)
+
+            // 2. Pick up 1 cobble (slot 1) and swap into slot 0 (pickaxe); MID1 on slot 0 still says max 1!
+            //    Also put stale MID1 max 1 on cursor slot 41 before swapping.
+            mcons_sim_set_max_stack(sim, pid, 41u16, 1u32)
+            assert mek_apply_gui_sdk_action(mut live, mcons_slot_click_act(MHK_PLAYER_INV_SLOT_BASE + 28u16, 1u8, 0u8), pid)
+            assert (live.state.ui.stale_details_mask & MMH_STALE_DETAILS_CARRIED_BIT) != 0u64
+            let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid)
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, cobble_raw, 0u32).is_none()
+            assert live.state.ui.active_session.carried.max_stack == 64i32
+
+            assert mek_apply_gui_sdk_action(mut live, mcons_slot_click_act(MHK_PLAYER_INV_SLOT_BASE + 27u16, 1u8, 0u8), pid)
+            assert (live.state.ui.stale_details_mask & (1u64 << 0u64)) != 0u64
+            // Put pickaxe into slot 1 (whose stale MID1 still says max 64!).
+            assert mek_apply_gui_sdk_action(mut live, mcons_slot_click_act(MHK_PLAYER_INV_SLOT_BASE + 28u16, 1u8, 0u8), pid)
+            assert (live.state.ui.stale_details_mask & (1u64 << 1u64)) != 0u64
+            let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid)
+            // Neither cobble (in slot 0) nor pickaxe (in slot 1) is poisoned/evicted while stale.
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, cobble_raw, 0u32).is_none()
+            assert live.state.ui.player_inv_max_stacks[27u64] == 64i32
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, pick_raw, 0u32) == .Some(1i32)
+            assert live.state.ui.player_inv_max_stacks[28u64] == 1i32
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        // 3. on_server_tick clears stale_details_mask before draining pending_gui_actions.
+        let _: u64 = on_server_tick()
+        // Host updates MID1: slot 0 = 64, slot 1 = 1, slot 3 = 0 (absent -> still uses cache 16).
+        mcons_sim_set_max_stack(sim, pid, 0u16, 64u32)
+        mcons_sim_set_max_stack(sim, pid, 1u16, 1u32)
+        mcons_sim_set_max_stack(sim, pid, 3u16, 0u32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.ui.stale_details_mask == 0u64
+            // Seed a stale cached sub-64 entry for cobble; non-stale raw_max == 64 must remove it.
+            mmh_record_item_max_stack(mut live.state.ui, cobble_raw, 0u32, 1i32)
+            // Non-stale cursor slot 41 with max_stack (1) < carried.count (5) must be rejected.
+            live.state.ui.active_session.carried = storage.SlotStack.new(gold_raw, 5i32, 64i32, 0u32)
+            mcons_sim_set_max_stack(sim, pid, 41u16, 1u32)
+            let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid)
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, cobble_raw, 0u32).is_none()
+            assert live.state.ui.player_inv_max_stacks[27u64] == 64i32
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, pearl_raw, 0u32) == .Some(16i32)
+            assert live.state.ui.player_inv_max_stacks[30u64] == 16i32
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, gold_raw, 0u32).is_none()
+            assert live.state.ui.active_session.carried.max_stack == 64i32
+            // Non-stale cursor slot 41 with max_stack == 64 evicts cached sub-64 entry.
+            mmh_record_item_max_stack(mut live.state.ui, gold_raw, 0u32, 16i32)
+            mcons_sim_set_max_stack(sim, pid, 41u16, 64u32)
+            let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid)
+            assert mmh_lookup_item_max_stack(live.state.ui.item_max_stacks, gold_raw, 0u32).is_none()
+            live.state.ui.active_session.carried = storage.SlotStack.empty()
+
+            // 4. Same-(key, meta) count-only write does NOT set stale_details_mask.
+            live.state.ui.player_inv_amounts[30u64] = 3i64
+            live.state.ui.player_inv_dirty_mask = 1u64 << 30u64
+            assert mhk_write_dirty_player_slots(mut live.state, pid) == 1u32
+            assert (live.state.ui.stale_details_mask & (1u64 << 3u64)) == 0u64
+
+            // 5. Action queued in pending_gui_actions sets stale bit that survives the same tick.
+            live.pending_gui_actions.push((mcons_slot_click_act(MHK_PLAYER_INV_SLOT_BASE + 27u16, 1u8, 0u8), pid))
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert (value.state.ui.stale_details_mask & (1u64 << 0u64)) != 0u64
+            assert (value.state.ui.stale_details_mask & MMH_STALE_DETAILS_CARRIED_BIT) != 0u64
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+        on_shutdown()
+    }
+}
+
+test "conservation_264_player_leave_partial_slot_fail_and_no_screen" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let p1: u32 = 15u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, p1, 0i32, marrow.Vec3d { x: 4.5f64, y: 70.0f64, z: -3.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let iron_raw: u64 = content.id_hash(MC_NS, "iron_ingot")
+    let gold_raw: u64 = content.id_hash(MC_NS, "gold_ingot")
+    let flog = mcons_fault_new(0i32, true, true)
+    defer { let _ = std.sync.Shared.release_mutex<MconsFaultLog>(move flog) }
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        let lev: marrow.EventContext = marrow.event_context_empty()
+        lev.hook_id = 12u16
+        lev.player_id = p1
+
+        // 1. No screen open and nothing pending: clean no-op (no close_screen or writes).
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            live.state.ui.active_player_id = p1.to_u64()
+            live.local_entity_id = 0u64
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        marrow.sim_set_event_context(sim, lev)
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            on_player_leave()
+        }
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            assert l.close_calls == 0u32 && l.carried_calls == 0u32 && l.slot_calls == 0u32
+        })
+
+        // 2. No screen open, pending_player_inv_flush == true with pid == 0 and local_entity_id == 0:
+        //    must bind flush_pid = p1 and clear p1's cursor without calling close_screen.
+        assert marrow.WorldWrite.set_carried(p1, marrow.StackHandle { key: resource.key_from_bits(iron_raw), amount: 2i64, aux_val: 0u64 })
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            live.pending_player_inv_flush = true
+            live.pending_player_inv_pid = 0u32
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        marrow.sim_set_event_context(sim, lev)
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            on_player_leave()
+        }
+        assert marrow.stack_handle_is_empty(mgp264_player_carried(sim, p1))
+        assert std.sync.Shared.with_mutex<MconsFaultLog, u32>(flog, |mut l: MconsFaultLog| -> u32 { l.close_calls }) == 0u32
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert !value.pending_player_inv_flush && value.pending_player_inv_pid == 0u32
+            // 3. set_carried fails: overflow must NOT be pinned into pending_item_drops.
+            let live: MekLiveState = move value
+            live.state.ui.player_inv_keys[0u64] = iron_raw
+            live.state.ui.player_inv_amounts[0u64] = 3i64
+            live.state.ui.player_inv_dirty_mask = 1u64
+            live.state.ui.pending_carried_overflow.push(storage.SlotStack.new(gold_raw, 7i32, 64i32, 12u32))
+            live.pending_player_inv_flush = true
+            live.pending_player_inv_pid = 0u32
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            l.drop_budget = 0i32
+            l.allow_set_slot = false
+            l.allow_set_carried = false
+        })
+        marrow.sim_set_event_context(sim, lev)
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            on_player_leave()
+        }
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert value.state.ui.pending_carried_overflow.len() == 1u64
+            assert value.pending_item_drops.len() == 0u64
+            assert value.pending_player_inv_flush && value.pending_player_inv_pid == p1
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+
+        // 4. set_carried succeeds, set_player_slot fails, drop_item returns ENTITY_NULL:
+        //    overflow IS pinned to p1's last pos AND pending_player_inv_pid stays p1.
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            l.drop_budget = 0i32
+            l.allow_set_slot = false
+            l.allow_set_carried = true
+        })
+        marrow.sim_set_event_context(sim, lev)
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            on_player_leave()
+        }
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert value.state.ui.pending_carried_overflow.len() == 0u64
+            assert value.pending_item_drops.len() == 1u64
+            let pd: MhkPendingItemDrop = value.pending_item_drops[0u64]
+            assert pd.x == 4.5f64 && pd.y == 70.0f64 && pd.z == -3.5f64
+            assert pd.key.bits == mhk_port_to_res_key(gold_raw, 12u32).bits && pd.count == 7i64
+            assert value.state.ui.player_inv_dirty_mask == 1u64
+            assert value.pending_player_inv_flush
+            assert value.pending_player_inv_pid == p1
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+        on_shutdown()
+    }
+}
+
+test "conservation_264_cardboard_box_fails_closed_on_dirty_held_slot" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let p1: u32 = 1u32
+    let p2: u32 = 2u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, p1, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    let _: ai.EntityId = marrow.sim_add_player(sim, p2, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let cb_raw: u64 = content.id_hash(MEK_NS, "cardboard_box")
+    marrow.sim_register_def(sim, content.TBL_BLOCK.to_u8(), cb_raw, 42u32)
+    // allow_set_slot = true, allow_set_carried = false so pre-flush leaves dirty_mask set
+    // while a buggy consume call would succeed and get overwritten on the next flush.
+    let flog = mcons_fault_new(10i32, true, false)
+    defer { let _ = std.sync.Shared.release_mutex<MconsFaultLog>(move flog) }
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        mcons_place(sim, p1, "crusher", 1i32, 64i32, 0i32)
+        mcons_place(sim, p1, "crusher", 2i32, 64i32, 0i32)
+        assert marrow.WorldWrite.set_player_slot(p1, 0u16, marrow.StackHandle { key: resource.key_from_bits(cb_raw), amount: 1i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(p2, 0u16, marrow.StackHandle { key: resource.key_from_bits(cb_raw), amount: 1i64, aux_val: 0u64 })
+        let h_box: u64 = mhk_load_handle()
+
+        // Mark p1's hotbar slot 0 (UI index 27) dirty.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            live.state.ui.player_inv_keys[27u64] = cb_raw
+            live.state.ui.player_inv_amounts[27u64] = 1i64
+            live.state.ui.player_inv_dirty_mask = 1u64 << 27u64
+            live.pending_player_inv_flush = true
+            live.pending_player_inv_pid = p1
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        // 1. p1 Survival wrap (both on_item_action and on_block_interact) must fail closed.
+        let wev: marrow.EventContext = marrow.event_context_empty()
+        wev.hook_id = 35u16; wev.player_id = p1; wev.x = 1i32; wev.y = 64i32; wev.z = 0i32
+        wev.item_hash = cb_raw
+        marrow.sim_set_event_context(sim, wev)
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            on_item_action()
+            wev.hook_id = 22u16
+            marrow.sim_set_event_context(sim, wev)
+            on_block_interact()
+        }
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            assert l.slot_calls == 0u32 && l.block_sets == 0u32
+        })
+        assert marrow.WorldRead.player_slot_get(p1, 0u16).amount == 1i64
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert find_block_at(value.state, 0i32, 1i32, 64i32, 0i32) is .Some((.Machine, _))
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+
+        // 2. p2 is NOT blocked by p1's dirty slot 0.
+        let wev2: marrow.EventContext = wev
+        wev2.hook_id = 35u16; wev2.player_id = p2; wev2.x = 2i32
+        marrow.sim_set_event_context(sim, wev2)
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            on_item_action()
+        }
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(p2, 0u16))
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert find_block_at(value.state, 0i32, 2i32, 64i32, 0i32) is .Some((.CardboardBox, _))
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+
+        // 3. Break p2's wrapped box (allowing p1's flush to clear), then test dirty held slot on unwrap.
+        let d0: u64 = mgp264_drops_len(sim)
+        mcons_break(sim, p2, 2i32, 64i32, 0i32)
+        assert mgp264_drops_len(sim) > d0
+        let cb_mid: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+            resource.key_meta_hash(s.dropped_items[d0].stack.key)
+        })
+        assert cb_mid != 0u32
+        assert marrow.WorldWrite.set_player_slot(p1, 0u16, marrow.StackHandle { key: resource.key_from_bits(cb_raw), amount: 1i64, aux_val: cb_mid.to_u64() })
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            live.state.ui.player_inv_keys[27u64] = cb_raw
+            live.state.ui.player_inv_amounts[27u64] = 1i64
+            live.state.ui.player_inv_metas[27u64] = cb_mid
+            live.state.ui.player_inv_dirty_mask = 1u64 << 27u64
+            live.pending_player_inv_flush = true
+            live.pending_player_inv_pid = p1
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            l.slot_calls = 0u32
+            l.block_sets = 0u32
+        })
+        let uev: marrow.EventContext = marrow.event_context_empty()
+        uev.hook_id = 22u16; uev.player_id = p1; uev.x = 3i32; uev.y = 64i32; uev.z = 0i32
+        uev.flags = MHK_EV_FLAG_SNEAK
+        uev.item_hash = cb_raw
+        uev.meta_id = cb_mid
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            marrow.sim_set_event_context(sim, uev)
+            on_block_interact()
+            uev.hook_id = 35u16
+            marrow.sim_set_event_context(sim, uev)
+            on_item_action()
+        }
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            assert l.slot_calls == 0u32 && l.block_sets == 0u32
+        })
+        assert marrow.WorldRead.player_slot_get(p1, 0u16).amount == 1i64
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert find_block_at(value.state, 0i32, 3i32, 64i32, 0i32).is_none()
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+
+        // 4. Once set_carried succeeds, pre-flush clears dirty slot 0 and unwrap succeeds (via on_item_action).
+        uev.hook_id = 35u16
+        marrow.sim_set_event_context(sim, uev)
+        on_item_action()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(p1, 0u16))
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert find_block_at(value.state, 0i32, 3i32, 64i32, 0i32) is .Some((.Machine, _))
+            assert value.state.ui.player_inv_dirty_mask == 0u64
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+        on_shutdown()
+    }
+}
