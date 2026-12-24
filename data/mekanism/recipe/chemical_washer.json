@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "B": "mekanism:basic_fluid_tank",
+    "C": "#c:circuits/ultimate",
+    "I": "#c:ingots/refined_obsidian",
+    "T": "mekanism:basic_chemical_tank",
+    "X": "mekanism:steel_casing"
+  },
+  "pattern": [
+    "IBI",
+    "CXC",
+    "ITI"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:chemical_washer"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "A": "#mekanism:alloys/reinforced",
+    "C": "#c:circuits/elite",
+    "P": "mekanism:advanced_bin",
+    "_": "#mekanism:stone_crafting_materials"
+  },
+  "pattern": [
+    "_C_",
+    "APA",
+    "___"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:elite_bin"
+  }
+}

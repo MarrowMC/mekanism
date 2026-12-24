@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "#": "mekanism:teleportation_core",
+    "I": "#c:pellets/plutonium",
+    "P": "mekanism:qio_drive_base"
+  },
+  "pattern": [
+    "IPI",
+    "P#P",
+    "IPI"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:qio_drive_hyper_dense"
+  }
+}

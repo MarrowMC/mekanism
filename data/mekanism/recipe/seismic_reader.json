@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "#": "#c:gems/lapis",
+    "E": "mekanism:energy_tablet",
+    "S": "#c:ingots/steel"
+  },
+  "pattern": [
+    "S#S",
+    "SES",
+    "SSS"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:seismic_reader"
+  }
+}

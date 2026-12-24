@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "#": "minecraft:polished_blackstone_pressure_plate",
+    "E": "mekanism:energy_tablet",
+    "S": "#c:ingots/steel"
+  },
+  "pattern": [
+    "###",
+    "SES"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:chargepad"
+  }
+}

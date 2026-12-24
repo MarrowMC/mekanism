@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "C": "#c:circuits/basic",
+    "E": "mekanism:energy_tablet",
+    "T": "mekanism:teleportation_core"
+  },
+  "pattern": [
+    " E ",
+    "CTC",
+    " E "
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:portable_teleporter"
+  }
+}

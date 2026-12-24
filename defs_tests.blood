@@ -636,7 +636,15 @@ test "mekanism_defs_core_machines_metadata_and_every_block_loot" {
         assert false
         return
     }
-    assert tab_main.icon_item_id != 0u32 && tab_gen.icon_item_id != 0u32
+    let .Some(enr_icon_idx) = content.find_index(pack, content.TBL_ITEM, content.id_hash(MEK_NS, "enrichment_chamber")) else {
+        assert false
+        return
+    }
+    let .Some(hg_icon_idx) = content.find_index(pack, content.TBL_ITEM, content.id_hash(MEKGEN_NS, "heat_generator")) else {
+        assert false
+        return
+    }
+    assert tab_main.icon_item_id == enr_icon_idx && tab_gen.icon_item_id == hg_icon_idx
     assert content.find_state_prop(pack, content.id_hash(MEK_NS, "facing")).is_some()
     assert content.find_state_prop(pack, content.id_hash(MEK_NS, "active")).is_some()
     let .Some(tier_prop) = content.find_state_prop(pack, content.id_hash(MEK_NS, "tier")) else {
@@ -868,4 +876,204 @@ test "mekanism_defs_mbsp_state_props_and_fluid_tints" {
     assert tier_led_rgba(.Elite) == 0x55FFFFFFu32
     assert tier_led_rgba(.Ultimate) == 0xFF55FFFFu32
     assert tier_led_rgba(.Creative) == 0xFFAA00FFu32
+}
+
+priv fn md_t_assert_creative_tabs_in_pack(
+    raw: [u8],
+    want_main_count: u32,
+    want_gen_count: u32,
+    want_hidden_bounding: bool,
+    allow_other_ns: bool,
+) {
+    let main_hash: u64 = content.id_hash(MEK_NS, MEK_TAB_MAIN_PATH)
+    let gen_hash: u64 = content.id_hash(MEKGEN_NS, MEK_TAB_GENERATORS_PATH)
+    let .Some(main_tab_idx) = content.find_index(raw, content.TBL_CREATIVE_TAB, main_hash) else {
+        assert false
+        return
+    }
+    let .Some(gen_tab_idx) = content.find_index(raw, content.TBL_CREATIVE_TAB, gen_hash) else {
+        assert false
+        return
+    }
+    assert main_tab_idx != gen_tab_idx
+
+    let .Some(tab_main) = content.creative_tab_at(raw, main_tab_idx) else {
+        assert false
+        return
+    }
+    let .Some(tab_gen) = content.creative_tab_at(raw, gen_tab_idx) else {
+        assert false
+        return
+    }
+    assert md_t_str_eq(content.read_str(raw, tab_main.title_off, tab_main.title_len), "constants.mekanism.mod_name")
+    assert md_t_str_eq(content.read_str(raw, tab_gen.title_off, tab_gen.title_len), "constants.mekanismgenerators.mod_name")
+
+    // Verify both tab icons resolve to their exact sorted TBL_ITEM entries.
+    let .Some(enr_idx) = content.find_index(raw, content.TBL_ITEM, content.id_hash(MEK_NS, "enrichment_chamber")) else {
+        assert false
+        return
+    }
+    let .Some(hg_idx) = content.find_index(raw, content.TBL_ITEM, content.id_hash(MEKGEN_NS, "heat_generator")) else {
+        assert false
+        return
+    }
+    assert tab_main.icon_item_id != content.CREATIVE_TAB_ICON_NONE
+    assert tab_gen.icon_item_id != content.CREATIVE_TAB_ICON_NONE
+    assert tab_main.icon_item_id == enr_idx
+    assert tab_gen.icon_item_id == hg_idx
+    let .Some(enr_item) = content.item_at(raw, tab_main.icon_item_id) else {
+        assert false
+        return
+    }
+    let .Some(hg_item) = content.item_at(raw, tab_gen.icon_item_id) else {
+        assert false
+        return
+    }
+    assert md_t_str_eq(content.read_str(raw, enr_item.name_off, enr_item.name_len), "mekanism:enrichment_chamber")
+    assert md_t_str_eq(content.read_str(raw, hg_item.name_off, hg_item.name_len), "mekanismgenerators:heat_generator")
+
+    // Scan every item: zero CREATIVE_TAB_UNASSIGNED, strict namespace routing, exact counts.
+    let tab_count: u32 = content.count_of(raw, content.TBL_CREATIVE_TAB)
+    let item_count: u32 = content.count_of(raw, content.TBL_ITEM)
+    let main_count: u32 = 0u32
+    let gen_count: u32 = 0u32
+    let hidden_mek_count: u32 = 0u32
+    let unassigned_count: u32 = 0u32
+    let i: u32 = 0u32
+    while i < item_count {
+        let .Some(it) = content.item_at(raw, i) else {
+            assert false
+            return
+        }
+        if it.tab_id == content.CREATIVE_TAB_UNASSIGNED {
+            unassigned_count += 1u32
+        }
+        assert it.tab_id < tab_count || it.tab_id == content.CREATIVE_TAB_HIDDEN
+        let full: [u8] = content.read_str(raw, it.name_off, it.name_len)
+        let .Some((ns, path)) = content.split_content_id(full) else {
+            assert false
+            return
+        }
+        if std.bytes.eq(ns, MEK_NS) {
+            if std.bytes.eq(path, "bounding_block") {
+                assert it.tab_id == content.CREATIVE_TAB_HIDDEN
+                hidden_mek_count += 1u32
+            } else {
+                assert it.tab_id == main_tab_idx
+                main_count += 1u32
+            }
+        } else if std.bytes.eq(ns, MEKGEN_NS) {
+            assert it.tab_id == gen_tab_idx
+            gen_count += 1u32
+        } else {
+            assert allow_other_ns
+        }
+        i += 1u32
+    }
+    assert unassigned_count == 0u32
+    assert main_count == want_main_count
+    assert gen_count == want_gen_count
+    assert hidden_mek_count == (if want_hidden_bounding { 1u32 } else { 0u32 })
+}
+
+test "mekanism_defs_creative_tabs_icons_counts_and_merge" {
+    // 1. Default legacy-compat pack (410 items = 377 mekanism + 33 mekanismgenerators, no bounding_block).
+    let def_pack: Vec<u8> = build_mekanism_content_pack()
+    assert content.count_of(def_pack.view_of(), content.TBL_CREATIVE_TAB) == 2u32
+    md_t_assert_creative_tabs_in_pack(def_pack.view_of(), 377u32, 33u32, false, false)
+
+    // 2. Strict upstream pack (414 items = 380 mekanism + 33 mekanismgenerators + 1 hidden bounding_block).
+    let up_pack: Vec<u8> = build_mekanism_upstream_content_pack()
+    assert content.count_of(up_pack.view_of(), content.TBL_CREATIVE_TAB) == 2u32
+    md_t_assert_creative_tabs_in_pack(up_pack.view_of(), 380u32, 33u32, true, false)
+
+    // 3. Exported companion `.clot` MCNT matches the strict upstream pack.
+    let clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let clot_mcnt: [u8] = content.clot_content_defs(clot.view_of())
+    assert content.verify_digest(clot_mcnt).is_ok()
+    md_t_assert_creative_tabs_in_pack(clot_mcnt, 380u32, 33u32, true, false)
+
+    // 4. Merge with a dummy second MCNT pack carrying multiple tabs, items, and a hidden item
+    //    so sorted `id_hash` indices shift for both TBL_CREATIVE_TAB and TBL_ITEM.
+    let dummy: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let d_tabs: [str; 3] = ["alpha", "beta", "gamma"]
+    let d_items: [str; 6] = ["gear_0", "gear_1", "gear_2", "gear_3", "gear_4", "gear_5"]
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let tname: str = d_tabs[ti]
+        let icon_name: str = d_items[ti * 2u64]
+        content.ContentPackBuilder.add_creative_tab_with_icon(
+            mut dummy,
+            "dummy",
+            tname,
+            "itemGroup.dummy",
+            content.CreativeTabDef {
+                id_hash: 0u64
+                name_off: 0u32
+                name_len: 0u32
+                title_off: 0u32
+                title_len: 0u32
+                icon_item_id: content.CREATIVE_TAB_ICON_NONE
+                sort_order: ti.to_u16()
+                flags: 0u16
+            },
+            "dummy",
+            icon_name
+        )
+        ti += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < 6u64 {
+        let def: content.ItemDef = md_base_item(64u16, content.RARITY_COMMON, content.ITEM_PLAIN, (ii + 1u64).to_u32())
+        content.ContentPackBuilder.add_item_in_tab(mut dummy, "dummy", d_items[ii], def, "dummy", d_tabs[ii / 2u64])
+        ii += 1u64
+    }
+    let hidden_def: content.ItemDef = md_base_item(1u16, content.RARITY_COMMON, content.ITEM_PLAIN, 99u32)
+    hidden_def.tab_id = content.CREATIVE_TAB_HIDDEN
+    content.ContentPackBuilder.add_item(mut dummy, "dummy", "internal_proxy", hidden_def)
+    let dummy_pack: Vec<u8> = content.ContentPackBuilder.finish(move dummy)
+
+    let packs: Vec<Vec<u8>> = [dummy_pack, up_pack]
+    let .Ok(merged) = content.merge_content_packs_strict(packs.view_of()) else {
+        assert false
+        return
+    }
+    let mr: [u8] = merged.view_of()
+    assert content.verify_digest(mr).is_ok()
+    assert content.count_of(mr, content.TBL_CREATIVE_TAB) == 5u32
+    assert content.count_of(mr, content.TBL_ITEM) == MEK_UPSTREAM_ITEM_DEF_COUNT + 7u32
+    md_t_assert_creative_tabs_in_pack(mr, 380u32, 33u32, true, true)
+
+    // Confirm dummy tabs, icons, and hidden item also survived remapping.
+    let di: u64 = 0u64
+    while di < 3u64 {
+        let .Some(dt_idx) = content.find_index(mr, content.TBL_CREATIVE_TAB, content.id_hash("dummy", d_tabs[di])) else {
+            assert false
+            return
+        }
+        let .Some(dt) = content.creative_tab_at(mr, dt_idx) else {
+            assert false
+            return
+        }
+        let .Some(want_icon) = content.find_index(mr, content.TBL_ITEM, content.id_hash("dummy", d_items[di * 2u64])) else {
+            assert false
+            return
+        }
+        assert dt.icon_item_id == want_icon
+        let .Some(it0) = content.find_item(mr, content.id_hash("dummy", d_items[di * 2u64])) else {
+            assert false
+            return
+        }
+        let .Some(it1) = content.find_item(mr, content.id_hash("dummy", d_items[di * 2u64 + 1u64])) else {
+            assert false
+            return
+        }
+        assert it0.tab_id == dt_idx && it1.tab_id == dt_idx
+        di += 1u64
+    }
+    let .Some(dh) = content.find_item(mr, content.id_hash("dummy", "internal_proxy")) else {
+        assert false
+        return
+    }
+    assert dh.tab_id == content.CREATIVE_TAB_HIDDEN
 }

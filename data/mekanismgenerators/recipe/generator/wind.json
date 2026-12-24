@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "A": "#mekanism:alloys/infused",
+    "C": "#c:circuits/basic",
+    "E": "mekanism:energy_tablet",
+    "O": "#c:ingots/osmium"
+  },
+  "pattern": [
+    " O ",
+    "OAO",
+    "ECE"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanismgenerators:wind_generator"
+  }
+}
