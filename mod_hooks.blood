@@ -6467,8 +6467,8 @@ pub fn mek_on_server_tick(mut st: MekModState) {
 }
 
 /// Runs one client-side tick, closing the active Mekanism screen when `KEY_ESCAPE` is tapped.
-pub fn mek_on_client_tick(mut st: MekModState) needs { marrow.Host } {
-    if st.active_screen != .None && marrow.Host.tapped(marrow.KEY_ESCAPE) {
+pub fn mek_on_client_tick(mut st: MekModState) needs { marrow.Input } {
+    if st.active_screen != .None && marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
         close_screen(mut st)
     }
 }
@@ -7023,7 +7023,7 @@ priv fn mmh_render_qio_drive_array(
 }
 
 // ---------------------------------------------------------------------------
-// Extended 11-screen (`screens_ext.blood`) dispatch, sync & UiContext->UiV2 bridge
+// Extended 11-screen (`screens_ext.blood`) dispatch, sync & UiContext->Ui bridge
 // ---------------------------------------------------------------------------
 
 priv fn mmh_ensure_robit_aux(mut st: MekModState, default_dim: i32) {
@@ -7818,9 +7818,9 @@ pub fn mek_encode_active_sync(mut st: MekModState, full_sync: bool, mut w: net.B
 }
 
 /// Renders the currently active extended Mekanism screen (`MekExtScreenKind`, 10 screens plus
-/// `PortableTeleporter`) directly through `marrow.UiV2`, backed by `st.ui.active_session` and
+/// `PortableTeleporter`) directly through `marrow.Ui`, backed by `st.ui.active_session` and
 /// writing user actions back into `st`. Returns `true` when an extended screen was rendered.
-pub fn on_hud_2d_ext(mut st: MekModState) -> bool needs { marrow.UiV2 } {
+pub fn on_hud_2d_ext(mut st: MekModState) -> bool needs { marrow.Ui } {
     let .Some(.Ext(ek)) = active_screen_ref(st) else {
         return false
     }
@@ -8188,7 +8188,7 @@ priv fn mmh_safe_scale(scale: f32) -> f32 {
     if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
 }
 
-priv layer MmhUiCtxV2(s: std.sync.Shared<std.sync.Mutex<ui.UiContext>>): marrow.UiV2 {
+priv layer MmhUiCtxV2(s: std.sync.Shared<std.sync.Mutex<ui.UiContext>>): marrow.Ui {
     fn viewport() -> (f32, f32) {
         std.sync.Shared.with_mutex<ui.UiContext, (f32, f32)>(s, |mut ctx: ui.UiContext| -> (f32, f32) {
             let w: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 0.0f32 }
@@ -9028,12 +9028,12 @@ pub fn mek_step_mekasuit(mut st: MekModState, inp: MekaSuitTickInput) -> MekaSui
 }
 
 /// Forwards `res` locomotion flags and thrust to the host via `apply_mekasuit_movement`.
-pub fn mek_apply_mekasuit_movement(player_id: u32, res: MekaSuitTickResult) -> bool needs { marrow.World } {
+pub fn mek_apply_mekasuit_movement(player_id: u32, res: MekaSuitTickResult) -> bool needs { marrow.WorldWrite } {
     apply_mekasuit_movement(player_id, res)
 }
 
 /// Executes `mek_step_mekasuit` and forwards the resulting movement flags via `apply_mekasuit_movement`.
-pub fn mek_step_and_apply_mekasuit(mut st: MekModState, player_id: u32, inp: MekaSuitTickInput) -> MekaSuitTickResult needs { marrow.World } {
+pub fn mek_step_and_apply_mekasuit(mut st: MekModState, player_id: u32, inp: MekaSuitTickInput) -> MekaSuitTickResult needs { marrow.WorldWrite } {
     let res: MekaSuitTickResult = mek_step_mekasuit(mut st, inp)
     let _: bool = apply_mekasuit_movement(player_id, res)
     res

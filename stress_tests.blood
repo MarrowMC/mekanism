@@ -1378,7 +1378,7 @@ priv fn mst_run_live_scenario() -> (u64, i64, i64, i64, u64) {
     let sample: Vec<MekOrePlacementBlock> = Vec.new<MekOrePlacementBlock>()
     let _: u32 = mek_chunk_gen_veins(MST_SEED, 0i32, 1i32, 1i32, mut sample)
     let tgt: MekOrePlacementBlock = sample[0u64]
-    let ores: u32 = provide { marrow.SimHostV2(sim) } {
+    let ores: u32 = provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, tgt.x, tgt.y, tgt.z, 1001u32)
         marrow.WorldWrite.set_block(0i32, tgt.x + 1i32, tgt.y, tgt.z, 1001u32)
         marrow.WorldWrite.set_block(0i32, tgt.x - 1i32, tgt.y, tgt.z, 1001u32)

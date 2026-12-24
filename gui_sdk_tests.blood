@@ -1,6 +1,6 @@
 namespace mekanism
 
-// Tests for `mods/mekanism/gui_sdk.blood`: authentic Minecraft-native `marrow.UiV2` renderer
+// Tests for `mods/mekanism/gui_sdk.blood`: authentic Minecraft-native `marrow.Ui` renderer
 // covering all 35 `MekScreenRef` screens, all specialized single-machine/generator/heater/QIO
 // variants, shared side-tab drawers, `ChemicalMeta.color_rgba` gauges, clickable JEI arrows,
 // and compact `@derive(Copy)` `MekGuiSdkAction` (`<= 64 B`).
@@ -129,7 +129,7 @@ test "mek_gui_sdk_renders_all_35_screens_light_and_dark" {
             let scr: MekScreenRef = refs[i]
             let expected_kid: u16 = mek_screen_ref_kind_id(scr).to_u16()
             marrow.sim_advance_frame(sim)
-            provide { marrow.SimHostV2(sim) } {
+            provide { marrow.SimHost(sim) } {
                 let act: MekGuiSdkAction = mek_gui_sdk_render_screen(scr, mut st, mut sdk)
                 assert act.kind == .None
                 assert act.screen_kind_id == expected_kid
@@ -179,7 +179,7 @@ test "mek_gui_sdk_all_single_machine_and_utility_variants" {
     let i: u64 = 0u64
     while i < 24u64 {
         marrow.sim_advance_frame(sim)
-        provide { marrow.SimHostV2(sim) } {
+        provide { marrow.SimHost(sim) } {
             let _: MekGuiSdkAction = mek_gui_sdk_render_variant(variants[i], mut st, mut sdk)
         }
         mgst_assert_clean_frame(sim, 36u64)
@@ -188,7 +188,7 @@ test "mek_gui_sdk_all_single_machine_and_utility_variants" {
 
     // Precision Sawmill has 2 output slots.
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.PrecisionSawmill, mut st, mut sdk)
     }
     assert mgst_has_node(sim, "mgs.mach.out") && mgst_has_node(sim, "mgs.mach.out2")
@@ -196,7 +196,7 @@ test "mek_gui_sdk_all_single_machine_and_utility_variants" {
     // Resistive Heater target FE/t edit.
     marrow.sim_advance_frame(sim)
     mgst_set_input(sim, "mgs.heater.target_fe", "2500")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_variant(.ResistiveHeater, mut st, mut sdk)
         assert a.kind == .HeaterSetTargetFe && a.value_i64 == 2500i64
     }
@@ -205,14 +205,14 @@ test "mek_gui_sdk_all_single_machine_and_utility_variants" {
     // Oredictionificator prefix cycling & add filter.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.ored.prefix")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_variant(.Oredictionificator, mut st, mut sdk)
         assert a.kind == .OredictionificatorAction && a.index == 0u8
     }
     assert sdk.oredict_prefix_idx == 1u8
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.ored.add")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_variant(.Oredictionificator, mut st, mut sdk)
         assert a.kind == .OredictionificatorAction && a.index == 1u8
     }
@@ -232,7 +232,7 @@ test "mek_gui_sdk_ultimate_9_lane_factory_auto_sort_and_sec_gauge" {
     st.selected_id = fidx.to_u32()
 
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.Factory), mut st, mut sdk)
         assert a.kind == .None
     }
@@ -247,7 +247,7 @@ test "mek_gui_sdk_ultimate_9_lane_factory_auto_sort_and_sec_gauge" {
     // Toggle Auto-Sort ON.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.factory.auto_sort")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.Factory), mut st, mut sdk)
         assert a.kind == .ToggleAutoSort && a.flag
     }
@@ -256,7 +256,7 @@ test "mek_gui_sdk_ultimate_9_lane_factory_auto_sort_and_sec_gauge" {
     // Toggle Auto-Sort OFF.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.factory.auto_sort")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.Factory), mut st, mut sdk)
         assert a.kind == .ToggleAutoSort && !a.flag
     }
@@ -272,7 +272,7 @@ test "mek_gui_sdk_fission_activate_scram_and_burn_rate_stepper" {
 
     // Main tab has all 4 gauges + Activate/SCRAM + stepper.
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FissionReactor), mut st, mut sdk)
     }
     assert mgst_has_node(sim, "mgs.fission.coolant")
@@ -283,7 +283,7 @@ test "mek_gui_sdk_fission_activate_scram_and_burn_rate_stepper" {
     // SCRAM.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.fission.scram")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FissionReactor), mut st, mut sdk)
         assert a.kind == .FissionScram
     }
@@ -293,7 +293,7 @@ test "mek_gui_sdk_fission_activate_scram_and_burn_rate_stepper" {
     // Activate resets SCRAM and activates.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.fission.activate")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FissionReactor), mut st, mut sdk)
         assert a.kind == .FissionActivate
     }
@@ -304,13 +304,13 @@ test "mek_gui_sdk_fission_activate_scram_and_burn_rate_stepper" {
     let before: i64 = FissionWrap.burn_rate_deci_mb(st.multiblocks.fissions[0u64])
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.fission.burn_inc")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FissionReactor), mut st, mut sdk)
         assert a.kind == .FissionSetBurnRate && a.value_i32 == (before + 10i64).to_i32()
     }
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.fission.burn_dec_fine")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FissionReactor), mut st, mut sdk)
         assert a.kind == .FissionSetBurnRate && a.value_i32 == (before + 9i64).to_i32()
     }
@@ -318,7 +318,7 @@ test "mek_gui_sdk_fission_activate_scram_and_burn_rate_stepper" {
     // Switch to Stats tab and back.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.fission.tab_stats")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FissionReactor), mut st, mut sdk)
         assert a.kind == .SelectSubTab && a.index == 1u8
     }
@@ -336,7 +336,7 @@ test "mek_gui_sdk_side_config_transporter_and_upgrades_tabs" {
     // Open SideConfig tab.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.tab.side_config")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .ToggleSideConfig && a.flag
     }
@@ -347,13 +347,13 @@ test "mek_gui_sdk_side_config_transporter_and_upgrades_tabs" {
     // Cycle face 0 and toggle Auto-Eject, then switch domain to Chem (2).
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.sc.face.0")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .CycleSideFace && a.index == 0u8
     }
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.sc.dom.2")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .SelectSideDomain && a.index == 2u8
     }
@@ -362,7 +362,7 @@ test "mek_gui_sdk_side_config_transporter_and_upgrades_tabs" {
     // Open TransporterConfig tab (closes SideConfig), toggle strict input & pick color 15 (Red).
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.tab.transporter")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .ToggleTransporterConfig && a.flag
     }
@@ -372,7 +372,7 @@ test "mek_gui_sdk_side_config_transporter_and_upgrades_tabs" {
     // Open Upgrades tab, verify all 7 upgrade rows + install/extract slots, and install Speed (4 -> 5).
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.tab.upgrades")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .ToggleUpgrades && a.flag
     }
@@ -384,7 +384,7 @@ test "mek_gui_sdk_side_config_transporter_and_upgrades_tabs" {
     sdk.upgrade_install_key = recipe_mek_key("upgrade_speed")
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.upg.install")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .InstallUpgrade && a.index == 0u8 && a.value_u8 == 5u8
     }
@@ -396,7 +396,7 @@ test "mek_gui_sdk_side_config_transporter_and_upgrades_tabs" {
     while step <= 4u8 {
         marrow.sim_advance_frame(sim)
         marrow.sim_click(sim, "mgs.tab.redstone")
-        provide { marrow.SimHostV2(sim) } {
+        provide { marrow.SimHost(sim) } {
             let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
             assert a.kind == .CycleRedstone && a.value_u8 == (step % 4u8)
         }
@@ -407,13 +407,13 @@ test "mek_gui_sdk_side_config_transporter_and_upgrades_tabs" {
     // Cycle Security & open EnergyInfo.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.tab.security")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .CycleSecurity && a.value_u8 == MEK_SECURITY_PRIVATE
     }
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.tab.energy_info")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .ToggleEnergyInfo && a.flag
     }
@@ -431,7 +431,7 @@ test "mek_gui_sdk_infuser_dump_rotary_separator_and_qio_search" {
     assert st.machines.chem_in_mb[0u64] == 400i64
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.infuser.dump")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .DumpTank && a.index == 0u8
     }
@@ -440,13 +440,13 @@ test "mek_gui_sdk_infuser_dump_rotary_separator_and_qio_search" {
     // Electrolytic Separator has 2 independent dump mode buttons.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.sep.dump_left")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.ElectrolyticSeparator), mut st, mut sdk)
         assert a.kind == .DumpTank && a.index == 0u8 && a.value_u8 == MEK_GUI_VENT_DUMP_EXCESS
     }
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.sep.dump_right")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.ElectrolyticSeparator), mut st, mut sdk)
         assert a.kind == .DumpTank && a.index == 1u8 && a.value_u8 == MEK_GUI_VENT_DUMP_EXCESS
     }
@@ -454,7 +454,7 @@ test "mek_gui_sdk_infuser_dump_rotary_separator_and_qio_search" {
     // Rotary Condensentrator toggle.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.rotary.toggle")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.RotaryCondensentrator), mut st, mut sdk)
         assert a.kind == .ToggleRotaryMode && a.flag
     }
@@ -463,7 +463,7 @@ test "mek_gui_sdk_infuser_dump_rotary_separator_and_qio_search" {
     // QIO Dashboard search bar update + clear + sort.
     marrow.sim_advance_frame(sim)
     mgst_set_input(sim, "mgs.qio.search", "osmium")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.QioDashboard), mut st, mut sdk)
         assert a.kind == .QioSearchChanged && a.value_u32 == 6u32
     }
@@ -473,7 +473,7 @@ test "mek_gui_sdk_infuser_dump_rotary_separator_and_qio_search" {
 
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.qio.search_clear")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.QioDashboard), mut st, mut sdk)
         assert a.kind == .QioSearchChanged && a.value_u32 == 0u32
     }
@@ -491,7 +491,7 @@ test "mek_gui_sdk_digital_miner_start_stop_and_config" {
     assert st.miners[0u64].running
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.miner.stop")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.DigitalMiner), mut st, mut sdk)
         assert a.kind == .MinerStop
     }
@@ -500,7 +500,7 @@ test "mek_gui_sdk_digital_miner_start_stop_and_config" {
 
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.miner.start")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.DigitalMiner), mut st, mut sdk)
         assert a.kind == .MinerStart
     }
@@ -509,13 +509,13 @@ test "mek_gui_sdk_digital_miner_start_stop_and_config" {
     // Switch to Config tab, toggle Visuals & Silk Touch, add a Mod filter.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.miner.tab_config")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.DigitalMiner), mut st, mut sdk)
         assert a.kind == .SelectSubTab && a.index == 1u8
     }
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.miner.silk")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.DigitalMiner), mut st, mut sdk)
         assert a.kind == .MinerToggleOption && a.index == 0u8 && a.flag
     }
@@ -532,7 +532,7 @@ test "mek_gui_sdk_jei_arrow_robit_7_tabs_assemblicator_and_fusion" {
     // Clickable JEI arrow on Metallurgic Infuser returns its machine category ID.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.jei.recipes")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .OpenJeiRecipes
         assert a.value_u32 == machine_kind_to_u32(.MetallurgicInfuser)
@@ -541,7 +541,7 @@ test "mek_gui_sdk_jei_arrow_robit_7_tabs_assemblicator_and_fusion" {
     // Clickable JEI arrow on Fission Reactor.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.jei.recipes")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FissionReactor), mut st, mut sdk)
         assert a.kind == .OpenJeiRecipes && a.value_u32 == MEK_RECIPE_MACHINE_FISSION
     }
@@ -549,13 +549,13 @@ test "mek_gui_sdk_jei_arrow_robit_7_tabs_assemblicator_and_fusion" {
     // Fusion Reactor Fuel tab + injection rate +2 stepper.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.fusion.tab_fuel")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FusionReactor), mut st, mut sdk)
         assert a.kind == .SelectSubTab && a.index == 1u8
     }
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.fusion.inj_inc")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FusionReactor), mut st, mut sdk)
         assert a.kind == .FusionSetInjectionRate && a.value_u8 == 18u8
     }
@@ -563,7 +563,7 @@ test "mek_gui_sdk_jei_arrow_robit_7_tabs_assemblicator_and_fusion" {
     // Assemblicator: 3x3 ghost grid + 18 stock + 6 output + formula + 36 inv = 70 slots.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.asm.auto")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.FormulaicAssemblicator), mut st, mut sdk)
         assert a.kind == .AssemblicatorAction && a.index == 5u8 && a.flag
     }
@@ -574,7 +574,7 @@ test "mek_gui_sdk_jei_arrow_robit_7_tabs_assemblicator_and_fusion" {
     while tab < MEK_GUI_SDK_ROBIT_TAB_COUNT {
         sdk.robit_tab = tab
         marrow.sim_advance_frame(sim)
-        provide { marrow.SimHostV2(sim) } {
+        provide { marrow.SimHost(sim) } {
             let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.Robit), mut st, mut sdk)
         }
         mgst_assert_clean_frame(sim, 36u64)
@@ -585,7 +585,7 @@ test "mek_gui_sdk_jei_arrow_robit_7_tabs_assemblicator_and_fusion" {
     st.ui.show_rad_hud = true
     st.active_screen = .Oredictionificator
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_active(mut st, mut sdk)
         assert a.screen_kind_id == MEK_GUI_SDK_KIND_OREDICTIONIFICATOR
     }
@@ -594,7 +594,7 @@ test "mek_gui_sdk_jei_arrow_robit_7_tabs_assemblicator_and_fusion" {
     // Zero viewport edge case produces finite, sharp, balanced frames.
     mgst_set_viewport(sim, 0i32, 0i32)
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.ElectricMachine), mut st, mut sdk)
     }
     mgst_assert_clean_frame(sim, 36u64)
@@ -613,7 +613,7 @@ test "mek_gui_sdk_transporter_tanks_turbine_drive_array_sorter_and_robit_control
         .None => { assert false; return },
     }
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
     }
     let found_tint: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
@@ -632,7 +632,7 @@ test "mek_gui_sdk_transporter_tanks_turbine_drive_array_sorter_and_robit_control
     // SlotClick action propagation on player inventory slot 0.
     marrow.sim_advance_frame(sim)
     marrow.sim_set_slot_action(sim, "mgs.inv.0", .QuickMove)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .SlotClick && a.slot_index == 1000u16 && a.slot_action == 5u8
     }
@@ -641,19 +641,19 @@ test "mek_gui_sdk_transporter_tanks_turbine_drive_array_sorter_and_robit_control
     sdk.transporter_open = true
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.tc.strict")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .ToggleStrictInput && a.flag
     }
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.tc.col.12")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .SetTransporterColor && a.value_u8 == 12u8
     }
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.tc.default_col")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         assert a.kind == .SetTransporterDefaultColor && a.value_u8 == 1u8
     }
@@ -663,7 +663,7 @@ test "mek_gui_sdk_transporter_tanks_turbine_drive_array_sorter_and_robit_control
     st.ui.machine_fill_mode = MEK_FILL_BOTH
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.tank.fill_mode")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.FluidTank), mut st, mut sdk)
         assert a.kind == .CycleFillMode && a.value_u8 == MEK_FILL_FILL
     }
@@ -671,14 +671,14 @@ test "mek_gui_sdk_transporter_tanks_turbine_drive_array_sorter_and_robit_control
     // IndustrialTurbine vent mode cycle.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.turbine.vent_mode")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.IndustrialTurbine), mut st, mut sdk)
         assert a.kind == .CycleTurbineVent
     }
 
     // QIO Drive Array: 12 drive slots + 36 player inv = 48 slots.
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.QioDriveArray), mut st, mut sdk)
     }
     mgst_assert_clean_frame(sim, 48u64)
@@ -686,7 +686,7 @@ test "mek_gui_sdk_transporter_tanks_turbine_drive_array_sorter_and_robit_control
     // Logistical Sorter round-robin toggle.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.sort.rr")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.LogisticalSorter), mut st, mut sdk)
         assert a.kind == .SorterAction && a.index == 0u8 && a.flag
     }
@@ -695,7 +695,7 @@ test "mek_gui_sdk_transporter_tanks_turbine_drive_array_sorter_and_robit_control
     sdk.robit_tab = MEK_GUI_SDK_ROBIT_SKIN
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.robit.skin_next")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.Robit), mut st, mut sdk)
         assert a.kind == .RobitAction && a.index == 5u8 && a.value_u8 == 1u8
     }
@@ -703,7 +703,7 @@ test "mek_gui_sdk_transporter_tanks_turbine_drive_array_sorter_and_robit_control
     sdk.robit_name_draft = "Buddy"
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.robit.name_apply")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.Robit), mut st, mut sdk)
         assert a.kind == .RobitAction && a.index == 6u8
     }
@@ -722,7 +722,7 @@ test "mek_gui_sdk_backdrop_and_bright_badge_contrast" {
     // Active screen draws exactly one full-screen vanilla dim backdrop (0x101010C0 -> 0x101010D0).
     st.active_screen = .Oredictionificator
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_active(mut st, mut sdk)
     }
     let bd_screen: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
@@ -745,7 +745,7 @@ test "mek_gui_sdk_backdrop_and_bright_badge_contrast" {
 
     // Variant screen draws exactly one backdrop; bright amber "SEES SUN" badge uses flat dark ink.
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.SolarGenerator, mut st, mut sdk)
     }
     let (bd_var, saw_dark_badge): (u64, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, bool)>(sim, |mut s: marrow.SimState| -> (u64, bool) {
@@ -773,7 +773,7 @@ test "mek_gui_sdk_backdrop_and_bright_badge_contrast" {
 
     // Standalone radiation HUD draws zero full-screen backdrop.
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_gui_sdk_render_rad_hud(st)
     }
     let bd_hud: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
@@ -791,7 +791,7 @@ test "mek_gui_sdk_backdrop_and_bright_badge_contrast" {
     // Zero viewport skips backdrop cleanly.
     mgst_set_viewport(sim, 0i32, 0i32)
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.ElectricMachine), mut st, mut sdk)
     }
     let bd_zero: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
@@ -807,102 +807,102 @@ test "mek_gui_sdk_backdrop_and_bright_badge_contrast" {
     assert bd_zero == 0u64
 }
 
-priv layer MgstNoSpriteUi(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>): marrow.UiV2 {
+priv layer MgstNoSpriteUi(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>): marrow.Ui {
     fn viewport() -> (f32, f32) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.viewport() }
+        provide { marrow.SimHost(s) } { marrow.Ui.viewport() }
     }
     fn tokens() -> theme.ThemeTokens {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.tokens() }
+        provide { marrow.SimHost(s) } { marrow.Ui.tokens() }
     }
     fn measure_text(content: str, font_page: u8, scale: f32, flags: u8) -> f32 {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.measure_text(content, font_page, scale, flags) }
+        provide { marrow.SimHost(s) } { marrow.Ui.measure_text(content, font_page, scale, flags) }
     }
     fn line_height(font_page: u8, scale: f32) -> f32 {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.line_height(font_page, scale) }
+        provide { marrow.SimHost(s) } { marrow.Ui.line_height(font_page, scale) }
     }
     fn surface(r: marrow.Rect, style: marrow.SurfaceStyle) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.surface(r, style) }
+        provide { marrow.SimHost(s) } { marrow.Ui.surface(r, style) }
     }
     fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.glyph_run(id, content, x, y, font_page, scale, rgba, flags) }
+        provide { marrow.SimHost(s) } { marrow.Ui.glyph_run(id, content, x, y, font_page, scale, rgba, flags) }
     }
     fn item(id: str, stack: marrow.ItemView, r: marrow.Rect) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.item(id, stack, r) }
+        provide { marrow.SimHost(s) } { marrow.Ui.item(id, stack, r) }
     }
     fn r#region(id: str, r: marrow.Rect, exclude_hud: bool) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.r#region(id, r, exclude_hud) }
+        provide { marrow.SimHost(s) } { marrow.Ui.r#region(id, r, exclude_hud) }
     }
     fn sprite(_sprite_key: u64, _src: marrow.Rect, _dst: marrow.Rect, _tint: u32) -> bool {
         false
     }
     fn nine_slice(sprite_id: u32, r: marrow.Rect, scale: f32, tile_center: bool, tint: u32) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.nine_slice(sprite_id, r, scale, tile_center, tint) }
+        provide { marrow.SimHost(s) } { marrow.Ui.nine_slice(sprite_id, r, scale, tile_center, tint) }
     }
     fn tiled_sprite(sprite_id: u32, r: marrow.Rect, fill_px: f32, vertical: bool, scroll_y: f32, tint: u32) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.tiled_sprite(sprite_id, r, fill_px, vertical, scroll_y, tint) }
+        provide { marrow.SimHost(s) } { marrow.Ui.tiled_sprite(sprite_id, r, fill_px, vertical, scroll_y, tint) }
     }
     fn text_edit(id: str, val: str, placeholder: str, max_bytes: u32, r: marrow.Rect, opts: u8) -> marrow.InputResult {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.text_edit(id, val, placeholder, max_bytes, r, opts) }
+        provide { marrow.SimHost(s) } { marrow.Ui.text_edit(id, val, placeholder, max_bytes, r, opts) }
     }
     fn sense(id: str, role: marrow.UiRole, label: str, r: marrow.Rect) -> marrow.Interaction {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.sense(id, role, label, r) }
+        provide { marrow.SimHost(s) } { marrow.Ui.sense(id, role, label, r) }
     }
     fn sense_ex(id: str, role: marrow.UiRole, label: str, value: f32, checked: bool, enabled: bool, r: marrow.Rect) -> marrow.Interaction {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.sense_ex(id, role, label, value, checked, enabled, r) }
+        provide { marrow.SimHost(s) } { marrow.Ui.sense_ex(id, role, label, value, checked, enabled, r) }
     }
     fn hit_test(r: marrow.Rect) -> bool {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.hit_test(r) }
+        provide { marrow.SimHost(s) } { marrow.Ui.hit_test(r) }
     }
     fn slot(id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.slot(id, stack, r) }
+        provide { marrow.SimHost(s) } { marrow.Ui.slot(id, stack, r) }
     }
     fn slot_ex(id: str, stack: marrow.ItemView, r: marrow.Rect, flags: u8) -> marrow.SlotAction {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.slot_ex(id, stack, r, flags) }
+        provide { marrow.SimHost(s) } { marrow.Ui.slot_ex(id, stack, r, flags) }
     }
     fn hovered_ingredient() -> Option<marrow.ItemView> {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.hovered_ingredient() }
+        provide { marrow.SimHost(s) } { marrow.Ui.hovered_ingredient() }
     }
     fn exclusions(mut out: [marrow.Rect]) -> u32 {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.exclusions(mut out) }
+        provide { marrow.SimHost(s) } { marrow.Ui.exclusions(mut out) }
     }
     fn drag_payload() -> marrow.DragPayload {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.drag_payload() }
+        provide { marrow.SimHost(s) } { marrow.Ui.drag_payload() }
     }
     fn set_drag_payload(p: marrow.DragPayload) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.set_drag_payload(p) }
+        provide { marrow.SimHost(s) } { marrow.Ui.set_drag_payload(p) }
     }
     fn drag_slots(mut out: [u32]) -> u32 {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.drag_slots(mut out) }
+        provide { marrow.SimHost(s) } { marrow.Ui.drag_slots(mut out) }
     }
     fn drag_axis(id: str, label: str, val: f32, lo: f32, hi: f32, step: f32, vertical: bool, r: marrow.Rect) -> (f32, marrow.Interaction) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.drag_axis(id, label, val, lo, hi, step, vertical, r) }
+        provide { marrow.SimHost(s) } { marrow.Ui.drag_axis(id, label, val, lo, hi, step, vertical, r) }
     }
     fn push_clip(r: marrow.Rect) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.push_clip(r) }
+        provide { marrow.SimHost(s) } { marrow.Ui.push_clip(r) }
     }
     fn pop_clip() {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.pop_clip() }
+        provide { marrow.SimHost(s) } { marrow.Ui.pop_clip() }
     }
     fn push_layer(layer: marrow.UiLayer) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.push_layer(layer) }
+        provide { marrow.SimHost(s) } { marrow.Ui.push_layer(layer) }
     }
     fn pop_layer() {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.pop_layer() }
+        provide { marrow.SimHost(s) } { marrow.Ui.pop_layer() }
     }
     fn begin_tooltip(id: str, w: f32, h: f32) -> marrow.Rect {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.begin_tooltip(id, w, h) }
+        provide { marrow.SimHost(s) } { marrow.Ui.begin_tooltip(id, w, h) }
     }
     fn tooltip(id: str, msg: str) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.tooltip(id, msg) }
+        provide { marrow.SimHost(s) } { marrow.Ui.tooltip(id, msg) }
     }
     fn scroll_offset(id: str, area: marrow.Rect, content_h: f32, view_h: f32, step_px: f32) -> f32 {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.scroll_offset(id, area, content_h, view_h, step_px) }
+        provide { marrow.SimHost(s) } { marrow.Ui.scroll_offset(id, area, content_h, view_h, step_px) }
     }
     fn set_scroll_offset(id: str, y: f32) {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.set_scroll_offset(id, y) }
+        provide { marrow.SimHost(s) } { marrow.Ui.set_scroll_offset(id, y) }
     }
     fn capture_mouse() {
-        provide { marrow.SimHostV2(s) } { marrow.UiV2.capture_mouse() }
+        provide { marrow.SimHost(s) } { marrow.Ui.capture_mouse() }
     }
 }
 
@@ -1011,7 +1011,7 @@ test "mek_gui_sdk_mapped_paths_and_sprite_hit_without_opaque_fallback" {
     }
 
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
         mgs_progress_arrow_ex(kit_vanilla.VanillaTheme.light(), "t.arr", 0.5f32, 10.0f32, 10.0f32, true)
     }
@@ -1109,7 +1109,7 @@ test "mek_gui_sdk_mapped_paths_and_sprite_hit_without_opaque_fallback" {
         st.energy_cubes.cubes[0u64] = c0
     }
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.EnergyCube), mut st, mut sdk)
         mgs_energy_bar(kit_vanilla.VanillaTheme.light(), "t.wide", 50_000i64, 100_000i64, 0i64, marrow.rect(0.0f32, 0.0f32, 16.0f32, 50.0f32))
     }
@@ -1198,7 +1198,7 @@ test "mek_gui_sdk_machine_slots_emit_canonical_xxh64_item_keys" {
     // Render Heat Generator: fuel slot must emit canonical 64-bit coal hash (not folded 28-bit key).
     st.selected_id = hg_idx.to_u32()
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.HeatGenerator, mut st, mut sdk)
     }
     let hg_key: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
@@ -1217,7 +1217,7 @@ test "mek_gui_sdk_machine_slots_emit_canonical_xxh64_item_keys" {
     // Render Metallurgic Infuser: redstone/iron emit canonical hashes, synthetic test key stays intact.
     st.selected_id = mi_idx.to_u32()
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
     }
     let (mi_in, mi_ex, mi_out): (u64, u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64)>(sim, |mut s: marrow.SimState| -> (u64, u64, u64) {

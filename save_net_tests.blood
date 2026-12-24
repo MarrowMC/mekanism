@@ -1358,7 +1358,7 @@ test "mek_mtlv_preflight_list_limits_solar_relink_and_miner_surplus" {
     let live: MekLiveState = MekLiveState.new()
     assert mek_on_block_place(mut live.state, "laser", 0i32, 4i32, 64i32, 4i32)
     live.dirty = true
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.save_world(mut live)
     }
     assert !live.dirty
@@ -1378,12 +1378,12 @@ test "mek_mtlv_preflight_list_limits_solar_relink_and_miner_surplus" {
     live.state.radiation.entity_id.push(lim + 1u64)
     live.state.radiation.entity_dose_nsv.push(10i64)
     live.dirty = true
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !MekLiveState.save_world(mut live)
     }
     assert live.dirty
     let check_prev: MekLiveState = MekLiveState.new()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.load_world(mut check_prev)
     }
     assert check_prev.state.lasers.len() == 1u64 && check_prev.state.radiation.entity_id.len() == 0u64
@@ -1409,7 +1409,7 @@ test "mek_mtlv_preflight_list_limits_solar_relink_and_miner_surplus" {
     live.state.radiation.cz.push(0i32)
     live.state.radiation.micro_sv_per_hr.push(5i64)
     live.dirty = true
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !MekLiveState.save_world(mut live)
     }
     assert live.dirty
@@ -1563,12 +1563,12 @@ priv fn msn_test_assert_save_rejected_preserves(
     let live: MekLiveState = MekLiveState.new()
     live.state = move bad_state
     live.dirty = true
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !MekLiveState.save_world(mut live)
     }
     assert live.dirty
     let check: MekLiveState = MekLiveState.new()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.load_world(mut check)
     }
     assert check.state.tick == expect_tick
@@ -1582,7 +1582,7 @@ test "mek_mtlv_nested_limits_miner_surplus_encode_and_orphan_solar" {
     seed.state.tick = 777u64
     assert mek_on_block_place(mut seed.state, "laser", 0i32, 2i32, 64i32, 2i32)
     seed.dirty = true
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.save_world(mut seed)
     }
 

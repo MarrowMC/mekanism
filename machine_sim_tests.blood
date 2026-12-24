@@ -561,7 +561,7 @@ test "mst_live_ports_and_relays_respect_biogen_slot_limit" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let live: MekLiveState = MekLiveState.new()
         assert MekLiveState.place_block(mut live, "bio_generator", 0i32, 0i32, 64i32, 0i32)
         assert MekLiveState.place_block(mut live, "ultimate_logistical_transporter", 0i32, 4i32, 64i32, 0i32)

@@ -6,7 +6,7 @@ namespace mekanism
 //
 // All 10 remaining interactive Mekanism screens (plus PortableTeleporter sharing Teleporter)
 // built strictly on `storage.ContainerSession`, `net.SyncSchema`/`SyncState`, and
-// `kit_vanilla.*_sdk` over `needs { marrow.UiV2 }` (zero `ui.*` imports). Every surface and
+// `kit_vanilla.*_sdk` over `needs { marrow.Ui }` (zero `ui.*` imports). Every surface and
 // slot snaps to the integer pixel grid with sharp `radius_px = 0` Minecraft-native styling.
 //
 // All private items use the `mse_` / `MSE_` prefix to avoid collisions in `namespace mekanism`.
@@ -266,8 +266,8 @@ priv fn mse_theme(dark: bool) -> kit_vanilla.VanillaTheme {
     if dark { kit_vanilla.VanillaTheme.dark() } else { kit_vanilla.VanillaTheme.light() }
 }
 
-priv fn mse_draw_backdrop() needs { marrow.UiV2 } {
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+priv fn mse_draw_backdrop() needs { marrow.Ui } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
     if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) {
         return
     }
@@ -276,8 +276,8 @@ priv fn mse_draw_backdrop() needs { marrow.UiV2 } {
     if !(sw > 0.0f32) || !(sh > 0.0f32) {
         return
     }
-    marrow.UiV2.push_layer(marrow.UiLayer.Bg)
-    marrow.UiV2.surface(
+    marrow.Ui.push_layer(marrow.UiLayer.Bg)
+    marrow.Ui.surface(
         marrow.rect(0.0f32, 0.0f32, sw, sh),
         marrow.SurfaceStyle {
             mode: marrow.SURF_SOLID_RECT
@@ -290,11 +290,11 @@ priv fn mse_draw_backdrop() needs { marrow.UiV2 } {
             flags: 0u8
         },
     )
-    marrow.UiV2.pop_layer()
+    marrow.Ui.pop_layer()
 }
 
-priv fn mse_panel_origin(kind: MekExtScreenKind) -> (f32, f32, f32, f32) needs { marrow.UiV2 } {
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+priv fn mse_panel_origin(kind: MekExtScreenKind) -> (f32, f32, f32, f32) needs { marrow.Ui } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
     let sw: f32 = if std.f32.is_finite(vw) && vw > 0.0f32 { vw } else { 0.0f32 }
     let sh: f32 = if std.f32.is_finite(vh) && vh > 0.0f32 { vh } else { 0.0f32 }
     let (wi, hi): (i16, i16) = mek_ext_screen_size(kind)
@@ -305,12 +305,12 @@ priv fn mse_panel_origin(kind: MekExtScreenKind) -> (f32, f32, f32, f32) needs {
     (ox, oy, w, h)
 }
 
-priv fn mse_fill_sharp(x: f32, y: f32, w: f32, h: f32, rgba: u32) needs { marrow.UiV2 } {
+priv fn mse_fill_sharp(x: f32, y: f32, w: f32, h: f32, rgba: u32) needs { marrow.Ui } {
     let r: marrow.Rect = kit_vanilla.snap_rect(marrow.rect(x, y, w, h))
     if !(r.w > 0.0f32) || !(r.h > 0.0f32) {
         return
     }
-    marrow.UiV2.surface(r, marrow.SurfaceStyle {
+    marrow.Ui.surface(r, marrow.SurfaceStyle {
         mode: marrow.SURF_SOLID_RECT
         rgba0: rgba
         rgba1: rgba
@@ -322,7 +322,7 @@ priv fn mse_fill_sharp(x: f32, y: f32, w: f32, h: f32, rgba: u32) needs { marrow
     })
 }
 
-priv fn mse_swatch(x: f32, y: f32, w: f32, h: f32, fill_rgba: u32) needs { marrow.UiV2 } {
+priv fn mse_swatch(x: f32, y: f32, w: f32, h: f32, fill_rgba: u32) needs { marrow.Ui } {
     let sx: f32 = kit_vanilla.snap_px(x)
     let sy: f32 = kit_vanilla.snap_px(y)
     let sw: f32 = kit_vanilla.snap_px(w)
@@ -548,7 +548,7 @@ priv fn mse_tank_gauge(
     color_rgba: u32,
     is_fluid: bool,
     r: marrow.Rect,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     let sa: i64 = if amount > 0i64 { amount } else { 0i64 }
     let sc: i64 = if cap > 0i64 { cap } else { 0i64 }
     let detail: str = if is_fluid {
@@ -565,7 +565,7 @@ priv fn mse_energy_bar(
     energy: i64,
     cap: i64,
     r: marrow.Rect,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     let se: i64 = if energy > 0i64 { energy } else { 0i64 }
     let sc: i64 = if cap > 0i64 { cap } else { 0i64 }
     let detail: str = mgs_cat3(text.format_compact_count(se), " / ", mgs_cat2(text.format_compact_count(sc), " E"))
@@ -581,7 +581,7 @@ priv fn mse_render_session_slot(
     oy: f32,
     flags: u8,
     opts: MekExtRenderOpts,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     let idx: u64 = slot_id.to_u64()
     if idx >= sess.defs.len() || idx >= sess.slots.len() {
         return false
@@ -610,7 +610,7 @@ priv fn mse_render_player_slots(
     ox: f32,
     oy: f32,
     opts: MekExtRenderOpts,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     let any: bool = false
     let i: u64 = 0u64
     while i < 36u64 {
@@ -1534,7 +1534,7 @@ pub fn render_boiler_screen(
     view_opts: BoilerViewOpts,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> BoilerScreenAction needs { marrow.UiV2 } {
+) -> BoilerScreenAction needs { marrow.Ui } {
     let stats_tab: bool = view_opts.stats_tab
     let temp_celsius: bool = view_opts.temp_celsius
     let dark: bool = opts.dark
@@ -1601,7 +1601,7 @@ pub fn render_evap_screen(
     temp_celsius: bool,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> EvapScreenAction needs { marrow.UiV2 } {
+) -> EvapScreenAction needs { marrow.Ui } {
     let dark: bool = opts.dark
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let (ox, oy, w, h): (f32, f32, f32, f32) = mse_panel_origin(.ThermalEvaporation)
@@ -1652,7 +1652,7 @@ pub fn render_induction_screen(
     stats_tab: bool,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> InductionScreenAction needs { marrow.UiV2 } {
+) -> InductionScreenAction needs { marrow.Ui } {
     let dark: bool = opts.dark
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let (ox, oy, w, h): (f32, f32, f32, f32) = mse_panel_origin(.InductionMatrix)
@@ -1709,7 +1709,7 @@ pub fn render_sps_screen(
     sps: Sps,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> SpsScreenAction needs { marrow.UiV2 } {
+) -> SpsScreenAction needs { marrow.Ui } {
     let dark: bool = opts.dark
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let (ox, oy, w, h): (f32, f32, f32, f32) = mse_panel_origin(.Sps)
@@ -1769,7 +1769,7 @@ pub fn render_assemblicator_screen(
     a: FormulaicAssemblicator,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> AssemblicatorScreenAction needs { marrow.UiV2 } {
+) -> AssemblicatorScreenAction needs { marrow.Ui } {
     let dark: bool = opts.dark
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let (ox, oy, w, h): (f32, f32, f32, f32) = mse_panel_origin(.FormulaicAssemblicator)
@@ -1884,7 +1884,7 @@ pub fn render_teleporter_screen(
     view: TeleporterScreenView,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> TeleporterScreenAction needs { marrow.UiV2 } {
+) -> TeleporterScreenAction needs { marrow.Ui } {
     let dark: bool = opts.dark
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let kind: MekExtScreenKind = if view.is_portable { .PortableTeleporter } else { .Teleporter }
@@ -1904,7 +1904,7 @@ pub fn render_teleporter_screen(
 
     let well: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "mse.tp.list", marrow.rect(ox + 8.0f32, oy + 42.0f32, 118.0f32, 34.0f32))
     let next_sel: i32 = view.selected_idx
-    marrow.UiV2.push_clip(well)
+    marrow.Ui.push_clip(well)
     let i: u64 = 0u64
     let max_rows: u64 = if view.freq_labels.len() < 3u64 { view.freq_labels.len() } else { 3u64 }
     while i < max_rows {
@@ -1914,9 +1914,9 @@ pub fn render_teleporter_screen(
         }
         i += 1u64
     }
-    marrow.UiV2.pop_clip()
+    marrow.Ui.pop_clip()
 
-    let inp: marrow.InputResult = marrow.UiV2.text_edit("mse.tp.input", view.draft_name, "Freq", 48u32, marrow.rect(ox + 8.0f32, oy + 78.0f32, 66.0f32, 12.0f32), 0u8)
+    let inp: marrow.InputResult = marrow.Ui.text_edit("mse.tp.input", view.draft_name, "Freq", 48u32, marrow.rect(ox + 8.0f32, oy + 78.0f32, 66.0f32, 12.0f32), 0u8)
     let set_btn: bool = mgs_button(th, "mse.tp.btn_set", "Set", true, marrow.rect(ox + 76.0f32, oy + 78.0f32, 24.0f32, 12.0f32))
     let del_btn: bool = mgs_button(th, "mse.tp.btn_del", "Del", true, marrow.rect(ox + 102.0f32, oy + 78.0f32, 24.0f32, 12.0f32))
 
@@ -2006,7 +2006,7 @@ pub fn render_entangloporter_screen(
     view: EntangloporterScreenView,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> EntangloporterScreenAction needs { marrow.UiV2 } {
+) -> EntangloporterScreenAction needs { marrow.Ui } {
     let dark: bool = opts.dark
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let (ox, oy, w, h): (f32, f32, f32, f32) = mse_panel_origin(.QuantumEntangloporter)
@@ -2023,7 +2023,7 @@ pub fn render_entangloporter_screen(
 
     let well: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "mse.qe.list", marrow.rect(ox + 8.0f32, oy + 31.0f32, 70.0f32, 32.0f32))
     let next_sel: i32 = view.selected_idx
-    marrow.UiV2.push_clip(well)
+    marrow.Ui.push_clip(well)
     let i: u64 = 0u64
     let max_rows: u64 = if view.freq_labels.len() < 3u64 { view.freq_labels.len() } else { 3u64 }
     while i < max_rows {
@@ -2032,9 +2032,9 @@ pub fn render_entangloporter_screen(
         }
         i += 1u64
     }
-    marrow.UiV2.pop_clip()
+    marrow.Ui.pop_clip()
 
-    let inp: marrow.InputResult = marrow.UiV2.text_edit("mse.qe.input", view.draft_name, "Freq", 48u32, marrow.rect(ox + 8.0f32, oy + 65.0f32, 36.0f32, 12.0f32), 0u8)
+    let inp: marrow.InputResult = marrow.Ui.text_edit("mse.qe.input", view.draft_name, "Freq", 48u32, marrow.rect(ox + 8.0f32, oy + 65.0f32, 36.0f32, 12.0f32), 0u8)
     let set_btn: bool = mgs_button(th, "mse.qe.btn_set", "+", true, marrow.rect(ox + 46.0f32, oy + 65.0f32, 15.0f32, 12.0f32))
     let del_btn: bool = mgs_button(th, "mse.qe.btn_del", "-", true, marrow.rect(ox + 63.0f32, oy + 65.0f32, 15.0f32, 12.0f32))
 
@@ -2116,7 +2116,7 @@ pub fn render_sorter_screen(
     selected_idx: i32,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> SorterScreenAction needs { marrow.UiV2 } {
+) -> SorterScreenAction needs { marrow.Ui } {
     let dark: bool = opts.dark
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let (ox, oy, w, h): (f32, f32, f32, f32) = mse_panel_origin(.LogisticalSorter)
@@ -2133,7 +2133,7 @@ pub fn render_sorter_screen(
     // Recessed filter list well.
     let well: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "mse.ls.list", marrow.rect(ox + 42.0f32, oy + 18.0f32, 104.0f32, 46.0f32))
     let next_sel: i32 = selected_idx
-    marrow.UiV2.push_clip(well)
+    marrow.Ui.push_clip(well)
     let i: u64 = 0u64
     let max_rows: u64 = if sorter.filters.len() < 4u64 { sorter.filters.len() } else { 4u64 }
     while i < max_rows {
@@ -2146,7 +2146,7 @@ pub fn render_sorter_screen(
         mse_swatch(well.x + well.w - 9.0f32, ry + 1.0f32, 8.0f32, 8.0f32, mek_ext_transit_color_rgba(sorter.filters[i].color))
         i += 1u64
     }
-    marrow.UiV2.pop_clip()
+    marrow.Ui.pop_clip()
 
     // Right reorder/remove buttons.
     let up_btn: bool = mgs_button(th, "mse.ls.up", "^", true, marrow.rect(ox + 150.0f32, oy + 18.0f32, 18.0f32, 14.0f32))
@@ -2235,7 +2235,7 @@ pub fn render_mod_station_screen(
     selected_idx: i32,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> ModStationScreenAction needs { marrow.UiV2 } {
+) -> ModStationScreenAction needs { marrow.Ui } {
     let dark: bool = opts.dark
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let (ox, oy, w, h): (f32, f32, f32, f32) = mse_panel_origin(.ModificationStation)
@@ -2248,7 +2248,7 @@ pub fn render_mod_station_screen(
 
     let well: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "mse.ms.list", marrow.rect(ox + 50.0f32, oy + 16.0f32, 102.0f32, 34.0f32))
     let next_sel: i32 = selected_idx
-    marrow.UiV2.push_clip(well)
+    marrow.Ui.push_clip(well)
     let i: u64 = 0u64
     let max_rows: u64 = if entries.len() < 3u64 { entries.len() } else { 3u64 }
     while i < max_rows {
@@ -2258,7 +2258,7 @@ pub fn render_mod_station_screen(
         }
         i += 1u64
     }
-    marrow.UiV2.pop_clip()
+    marrow.Ui.pop_clip()
 
     let inst_btn: bool = mgs_button(th, "mse.ms.btn_install", "Add", true, marrow.rect(ox + 8.0f32, oy + 58.0f32, 38.0f32, 12.0f32))
     let rem_btn: bool = mgs_button(th, "mse.ms.btn_remove", "Rem", true, marrow.rect(ox + 8.0f32, oy + 71.0f32, 38.0f32, 11.0f32))
@@ -2346,7 +2346,7 @@ pub fn render_robit_panel_screen(
     security_mode: u8,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> RobitPanelScreenAction needs { marrow.UiV2 } {
+) -> RobitPanelScreenAction needs { marrow.Ui } {
     let dark: bool = opts.dark
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let (ox, oy, w, h): (f32, f32, f32, f32) = mse_panel_origin(.Robit)
@@ -2377,7 +2377,7 @@ pub fn render_robit_panel_screen(
 
     match active_tab {
         .Main => {
-            let inp: marrow.InputResult = marrow.UiV2.text_edit("mse.robit.name", aux.name, "Robit", 32u32, marrow.rect(ox + 10.0f32, oy + 18.0f32, 100.0f32, 14.0f32), 0u8)
+            let inp: marrow.InputResult = marrow.Ui.text_edit("mse.robit.name", aux.name, "Robit", 32u32, marrow.rect(ox + 10.0f32, oy + 18.0f32, 100.0f32, 14.0f32), 0u8)
             next_name = inp.value
             cyc_skin = mgs_button(th, "mse.robit.skin", robit_skin_name(r.skin_id), true, marrow.rect(ox + 10.0f32, oy + 36.0f32, 62.0f32, 14.0f32))
             go_home = mgs_button(th, "mse.robit.home", "Home", true, marrow.rect(ox + 76.0f32, oy + 36.0f32, 34.0f32, 14.0f32))
@@ -2428,7 +2428,7 @@ pub fn render_robit_panel_screen(
         },
         .Rename => {
             kit_vanilla.mc_label_sdk(th, "mse.robit.rename_lbl", "Name:", ox + 10.0f32, oy + 20.0f32)
-            let inp: marrow.InputResult = marrow.UiV2.text_edit("mse.robit.rename_input", aux.name, "Robit", 32u32, marrow.rect(ox + 10.0f32, oy + 32.0f32, 136.0f32, 14.0f32), 0u8)
+            let inp: marrow.InputResult = marrow.Ui.text_edit("mse.robit.rename_input", aux.name, "Robit", 32u32, marrow.rect(ox + 10.0f32, oy + 32.0f32, 136.0f32, 14.0f32), 0u8)
             next_name = inp.value
         },
         .Skin => {
@@ -2465,6 +2465,6 @@ pub fn render_robit_screen(
     aux: RobitAuxState,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> RobitScreenAction needs { marrow.UiV2 } {
+) -> RobitScreenAction needs { marrow.Ui } {
     render_robit_panel_screen(r, aux, RobitPanelTab.from_core(aux.active_tab), MEK_SECURITY_PUBLIC, opts, mut sess).core
 }

@@ -1,6 +1,6 @@
 namespace mekanism
 
-// End-to-end live lifecycle tests under `marrow.SimHostV2` covering:
+// End-to-end live lifecycle tests under `marrow.SimHost` covering:
 // 1. All 228 upstream Mekanism + MekanismGenerators block registry hashes (`mek_block_from_hash` & `mek_block_id_from_hash`).
 // 2. Full vertical slice: `on_init` -> `on_chunk_gen` (ores + salt) -> `on_block_place` x10 ->
 //    `on_block_interact` -> `on_hud_2d` (36-slot inv sync, `gui_sdk` rendering, clicking actions,
@@ -8,7 +8,7 @@ namespace mekanism
 //    GaugeDropper, PortableTeleporter, MekaTool, AtomicDisassembler, Flamethrower, NetworkReader,
 //    SeismicReader, PortableQioDashboard, Robit) -> `on_net_c2s` (JEI `[+]` & `ghost_set`) +
 //    `on_net_s2c` state apply -> `on_server_tick` + cross-mod `PortBus` ->
-//    `on_world_render_instanced` (`Core.camera_pose()` + `partial_tick`) ->
+//    `on_world_render_instanced` (`Gpu.camera_pose()` + `partial_tick`) ->
 //    `on_combat_damage` (MekaSuit + Hazmat + FreeRunners) -> `on_chunk_unload`/`on_chunk_load` ->
 //    `on_world_save` -> reset -> `on_world_load` -> `on_block_break` (MCP1 drop preservation +
 //    PortBus unregister) -> `on_shutdown` (GPU handle release).
@@ -341,7 +341,7 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
         sc += 1i32
     }
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // 1. on_init
         on_init()
         let s0: MekLiveSnapshot = mek_live_state_snapshot()
@@ -614,7 +614,7 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
         let port_snap: MekPortBusSnapshot = mek_live_port_snapshot()
         assert port_snap.present && port_snap.registered_count > 0u64
 
-        // 9. on_world_render_instanced using live Core.camera_pose() + partial_tick
+        // 9. on_world_render_instanced using live Gpu.camera_pose() + partial_tick
         mhvt_set_camera(sim, 0i32, 4.0f64, 65.0f64, 0.0f64, 0.375f32)
         marrow.sim_advance_frame(sim)
         on_world_render_instanced()
@@ -719,7 +719,7 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
     mhvt_set_viewport(sim, 800i32, 480i32)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         on_init()
         mhvt_place_ev(sim, MEK_NS, "basic_fluid_tank", 0i32, 0i32, 64i32, 0i32, 0u32)
         mhvt_place_ev(sim, MEK_NS, "basic_chemical_tank", 0i32, 2i32, 64i32, 0i32, 0u32)
@@ -977,7 +977,7 @@ test "mek_portbus_fluid_canonical_81_units_and_residual_preservation" {
     assert marrow.sim_port_register_full(sim, sink_key, MHVT_SLOT_EXT, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 80i64, 0u32)
 
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
         assert mhvt_port_cap(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID) == cap_mb * unit
         assert mhvt_port_cap(sim, 0i32, 20i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID) == resource.I64_MAX
@@ -985,12 +985,12 @@ test "mek_portbus_fluid_canonical_81_units_and_residual_preservation" {
 
     // Push exactly 81 canonical units (1 mB) into tank 0's insert-only WEST face from external slot 9.
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, 81i64, false) == 81i64
     }
 
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u32 = MekLiveState.step_port_bus(mut live)
     }
     // Tank 0 credited exact 1 mB (NOT 81 mB!) and endpoint buffer is 0.
@@ -1004,12 +1004,12 @@ test "mek_portbus_fluid_canonical_81_units_and_residual_preservation" {
     // Also expand sink capacity to 100 units -> tank 1 exports exact 1 mB = 81 units (leaves 1 mB in tank 1).
     assert marrow.sim_port_register_full(sim, sink_key, MHVT_SLOT_EXT, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 100i64, 0u32)
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, 100i64, false) == 100i64
     }
 
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u32 = MekLiveState.step_port_bus(mut live)
     }
     assert live.state.standalone_tanks[0u64].amount_mb == 2i64
@@ -1019,11 +1019,11 @@ test "mek_portbus_fluid_canonical_81_units_and_residual_preservation" {
 
     // Push another 62 units (19 + 62 = 81) -> credits 1 more mB (total 3 mB) with 0 residual.
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, 62i64, false) == 62i64
     }
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u32 = MekLiveState.step_port_bus(mut live)
     }
     assert live.state.standalone_tanks[0u64].amount_mb == 3i64
@@ -1041,7 +1041,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
     let fe_key: u64 = tx_energy_key().bits
 
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         let h: u64 = mhvt_load_handle()
@@ -1072,7 +1072,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
 
     // External mod pushes 5,000 FE, 12 meta-items, 100 fluid units, and 250 mB chemical into insert-only faces.
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_key, 0u32, 5_000i64, false) == 5_000i64
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, ore.bits, 5u32, 12i64, false) == 12i64
         assert marrow.WorldWrite.port_insert(0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, 100i64, false) == 100i64
@@ -1081,7 +1081,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
 
     // One on_server_tick drains all 4 insert-only buffers via owner-only port_sync_state with 0 stranded loss.
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u64 = on_server_tick()
         let h: u64 = mhvt_load_handle()
         if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
@@ -1099,7 +1099,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
     assert mhvt_port_amount(sim, 0i32, 20i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL) == 0i64
 
     // Preserve unaccepted 19-unit fluid residual across side-config disable -> re-enable -> on_world_save -> on_world_load!
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let h: u64 = mhvt_load_handle()
         if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
             let live: MekLiveState = move value
@@ -1115,13 +1115,13 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
     assert mhvt_port_amount(sim, 0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID) == 19i64
 
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_key, 0u32, 1_200i64, false) == 1_200i64
     }
 
     // on_world_save -> on_shutdown (must unregister ports and persist buffers) -> on_init -> on_world_load.
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_world_save()
         // Push an extra 300 FE into a separate EnergyCube right before shutdown to verify shutdown reclaim!
         let h: u64 = mhvt_load_handle()
@@ -1134,11 +1134,11 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
         }
     }
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.WorldWrite.port_insert(0i32, 30i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_key, 0u32, 300i64, false) == 300i64
     }
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         on_shutdown()
         assert marrow.sim_port_get(sim, marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)).is_none()
         assert marrow.sim_port_get(sim, marrow.port_endpoint_key(0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID)).is_none()
@@ -1197,7 +1197,7 @@ test "mek_on_hud_2d_escape_calls_worldwrite_close_screen" {
     mhvt_set_viewport(sim, 1280i32, 720i32)
 
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         mhvt_place_ev(sim, MEK_NS, "enrichment_chamber", 0i32, 0i32, 64i32, 0i32, 0u32)
@@ -1253,7 +1253,7 @@ test "mek_f5_net_c2s_recipe_transfer_guard_and_passive_lava_heat" {
     let pkt_view: [u8] = net.BitWriter.flush_view(mut bw)
 
     marrow.sim_set_active_mod_slot(sim, 8u16)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
 
@@ -1328,7 +1328,7 @@ priv fn mhvt_copy_blob(
     key: u64,
 ) -> Vec<u8> {
     let out: Vec<u8> = Vec.new<u8>()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let probe: [u8; 0] = []
         let n: i64 = marrow.Save.load_blob(key, mut probe)
         if n > 0i64 {
@@ -1349,7 +1349,7 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
     let coal_raw: u64 = content.id_hash("minecraft", "coal")
     let wkey: u64 = save.world_save_schema_hash(MEK_NS)
 
-    provide { marrow.SimHostV2(sim1) } {
+    provide { marrow.SimHost(sim1) } {
         mek_reset_live_state()
         on_init()
         mhvt_place_ev(sim1, "mekanismgenerators", "heat_generator", 0i32, 4i32, 64i32, 0i32, 0u32)
@@ -1375,7 +1375,7 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
     defer marrow.sim_close(move sim2)
     let _p18: ai.EntityId = marrow.sim_add_player(sim2, 18u32, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 2.0f64 })
     let cobble_raw: u64 = content.id_hash("minecraft", "cobblestone")
-    provide { marrow.SimHostV2(sim2) } {
+    provide { marrow.SimHost(sim2) } {
         assert marrow.WorldWrite.set_player_slot(18u32, 0u16, marrow.StackHandle {
             key: resource.key_from_bits(cobble_raw),
             amount: 16i64,
@@ -1386,7 +1386,7 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
     let hg_hash: u64 = content.id_hash("mekanismgenerators", "heat_generator")
     let mi_hash: u64 = content.id_hash("mekanism", "metallurgic_infuser")
 
-    provide { marrow.SimHostV2(sim2) } {
+    provide { marrow.SimHost(sim2) } {
         mek_reset_live_state()
         on_init()
         assert marrow.Save.save_blob(wkey, saved_world.view_of())
@@ -1478,7 +1478,7 @@ test "mek_hooks_v2_escape_single_tap_on_input_client_tick_and_hud" {
     let _p: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 2.0f64 })
     mhvt_set_viewport(sim, 640i32, 360i32)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         mhvt_place_ev(sim, "mekanismgenerators", "heat_generator", 0i32, 2i32, 64i32, 0i32, 0u32)

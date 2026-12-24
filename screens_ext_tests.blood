@@ -295,7 +295,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
     let b_sess: storage.ContainerSession = mek_ext_build_session(.ThermoelectricBoiler, 1u64, 1u32, 0i32, 0i32, 64i32, 0i32)
     marrow.sim_click(s, "mse.boiler.tab_stats")
     marrow.sim_click(s, "mse.boiler.unit")
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let act: BoilerScreenAction = render_boiler_screen(Boiler.new(2u32), BoilerViewOpts.default(), MekExtRenderOpts.survival(false), mut b_sess)
         assert act.stats_tab && act.temp_celsius
         let _: BoilerScreenAction = render_boiler_screen(Boiler.new(2u32), BoilerViewOpts { stats_tab: true, temp_celsius: true }, MekExtRenderOpts.survival(true), mut b_sess)
@@ -304,7 +304,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
     // Evap
     let e_sess: storage.ContainerSession = mek_ext_build_session(.ThermalEvaporation, 1u64, 2u32, 0i32, 0i32, 64i32, 0i32)
     let evap: EvapWrap = EvapWrap.new(0i32, set_make_mb(0i32, 0i32, 0i32, 4u32, 6u32, 4u32, 2u32), 300_000i64, .WaterToBrine)
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let _: EvapScreenAction = render_evap_screen(evap, false, MekExtRenderOpts.survival(false), mut e_sess)
     }
 
@@ -312,7 +312,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
     let i_sess: storage.ContainerSession = mek_ext_build_session(.InductionMatrix, 1u64, 3u32, 0i32, 0i32, 64i32, 0i32)
     let mat: InductionMatrix = InductionMatrix.new(0i32, set_make_mb(0i32, 0i32, 0i32, 3u32, 3u32, 3u32, 1u32))
     marrow.sim_click(s, "mse.ind.tab_stats")
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let ia: InductionScreenAction = render_induction_screen(mat, false, MekExtRenderOpts.survival(true), mut i_sess)
         assert ia.stats_tab
     }
@@ -320,7 +320,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
     // SPS
     let sps_sess: storage.ContainerSession = mek_ext_build_session(.Sps, 1u64, 4u32, 0i32, 0i32, 64i32, 0i32)
     let sps: Sps = Sps.new(0i32, set_make_mb(0i32, 0i32, 0i32, 7u32, 7u32, 7u32, 2u32), 3u32)
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let _: SpsScreenAction = render_sps_screen(sps, MekExtRenderOpts.survival(false), mut sps_sess)
     }
 
@@ -328,7 +328,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
     let a_sess: storage.ContainerSession = mek_ext_build_session(.FormulaicAssemblicator, 1u64, 5u32, 0i32, 0i32, 64i32, 0i32)
     marrow.sim_click(s, "mse.asm.btn_encode")
     marrow.sim_click(s, "mse.asm.tog_auto")
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let aa: AssemblicatorScreenAction = render_assemblicator_screen(FormulaicAssemblicator.new(), MekExtRenderOpts.survival(false), mut a_sess)
         assert aa.encode_clicked && aa.auto_mode
     }
@@ -350,7 +350,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
         status: TeleporterStatusInfo { status: .Ready, has_dest: true, dest_dim: 0i32, dest_x: 1i32, dest_y: 64i32, dest_z: 2i32, cost: 1_000i64 }
     }
     marrow.sim_click(s, "mse.tp.btn_go")
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let ta: TeleporterScreenAction = render_teleporter_screen(tp_view, MekExtRenderOpts.survival(true), mut tp_sess)
         assert ta.teleport_clicked
     }
@@ -370,7 +370,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
         temp_celsius: false
     }
     marrow.sim_click(s, "mse.qe.eject")
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let qa: EntangloporterScreenAction = render_entangloporter_screen(qe_view, MekExtRenderOpts.survival(false), mut qe_sess)
         assert qa.auto_eject
     }
@@ -381,7 +381,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
     let _: Option<u64> = LogisticalSorterState.add_filter(mut sorter, .ItemStack, 123u64, "Iron", 2u8)
     marrow.sim_click(s, "mse.ls.single")
     marrow.sim_click(s, "mse.ls.def_col")
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let la: SorterScreenAction = render_sorter_screen(sorter, 0i32, MekExtRenderOpts.survival(false), mut ls_sess)
         assert la.single_item && la.cycle_default_color
     }
@@ -398,7 +398,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
         level: 2u8
     }]
     marrow.sim_click(s, "mse.ms.btn_install")
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let ma: ModStationScreenAction = render_mod_station_screen(50_000i64, 100_000i64, ms_entries, 0i32, MekExtRenderOpts.survival(true), mut ms_sess)
         assert ma.install_clicked
     }
@@ -411,7 +411,7 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
     let ti: u64 = 0u64
     while ti < 5u64 {
         raux.active_tab = tabs[ti]
-        provide { marrow.SimHostV2(s) } {
+        provide { marrow.SimHost(s) } {
             let _: RobitScreenAction = render_robit_screen(rob, raux, MekExtRenderOpts.survival(false), mut r_sess)
         }
         ti += 1u64
@@ -420,14 +420,14 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
     let pti: u8 = 0u8
     while pti < ROBIT_PANEL_TAB_COUNT {
         let .Some(ptab) = RobitPanelTab.from_u8(pti) else { assert false; return }
-        provide { marrow.SimHostV2(s) } {
+        provide { marrow.SimHost(s) } {
             let pa: RobitPanelScreenAction = render_robit_panel_screen(rob, raux, ptab, MEK_SECURITY_PUBLIC, MekExtRenderOpts.survival(false), mut r_sess)
             assert pa.active_panel_tab == ptab
         }
         pti += 1u8
     }
     marrow.sim_click(s, "mse.robit.sec_cycle")
-    provide { marrow.SimHostV2(s) } {
+    provide { marrow.SimHost(s) } {
         let pa_sec: RobitPanelScreenAction = render_robit_panel_screen(rob, raux, .Security, MEK_SECURITY_PUBLIC, MekExtRenderOpts.survival(false), mut r_sess)
         assert pa_sec.cycle_security_clicked
     }
@@ -739,12 +739,12 @@ test "robit_chargepad_spawn_dock_and_tabs" {
     let _: i64 = ChargepadState.insert_energy(mut pad, 10_000i64)
 
     // Cannot spawn without placed Chargepad block.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert robit_spawn_on_chargepad(mut st, mut pad, 1_000i64).is_none()
     }
     assert mek_on_block_place(mut st, "mekanism:chargepad", 0i32, 3i32, 64i32, 3i32)
     let ridx: u64 = 0u64
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let .Some((idx, _)) = robit_spawn_on_chargepad(mut st, mut pad, 1_000i64) else {
             assert false
             return
@@ -870,7 +870,7 @@ test "mekatool_vein_mine_attack_teleport_and_mtlv" {
     assert MekaToolState.set_attack_mode(mut t, 4u8) == 4u8
     assert MekaToolState.install_module(mut t, TELEPORTATION, 1u8) == 1u8
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 55u32)
         marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 0i32, 55u32)
         marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, 55u32)
@@ -971,7 +971,7 @@ test "five_ore_chunk_gen_veins_and_deepslate_replacement" {
     let stone_id: u32 = 1001u32
     let deep_id: u32 = 1002u32
     let bedrock_id: u32 = 1003u32
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // Surround target with stone so air-discard does not trigger.
         marrow.WorldWrite.set_block(0i32, target.x, target.y, target.z, deep_id)
         marrow.WorldWrite.set_block(0i32, target.x + 1i32, target.y, target.z, stone_id)
@@ -1193,7 +1193,7 @@ test "sorter_add_material_and_gui_sdk_robit_8_tabs" {
     let sorter: LogisticalSorterState = LogisticalSorterState.new()
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mse.ls.add_mat")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let la: SorterScreenAction = render_sorter_screen(sorter, -1i32, MekExtRenderOpts.survival(false), mut ls_sess)
         assert la.add_mat_clicked && !la.add_item_clicked && !la.add_tag_clicked && !la.add_mod_clicked
     }
@@ -1213,7 +1213,7 @@ test "sorter_add_material_and_gui_sdk_robit_8_tabs" {
 
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mse.ls.add_mat")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_hud_2d_ext(mut st)
     }
     assert st.sorters[0u64].filters.len() == 0u64
@@ -1222,7 +1222,7 @@ test "sorter_add_material_and_gui_sdk_robit_8_tabs" {
     assert storage.ContainerSession.set_slot(mut st.ui.active_session, MSE_LS_SLOT_GHOST, storage.SlotStack.new(mat_key, 1i32, 1i32, 0u32))
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mse.ls.add_mat")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_hud_2d_ext(mut st)
     }
     assert st.sorters[0u64].filters.len() == 1u64
@@ -1261,7 +1261,7 @@ test "sorter_add_material_and_gui_sdk_robit_8_tabs" {
         let .Some(pt) = RobitPanelTab.from_u8(ti) else { assert false; return }
         marrow.sim_advance_frame(sim)
         marrow.sim_click(sim, tab_ids[ti.to_u64()])
-        provide { marrow.SimHostV2(sim) } {
+        provide { marrow.SimHost(sim) } {
             let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.Robit), mut st, mut sdk)
             assert a.kind == .RobitAction && a.index == 0u8 && a.value_u8 == ti
         }
@@ -1280,7 +1280,7 @@ test "sorter_add_material_and_gui_sdk_robit_8_tabs" {
     let sec0: u8 = st.ui.machine_security_mode
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.robit.sec_cycle")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.Robit), mut st, mut sdk)
         assert a.kind == .RobitAction && a.index == 7u8 && a.value_u8 == mek_gui_next_security_mode(sec0)
     }
@@ -1290,7 +1290,7 @@ test "sorter_add_material_and_gui_sdk_robit_8_tabs" {
     sdk.robit_name_draft = "Nova"
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.robit.name_apply")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.Robit), mut st, mut sdk)
         assert a.kind == .RobitAction && a.index == 6u8
     }
@@ -1299,7 +1299,7 @@ test "sorter_add_material_and_gui_sdk_robit_8_tabs" {
     sdk.robit_tab = MEK_GUI_SDK_ROBIT_SKIN
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.robit.skin_next")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.Robit), mut st, mut sdk)
         assert a.kind == .RobitAction && a.index == 5u8 && a.value_u8 == 1u8
     }

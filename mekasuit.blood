@@ -1102,8 +1102,8 @@ pub fn step_mekasuit_rig(mut rig: MekaSuitRig, inp: MekaSuitTickInput) -> MekaSu
 }
 
 /// Forwards the locomotion fields of `res` to the host via `marrow.World.player_set_move`.
-pub fn apply_mekasuit_movement(player_id: u32, res: MekaSuitTickResult) -> bool needs { marrow.World } {
-    marrow.World.player_set_move(
+pub fn apply_mekasuit_movement(player_id: u32, res: MekaSuitTickResult) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.player_set_move(
         player_id,
         res.move_flags,
         res.fly_speed,

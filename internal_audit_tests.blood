@@ -143,7 +143,7 @@ priv fn miat_budget_port_transfers(mut st: MekModState) {
     mek_step_port_transfers(mut st)
 }
 
-priv layer MiatNoopGpu(next_id: std.sync.Shared<std.sync.Mutex<u32>>): marrow.GpuV2 {
+priv layer MiatNoopGpu(next_id: std.sync.Shared<std.sync.Mutex<u32>>): marrow.Gpu {
     fn mesh_register(_asset_hash: u64) -> u32 { 0u32 }
     fn mesh_draw_instanced(mesh_id: u32, _instances: [marrow.MeshInstance]) { assert mesh_id != 0u32 }
     fn bones_upload(_first_bone: u16, _mats_3x4: [f32]) -> bool { false }
@@ -163,13 +163,13 @@ priv layer MiatNoopGpu(next_id: std.sync.Shared<std.sync.Mutex<u32>>): marrow.Gp
 }
 
 @budget(max_heap_allocs: 0)
-priv fn miat_budget_render_warm(mut cache: MekRenderCache, st: MekModState, t_sec: f32) -> u32 needs { marrow.GpuV2 } {
+priv fn miat_budget_render_warm(mut cache: MekRenderCache, st: MekModState, t_sec: f32) -> u32 needs { marrow.Gpu } {
     let rs: MekRenderStats = mek_submit_world_render(mut cache, st, t_sec, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     rs.meshes_registered
 }
 
 @budget(max_heap_allocs: 0)
-priv fn miat_budget_hud_hidden() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+priv fn miat_budget_hud_hidden() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     on_hud_2d()
 }
 
@@ -629,7 +629,7 @@ test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
     st.multiblocks.tanks.push(tk_far)
 
     let cache: MekRenderCache = MekRenderCache.new()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let s0: MekRenderStats = mek_submit_world_render(mut cache, st, 1.0e38f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
         assert s0.meshes_registered > 0u32
         // Extreme miner in range with i32.MAX does not trap.
@@ -643,7 +643,7 @@ test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
         MekRenderCache.release_gpu_handles(mut cache)
         assert miat_sim_upload_count(sim) == 0u64
     }
-    // Warm cache hit under @budget(max_heap_allocs: 0) using zero-alloc GpuV2 stub (SimHostV2 copies draw slices).
+    // Warm cache hit under @budget(max_heap_allocs: 0) using zero-alloc Gpu stub (SimHost copies draw slices).
     let next_id = std.sync.Shared.new_mutex<u32>(0u32)
     defer std.sync.Shared.release_mutex(move next_id)
     let wcache: MekRenderCache = MekRenderCache.new()
@@ -695,7 +695,7 @@ test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
     let sdk: MekGuiSdkState = MekGuiSdkState.new()
     st_rb.robits[0u64].skin_id = 255u8
     sdk.robit_tab = MEK_GUI_SDK_ROBIT_SKIN
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _ = mek_gui_sdk_render_screen(.Ext(.Robit), mut st_rb, mut sdk)
     }
     let st_upg: MekModState = MekModState.with_demo()
@@ -704,7 +704,7 @@ test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
     sdk.upgrade_install_key = 0u64
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "mgs.upg.install")
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _ = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st_upg, mut sdk)
     }
     assert st_upg.machines.upgrades[0u64].speed == before_spd
@@ -717,7 +717,7 @@ test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
         s.viewport_h = 720i32
         s.active_mod_slot = 1u16
     })
-    provide { marrow.SimHostV2(hsim) } {
+    provide { marrow.SimHost(hsim) } {
         on_init()
         let h_raw: str = marrow.Save.cfg_get("mekanism.__live_state_handle", "")
         let h_val: u64 = try { std.num.parse_u64_radix(h_raw, 16u8)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
@@ -766,7 +766,7 @@ test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
     gbytes.push_bytes(net.BitWriter.flush_view(mut gw))
     gbytes.push_byte(0xAAu8)
     marrow.sim_push_packet(sim, marrow.channel_hash(MEK_JEI_GHOST_SET_CHANNEL), 1u32, gbytes.view_of())
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.net_c2s(mut live_g) == 0u32
     }
     assert live_g.state.assemblicators[0u64].formula_grid[0u64] == 0u64
@@ -797,7 +797,7 @@ test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
         100_000i64,
         0u32,
     )
-    provide { marrow.SimHostV2(psim) } {
+    provide { marrow.SimHost(psim) } {
         let _ = MekLiveState.sync_port_bus(mut plive)
         let _ = MekLiveState.step_port_bus(mut plive)
     }
@@ -862,7 +862,7 @@ test "miat_tx_compaction_save_budget_and_reset_gpu_unregisters" {
     let live: MekLiveState = MekLiveState.new()
     assert mek_on_block_place(mut live.state, "laser", 0i32, 5i32, 64i32, 5i32)
     live.dirty = true
-    provide { marrow.SimHostV2(bsim) } {
+    provide { marrow.SimHost(bsim) } {
         assert MekLiveState.save_world(mut live)
     }
     assert !live.dirty
@@ -874,12 +874,12 @@ test "miat_tx_compaction_save_budget_and_reset_gpu_unregisters" {
         ai += 1u64
     }
     live.dirty = true
-    provide { marrow.SimHostV2(bsim) } {
+    provide { marrow.SimHost(bsim) } {
         assert !MekLiveState.save_world(mut live)
     }
     assert live.dirty
     let prev: MekLiveState = MekLiveState.new()
-    provide { marrow.SimHostV2(bsim) } {
+    provide { marrow.SimHost(bsim) } {
         assert MekLiveState.load_world(mut prev)
     }
     assert prev.state.lasers.len() == 1u64 && prev.state.assemblicators.len() == 0u64
@@ -893,7 +893,7 @@ test "miat_tx_compaction_save_budget_and_reset_gpu_unregisters" {
     })
     let seed: MekLiveState = MekLiveState.new()
     assert mek_on_block_place(mut seed.state, "basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
-    provide { marrow.SimHostV2(gsim) } {
+    provide { marrow.SimHost(gsim) } {
         assert MekLiveState.save_world(mut seed)
         on_init()
         assert on_world_load()
@@ -1044,7 +1044,7 @@ test "miat_returned_item_spill_position_persistence_and_drop_once" {
     // Persist before any live tick delivers it, then reload and verify one drop at exact position.
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.save_world(mut seed)
         mek_reset_live_state()
         on_init()
@@ -1054,14 +1054,14 @@ test "miat_returned_item_spill_position_persistence_and_drop_once" {
     assert d0 == 0u64
 
     // Unloaded chunk retains pending_spilled across on_server_tick until the chunk loads.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u64 = on_server_tick()
     }
     let d_unloaded: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
     assert d_unloaded == 0u64
 
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u64 = on_server_tick()
     }
     let (d1, d1_ok, d1_sum): (u64, bool, i64) =
@@ -1091,7 +1091,7 @@ test "miat_returned_item_spill_position_persistence_and_drop_once" {
     assert d1 == 3u64 && d1_ok && d1_sum == 3i64
 
     // Repeat ticks and save/reload cycles must not duplicate the dropped stack.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u64 = on_server_tick()
         assert on_world_save()
         mek_reset_live_state()
@@ -1242,7 +1242,7 @@ test "miat_unloaded_dimension_spill_257_retained_until_loaded" {
     let probe: MekLiveState = MekLiveState.new()
     probe.dirty = false
     TransmitterGrid.push_spilled(mut probe.state.transmitters, resource.stack_new(k_item, 257i64), p_unloaded)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.flush_pending_spilled_loaded(mut probe) == 0u32
     }
     assert !probe.dirty
@@ -1255,7 +1255,7 @@ test "miat_unloaded_dimension_spill_257_retained_until_loaded" {
     TransmitterGrid.push_spilled(mut seed.state.transmitters, resource.stack_new(tx_energy_key(), 500i64), p_unloaded)
     TransmitterGrid.push_spilled(mut seed.state.transmitters, resource.stack_new(k_other, 2i64), p_loaded)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.save_world(mut seed)
         mek_reset_live_state()
         on_init()
@@ -1287,7 +1287,7 @@ test "miat_unloaded_dimension_spill_257_retained_until_loaded" {
 
     // Loading chunk (-1, -2) in dim 1 delivers all 257 units across two ticks (256 + 1) at exact coords.
     marrow.sim_set_chunk_loaded(sim, 1i32, -1i32, -2i32, true)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u64 = on_server_tick()
     }
     let after_t4: i64 = std.sync.Shared.with_mutex<marrow.SimState, i64>(sim, |mut s: marrow.SimState| -> i64 {
@@ -1301,7 +1301,7 @@ test "miat_unloaded_dimension_spill_257_retained_until_loaded" {
     })
     assert after_t4 == 256i64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u64 = on_server_tick()
         let _: u64 = on_server_tick()
         on_shutdown()
@@ -1434,7 +1434,7 @@ test "miat_break_dedup_survival_creative_and_mcp1_cancel" {
     let k_ore: resource.ResourceKey = recipe_item_key(MEK_NS, "raw_osmium")
     let k_cube: u64 = recipe_mek_key("basic_energy_cube")
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
 
@@ -1538,7 +1538,7 @@ priv layer MiatCanonOnlyData(
     salt_id: u32,
     ore_id: u32,
     ore_hash: u64,
-) : marrow.DataV2 {
+) : marrow.Data {
     fn tag_has(_tag_hash: u64, _key: resource.ResourceKey) -> bool { false }
     fn recipe_count() -> u32 { 0u32 }
     fn find_def_id(table_idx: u8, id_hash: u64) -> Option<u32> {
@@ -1597,8 +1597,8 @@ test "miat_chunk_gen_canonical_hash_and_resolved_ore_ids" {
     let matched: u16 = mek_ore_replace_host(vt.ore_id, false)
     let want_hash: u64 = content.id_hash(MEK_NS, miat_ore_path_for(matched))
 
-    // Empty DataV2 leaves arbitrary non-zero block 999 untouched and returns 0.
-    provide { marrow.SimHostV2(sim) } {
+    // Empty Data leaves arbitrary non-zero block 999 untouched and returns 0.
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z, 999u32)
@@ -1619,8 +1619,8 @@ test "miat_chunk_gen_canonical_hash_and_resolved_ore_ids" {
     }
 
     // With canonical_hash only (find_def_id returns None for minecraft:granite/stone), granite is
-    // replaced with the resolved DataV2 ore ID (777u32) instead of hardcoded BLK_ID_*.
-    provide { marrow.SimHostV2(sim) } {
+    // replaced with the resolved Data ore ID (777u32) instead of hardcoded BLK_ID_*.
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z, 102u32)
         marrow.WorldWrite.set_block(0i32, vt.x + 1i32, vt.y, vt.z, 101u32)
         marrow.WorldWrite.set_block(0i32, vt.x - 1i32, vt.y, vt.z, 101u32)
@@ -1628,7 +1628,7 @@ test "miat_chunk_gen_canonical_hash_and_resolved_ore_ids" {
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y - 1i32, vt.z, 101u32)
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z + 1i32, 101u32)
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z - 1i32, 101u32)
-        provide { marrow.DataV2 = MiatCanonOnlyData(101u32, 102u32, 104u32, 888u32, 777u32, want_hash) } {
+        provide { marrow.Data = MiatCanonOnlyData(101u32, 102u32, 104u32, 888u32, 777u32, want_hash) } {
             assert on_chunk_gen() >= 1u32
         }
         assert marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z) == 777u32
@@ -1681,7 +1681,7 @@ test "miat_keybinds_all_10_registered_and_polled_zero_alloc" {
     assert MekLiveState.keybind_held_mask(idle_live) == 0u16
     assert MekLiveState.last_keybind_pressed_mask(idle_live) == 0u16
 
-    // Poll all 10 keybinds via on_client_tick on SimHostV2.
+    // Poll all 10 keybinds via on_client_tick on SimHost.
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
@@ -1689,7 +1689,7 @@ test "miat_keybinds_all_10_registered_and_polled_zero_alloc" {
         s.viewport_w = 800i32
         s.viewport_h = 480i32
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         let h_box: u64 = miat_load_live_handle()
@@ -1799,7 +1799,7 @@ test "miat_slot_item_view_canonical_key_and_count" {
     let want_hash: u64 = content.id_hash(MEK_NS, "ingot_osmium")
     let sess: storage.ContainerSession = mek_ext_build_session(.FormulaicAssemblicator, 1u64, 1u32, 0i32, 0i32, 64i32, 0i32)
     assert storage.ContainerSession.set_slot(mut sess, MSE_ASM_SLOT_STOCK_START, storage.SlotStack.new(want_hash, 17i32, 64i32, 3u32))
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: AssemblicatorScreenAction = render_assemblicator_screen(
             FormulaicAssemblicator.new(),
             MekExtRenderOpts.survival(false),
@@ -1832,7 +1832,7 @@ test "miat_slot_item_view_canonical_key_and_count" {
     st.ui.player_inv_keys[0u64] = want_hash
     st.ui.player_inv_amounts[0u64] = 42i64
     let sdk: MekGuiSdkState = MekGuiSdkState.new()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.EnrichmentChamber, mut st, mut sdk)
     }
     let found_sdk: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
@@ -1915,7 +1915,7 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
     let k_ore: resource.ResourceKey = recipe_item_key(MEK_NS, "raw_osmium")
     let k_energy: u64 = content.id_hash("marrow", "energy")
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
 
@@ -2189,7 +2189,7 @@ test "miat_pending_mcp1_shutdown_dedup_and_corrupt_rejection" {
     let valid_canon: Vec<u8> = miat_make_cube_mcp1_bytes(123_456i64)
     assert valid_canon.len() > 0u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
 
@@ -2528,7 +2528,7 @@ test "miat_pending_mcp1_transient_drop_stays_pending_without_spam" {
     let calls = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex<u64>(move calls)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
 
@@ -2694,7 +2694,7 @@ test "miat_pending_mcp1_detached_across_worlds_and_failed_load" {
     let k_cube: u64 = recipe_mek_key("basic_energy_cube")
     let main_key: u64 = save.world_save_schema_hash(MEK_NS)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
 
@@ -2854,7 +2854,7 @@ test "miat_mcp1_ownership_reclaim_same_limit_across_reload" {
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
     let k_cube: u64 = recipe_mek_key("basic_energy_cube")
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
 
@@ -3076,7 +3076,7 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
     let calls = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex<u64>(move calls)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         let h_box: u64 = miat_load_live_handle()
@@ -3331,7 +3331,7 @@ test "miat_legacy_mcp1_rows_stay_pinned_across_saves_and_placement" {
     let legacy_mid: u32 = 7u32
     let legacy_canon: Vec<u8> = miat_make_cube_mcp1_bytes(450_000i64)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         assert on_world_save()
@@ -3459,7 +3459,7 @@ test "miat_world_switch_resets_handheld_player_fields" {
     marrow.sim_set_active_mod_slot(sim, 9u16)
     let main_key: u64 = save.world_save_schema_hash(MEK_NS)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         let h_box: u64 = miat_load_live_handle()
@@ -3641,25 +3641,25 @@ priv layer MiatComponentInternOrderWorldWrite(
     probe: std.sync.Shared<std.sync.Mutex<MiatInternProbe>>,
 ): marrow.WorldWrite {
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_block(dim, x, y, z, state_id) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.set_block(dim, x, y, z, state_id) }
     }
     fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.fill_box(dim, x0, y0, z0, x1, y1, z1, state_id) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.fill_box(dim, x0, y0, z0, x1, y1, z1, state_id) }
     }
     fn spawn_entity(def_id: u32, dim: i32, pos: marrow.Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.spawn_entity(def_id, dim, pos, half_w, height, max_hp) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.spawn_entity(def_id, dim, pos, half_w, height, max_hp) }
     }
     fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.apply_damage(target, damage_type, amount, attacker) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.apply_damage(target, damage_type, amount, attacker) }
     }
     fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32, flags: u16) {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
     }
     fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_player_slot(player_id, slot, stack) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.set_player_slot(player_id, slot, stack) }
     }
     fn set_carried(player_id: u32, stack: marrow.StackHandle) -> bool {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_carried(player_id, stack) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.set_carried(player_id, stack) }
     }
     fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
         let meta: u32 = resource.key_meta_hash(stack.key)
@@ -3690,7 +3690,7 @@ priv layer MiatComponentInternOrderWorldWrite(
         if mode == 2u8 {
             return ai.EntityId.from_parts(idx.to_u32(), MHK_TRANSIENT_ENTITY_GEN)
         }
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.drop_item(dim, pos, stack) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.drop_item(dim, pos, stack) }
     }
     fn storage_transfer(
         dim: i32,
@@ -3702,39 +3702,39 @@ priv layer MiatComponentInternOrderWorldWrite(
         signed_delta: i64,
         simulate: bool,
     ) -> marrow.TransferResult {
-        provide { marrow.SimHostV2(s) } {
+        provide { marrow.SimHost(s) } {
             marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate)
         }
     }
     fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32) {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.mark_section_dirty(dim, sx, sy, sz) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.mark_section_dirty(dim, sx, sy, sz) }
     }
     fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.open_screen(player_id, screen_id, dim, x, y, z) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.open_screen(player_id, screen_id, dim, x, y, z) }
     }
     fn port_register(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, access: u8, capacity: i64) -> bool {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_register(dim, x, y, z, face, domain, access, capacity) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_register(dim, x, y, z, face, domain, access, capacity) }
     }
     fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> bool {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_unregister(dim, x, y, z, face, domain) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_unregister(dim, x, y, z, face, domain) }
     }
     fn port_insert(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, resource_hash: u64, meta_id: u32, amount: i64, simulate: bool) -> i64 {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_insert(dim, x, y, z, face, domain, resource_hash, meta_id, amount, simulate) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_insert(dim, x, y, z, face, domain, resource_hash, meta_id, amount, simulate) }
     }
     fn port_extract(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, resource_hash: u64, meta_id: u32, max_amount: i64, simulate: bool) -> i64 {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_extract(dim, x, y, z, face, domain, resource_hash, meta_id, max_amount, simulate) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_extract(dim, x, y, z, face, domain, resource_hash, meta_id, max_amount, simulate) }
     }
     fn port_transfer(src_dim: i32, sx: i32, sy: i32, sz: i32, sface: u8, dst_dim: i32, dx: i32, dy: i32, dz: i32, dface: u8, domain: u8, resource_hash: u64, meta_id: u32, max_amount: i64) -> i64 {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_transfer(src_dim, sx, sy, sz, sface, dst_dim, dx, dy, dz, dface, domain, resource_hash, meta_id, max_amount) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_transfer(src_dim, sx, sy, sz, sface, dst_dim, dx, dy, dz, dface, domain, resource_hash, meta_id, max_amount) }
     }
     fn player_effect(player_entity_id: u64, effect_hash: u64, duration_ticks: i32, amplifier: u8, ambient: bool, show_particles: bool) -> bool {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.player_effect(player_entity_id, effect_hash, duration_ticks, amplifier, ambient, show_particles) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.player_effect(player_entity_id, effect_hash, duration_ticks, amplifier, ambient, show_particles) }
     }
     fn port_sync_state(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, resource_hash: u64, meta_id: u32, amount: i64) -> bool {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_sync_state(dim, x, y, z, face, domain, resource_hash, meta_id, amount) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_sync_state(dim, x, y, z, face, domain, resource_hash, meta_id, amount) }
     }
     fn close_screen() -> bool {
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.close_screen() }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.close_screen(marrow.LOCAL_PLAYER_ID) }
     }
     fn component_intern(meta_id: u32, payload: [u8]) -> bool {
         let deny: bool = std.sync.Shared.with_mutex<MiatInternProbe, bool>(probe, |mut p: MiatInternProbe| -> bool {
@@ -3746,7 +3746,7 @@ priv layer MiatComponentInternOrderWorldWrite(
         if deny {
             return false
         }
-        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.component_intern(meta_id, payload) }
+        provide { marrow.SimHost(s) } { marrow.WorldWrite.component_intern(meta_id, payload) }
     }
 }
 
@@ -3770,7 +3770,7 @@ test "miat_mcp1_blood_range_intern_order_and_fault_recovery" {
     let probe = std.sync.Shared.new_mutex<MiatInternProbe>(miat_intern_probe_new())
     defer std.sync.Shared.release_mutex<MiatInternProbe>(move probe)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         let h_box: u64 = miat_load_live_handle()
@@ -3947,7 +3947,7 @@ test "miat_mcp1_legacy_low_id_skips_host_intern_and_suppress_drops_scope" {
     let probe = std.sync.Shared.new_mutex<MiatInternProbe>(miat_intern_probe_new())
     defer std.sync.Shared.release_mutex<MiatInternProbe>(move probe)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         assert on_world_save()
@@ -4133,7 +4133,7 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
     let probe = std.sync.Shared.new_mutex<MiatInternProbe>(miat_intern_probe_new())
     defer std.sync.Shared.release_mutex<MiatInternProbe>(move probe)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
 
@@ -4415,7 +4415,7 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
     let k_cube: u64 = recipe_mek_key("basic_energy_cube")
     let probe = std.sync.Shared.new_mutex<MiatInternProbe>(miat_intern_probe_new())
     defer std.sync.Shared.release_mutex<MiatInternProbe>(move probe)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         let h_box: u64 = miat_load_live_handle()
@@ -4466,7 +4466,7 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
     let _peid2 = marrow.sim_add_player(sim2, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
     marrow.sim_set_active_mod_slot(sim2, 9u16)
     marrow.sim_set_chunk_loaded(sim2, 0i32, 0i32, 0i32, true)
-    provide { marrow.SimHostV2(sim2) } {
+    provide { marrow.SimHost(sim2) } {
         mek_reset_live_state()
         on_init()
         let h_box2: u64 = miat_load_live_handle()
@@ -4638,7 +4638,7 @@ test "miat_mcp1_disjoint_partition_remaps_legacy_and_preserves_foreign_ids" {
     let probe = std.sync.Shared.new_mutex<MiatInternProbe>(miat_intern_probe_new())
     defer std.sync.Shared.release_mutex<MiatInternProbe>(move probe)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         mek_reset_live_state()
         on_init()
         assert on_world_save()

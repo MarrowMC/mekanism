@@ -1,6 +1,6 @@
 namespace mekanism
 
-// End-to-end `marrow.SimHostV2` tests for Mekanism's canonical cross-mod `PortBus`
+// End-to-end `marrow.SimHost` tests for Mekanism's canonical cross-mod `PortBus`
 // integration (mod slot 8 <-> mod slot 9 across Item, Fluid, Energy, and Chemical),
 // topology-only registration tracking, break/unform unregister cleanup, `player_pos` /
 // `player_dim` render-camera fallback, and `player_slot_get` / `set_player_slot` sync.
@@ -224,7 +224,7 @@ test "mek_portbus_energy_cross_mod_cube_generator_cable_and_side_config" {
     )
 
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (reg1, unreg1): (u32, u32) = MekLiveState.sync_port_bus(mut live)
         assert reg1 > 0u32 && unreg1 == 0u32
         let calls_after_1: u64 = live.port_register_calls
@@ -242,7 +242,7 @@ test "mek_portbus_energy_cross_mod_cube_generator_cable_and_side_config" {
 
     // Cross-mod ownership collision rejected for slot 9.
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !marrow.WorldWrite.port_register(0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_NONE, 1i64)
         let nb_seen: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 0i32, 64i32, 1i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY)
         assert nb_seen.present && nb_seen.owner_mod_slot == MPBT_SLOT_MEK
@@ -252,7 +252,7 @@ test "mek_portbus_energy_cross_mod_cube_generator_cable_and_side_config" {
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
     let t: u64 = 0u64
     while t < 4u64 {
-        provide { marrow.SimHostV2(sim) } {
+        provide { marrow.SimHost(sim) } {
             let _: u32 = MekLiveState.step_port_bus(mut live)
         }
         t += 1u64
@@ -530,7 +530,7 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
     )
 
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (r0, u0): (u32, u32) = MekLiveState.sync_port_bus(mut live)
         assert r0 > 0u32 && u0 == 0u32
         // External push into Mekanism's FluidTank SOUTH PORT_ACCESS_BOTH endpoint (Pattern B, canonical 81 units/mB).
@@ -541,7 +541,7 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
     // Run 4 ticks so multi-tick rate-limited transfers complete.
     let step: u64 = 0u64
     while step < 4u64 {
-        provide { marrow.SimHostV2(sim) } {
+        provide { marrow.SimHost(sim) } {
             let _: u32 = MekLiveState.step_port_bus(mut live)
         }
         step += 1u64
@@ -574,7 +574,7 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
 
     // Verify explicit FluidTank SideConfig restricts faces and disables unconfigured sides.
     assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 20i32, world_pool.FACE_EAST, MEK_PORT_MASK_FLUID, .Input)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (rr, uu): (u32, u32) = MekLiveState.sync_port_bus(mut live)
         assert rr == 1u32 && uu == 5u32
     }
@@ -582,7 +582,7 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
     let prev_ft_nb: i64 = mpbt_expect_port(sim, 0i32, 1i32, 64i32, 20i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount
     live.state.standalone_tanks[0u64].content_key = water.bits
     live.state.standalone_tanks[0u64].amount_mb = 500i64
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: u32 = MekLiveState.step_port_bus(mut live)
     }
     assert mpbt_expect_port(sim, 0i32, 1i32, 64i32, 20i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount == prev_ft_nb
@@ -646,7 +646,7 @@ test "mek_portbus_formed_multiblock_and_canonical_hooks_lifecycle" {
     )
 
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.save_world(mut seed)
         on_init()
         assert on_world_load()
@@ -712,7 +712,7 @@ test "mek_portbus_formed_multiblock_and_canonical_hooks_lifecycle" {
 
     // Slot 9 can cleanly reclaim the broken EnergyCube's position.
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !marrow.WorldRead.port_query_neighbor(0i32, 50i32, 64i32, 1i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).present
         assert marrow.WorldWrite.port_register(0i32, 50i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, 1_000i64)
     }
@@ -725,15 +725,15 @@ test "mek_portbus_render_camera_player_pos_fallback" {
     let seed: MekLiveState = MekLiveState.new()
     assert MekLiveState.place_block(mut seed, "mekanism:basic_energy_cube", 0i32, 1_000i32, 64i32, 0i32)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.save_world(mut seed)
         on_init()
         assert on_world_load()
     }
 
-    // Absent MEK_SAVE_KEY_RENDER_CAM: uses live WorldRead.player_pos() / player_dim().
+    // Absent MEK_SAVE_KEY_RENDER_CAM: uses live WorldRead.player_pos(marrow.LOCAL_PLAYER_ID) / player_dim().
     mpbt_sim_set_player_pose(sim, 0i32, 1_000.0f64, 64.0f64, 0.0f64)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         on_world_render_instanced()
         let r1: MekRenderSnapshot = mek_live_render_snapshot()
         assert r1.present && r1.active_dim == 0i32 && r1.last_stats.energy_cubes_drawn == 1u32
@@ -741,7 +741,7 @@ test "mek_portbus_render_camera_player_pos_fallback" {
 
     // Moving player far away culls the cube.
     mpbt_sim_set_player_pose(sim, 0i32, 0.0f64, 64.0f64, 0.0f64)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         on_world_render_instanced()
         let r2: MekRenderSnapshot = mek_live_render_snapshot()
         assert r2.active_dim == 0i32 && r2.last_stats.energy_cubes_drawn == 0u32 && r2.last_stats.culled_count == 1u32
@@ -749,7 +749,7 @@ test "mek_portbus_render_camera_player_pos_fallback" {
 
     // Switching player dimension switches active_dim and skips overworld cube.
     mpbt_sim_set_player_pose(sim, -1i32, 1_000.0f64, 64.0f64, 0.0f64)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         on_world_render_instanced()
         let r3: MekRenderSnapshot = mek_live_render_snapshot()
         assert r3.active_dim == -1i32 && r3.last_stats.energy_cubes_drawn == 0u32
@@ -780,7 +780,7 @@ test "mek_portbus_player_inv_sync_and_slot_clicks" {
     let iron: resource.ResourceKey = mpbt_item_key(201u32, 3u32)
     let gold: resource.ResourceKey = mpbt_item_key(202u32, 0u32)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: iron, amount: 16i64, aux_val: 3u64 })
         assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle { key: gold, amount: 8i64, aux_val: 0u64 })
     }
@@ -798,7 +798,7 @@ test "mek_portbus_player_inv_sync_and_slot_clicks" {
     }
     assert base >= 0i32
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // Pull snapshot: hotbar 0 -> ui[27], main 0 (vanilla 9) -> ui[0].
         assert mek_sync_player_inv_snapshot(mut live.state, pid) == 2u32
         assert mek_sync_player_inv_snapshot(mut live.state, pid) == 0u32
@@ -812,7 +812,7 @@ test "mek_portbus_player_inv_sync_and_slot_clicks" {
     let cur1: marrow.StackHandle = mpbt_sim_player_cursor(sim, pid)
     assert cur1.key.bits == iron.bits && cur1.amount == 16i64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // PlaceOne (PickupRight) into main slot 1 (vanilla slot 10, session slot base + 1).
         assert MekLiveState.apply_slot_click(mut live, pid, base + 1i32, .PickupRight, 0i32) is .Some(_)
         let s10: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 10u16)
@@ -821,7 +821,7 @@ test "mek_portbus_player_inv_sync_and_slot_clicks" {
     let cur2: marrow.StackHandle = mpbt_sim_player_cursor(sim, pid)
     assert cur2.amount == 15i64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // Return remaining 15 to hotbar 0, then QuickMove (shift-click) into machine input slot 0.
         assert MekLiveState.apply_slot_click(mut live, pid, base + 27i32, .PickupLeft, 0i32) is .Some(_)
         assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 15i64
@@ -916,7 +916,7 @@ test "mek_f5_canonical_xxh64_bridge_top_nibble_zero_and_storage_transfer" {
     marrow.sim_add_storage_port(sim, 0i32, 22i32, 64i32, 0i32, prim.FACE_BIT_WEST, MEK_PORT_MASK_ITEM, 1u64, 64i64)
 
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
         let _: u32 = MekLiveState.step_port_bus(mut live)
     }
@@ -926,7 +926,7 @@ test "mek_f5_canonical_xxh64_bridge_top_nibble_zero_and_storage_transfer" {
 
     let stp: u32 = 0u32
     while stp < 8u32 {
-        provide { marrow.SimHostV2(sim) } {
+        provide { marrow.SimHost(sim) } {
             let _: u32 = MekLiveState.step_port_bus(mut live)
         }
         stp += 1u32
@@ -962,7 +962,7 @@ test "mek_f5_canonical_xxh64_bridge_top_nibble_zero_and_storage_transfer" {
     bad_view.resource_hash = fluid_key(FLUID_WATER).bits
     bad_view.amount = 5i64
     bad_view.capacity = 64i64
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !mhk_relay_transporter_item(mut live.state, tx_c, world_pool.DimPos.new(0i32, 9i32, 64i32, 0i32), bad_view, 5i64)
     }
 }

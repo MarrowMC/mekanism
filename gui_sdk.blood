@@ -4,7 +4,7 @@ namespace mekanism
 // Copyright (c) 2017-2025 Aidan C. Brady). Not affiliated with, sponsored by, or endorsed by
 // Aidan C. Brady or the Mekanism team.
 //
-// Authentic Minecraft-native `marrow.UiV2` renderer covering all 35 wired Mekanism screens
+// Authentic Minecraft-native `marrow.Ui` renderer covering all 35 wired Mekanism screens
 // (24 core `MekScreenId` + 11 extended `MekExtScreenKind`) plus `SecurityDesk`,
 // `Oredictionificator`, and every specialized single-machine, generator, heater, and QIO
 // peripheral variant. Zero `ui.*` imports, strict `radius_px = 0`, integer-snapped rects,
@@ -1157,22 +1157,22 @@ priv fn mgs_miner_filter_prefix(kind: u8) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// Private `marrow.UiV2` primitive builders (strict 0px corners, integer-snapped)
+// Private `marrow.Ui` primitive builders (strict 0px corners, integer-snapped)
 // ---------------------------------------------------------------------------
 
-priv fn mgs_center(w: f32, h: f32) -> (f32, f32) needs { marrow.UiV2 } {
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+priv fn mgs_center(w: f32, h: f32) -> (f32, f32) needs { marrow.Ui } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
     let sw: f32 = if std.f32.is_finite(vw) && vw > 0.0f32 { vw } else { 0.0f32 }
     let sh: f32 = if std.f32.is_finite(vh) && vh > 0.0f32 { vh } else { 0.0f32 }
     (kit_vanilla.snap_px((sw - w) * 0.5f32), kit_vanilla.snap_px((sh - h) * 0.5f32))
 }
 
-priv fn mgs_fill(r: marrow.Rect, rgba: u32) needs { marrow.UiV2 } {
+priv fn mgs_fill(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
         return
     }
-    marrow.UiV2.surface(sr, marrow.SurfaceStyle {
+    marrow.Ui.surface(sr, marrow.SurfaceStyle {
         mode: marrow.SURF_SOLID_RECT,
         rgba0: rgba,
         rgba1: rgba,
@@ -1184,12 +1184,12 @@ priv fn mgs_fill(r: marrow.Rect, rgba: u32) needs { marrow.UiV2 } {
     })
 }
 
-priv fn mgs_frame_1px(r: marrow.Rect, rgba: u32) needs { marrow.UiV2 } {
+priv fn mgs_frame_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if !(sr.w >= 1.0f32) || !(sr.h >= 1.0f32) || (rgba & 0xFFu32) == 0u32 {
         return
     }
-    marrow.UiV2.surface(sr, marrow.SurfaceStyle {
+    marrow.Ui.surface(sr, marrow.SurfaceStyle {
         mode: marrow.SURF_SOLID_RECT,
         rgba0: 0u32,
         rgba1: rgba,
@@ -1253,13 +1253,13 @@ priv fn mgs_try_sprite_sub(
     sh: f32,
     dst: marrow.Rect,
     tint: u32,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     let key: u64 = mgs_sprite_key(path)
     let sr: marrow.Rect = kit_vanilla.snap_rect(dst)
     if key == 0u64 || !(sw > 0.0f32) || !(sh > 0.0f32) || !(sr.w > 0.0f32) || !(sr.h > 0.0f32) || (tint & 0xFFu32) == 0u32 {
         return false
     }
-    marrow.UiV2.sprite(key, marrow.rect(sx, sy, sw, sh), sr, tint)
+    marrow.Ui.sprite(key, marrow.rect(sx, sy, sw, sh), sr, tint)
 }
 
 priv fn mgs_try_sprite(
@@ -1268,7 +1268,7 @@ priv fn mgs_try_sprite(
     sh: f32,
     dst: marrow.Rect,
     tint: u32,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     mgs_try_sprite_sub(path, 0.0f32, 0.0f32, sw, sh, dst, tint)
 }
 
@@ -1281,14 +1281,14 @@ priv fn mgs_try_sprite_nine_sub(
     border: f32,
     dst: marrow.Rect,
     tint: u32,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     let key: u64 = mgs_sprite_key(path)
     let sr: marrow.Rect = kit_vanilla.snap_rect(dst)
     if key == 0u64 || !(sw > 0.0f32) || !(sh > 0.0f32) || !(sr.w > 0.0f32) || !(sr.h > 0.0f32) || (tint & 0xFFu32) == 0u32 {
         return false
     }
     if !(border > 0.0f32) || sw < 3.0f32 || sh < 3.0f32 || (sr.w == sw && sr.h == sh) {
-        return marrow.UiV2.sprite(key, marrow.rect(ox, oy, sw, sh), sr, tint)
+        return marrow.Ui.sprite(key, marrow.rect(ox, oy, sw, sh), sr, tint)
     }
     let bx: f32 = mgs_min_f32(border, std.f32.floor((sw - 1.0f32) * 0.5f32))
     let by: f32 = mgs_min_f32(border, std.f32.floor((sh - 1.0f32) * 0.5f32))
@@ -1317,7 +1317,7 @@ priv fn mgs_try_sprite_nine_sub(
             let ci: u64 = 0u64
             while ci < 3u64 {
                 if dws[ci] > 0.0f32 && sws[ci] > 0.0f32 {
-                    let ok: bool = marrow.UiV2.sprite(
+                    let ok: bool = marrow.Ui.sprite(
                         key,
                         marrow.rect(sxs[ci], sys[ri], sws[ci], shs[ri]),
                         marrow.rect(dxs[ci], dys[ri], dws[ci], dhs[ri]),
@@ -1343,7 +1343,7 @@ priv fn mgs_try_sprite_nine(
     border: f32,
     dst: marrow.Rect,
     tint: u32,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     mgs_try_sprite_nine_sub(path, 0.0f32, 0.0f32, sw, sh, border, dst, tint)
 }
 
@@ -1355,7 +1355,7 @@ priv fn mgs_try_sprite_tile(
     th_px: f32,
     dst: marrow.Rect,
     tint: u32,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     let key: u64 = mgs_sprite_key(path)
     let sr: marrow.Rect = kit_vanilla.snap_rect(dst)
     if key == 0u64 || !(tw > 0.0f32) || !(th_px > 0.0f32) || !(sr.w > 0.0f32) || !(sr.h > 0.0f32) || (tint & 0xFFu32) == 0u32 {
@@ -1366,10 +1366,10 @@ priv fn mgs_try_sprite_tile(
     if nx <= 1i32 && ny <= 1i32 {
         let cw: f32 = mgs_min_f32(tw, sr.w)
         let ch: f32 = mgs_min_f32(th_px, sr.h)
-        return marrow.UiV2.sprite(key, marrow.rect(sx, sy, cw, ch), sr, tint)
+        return marrow.Ui.sprite(key, marrow.rect(sx, sy, cw, ch), sr, tint)
     }
     if nx > MGS_MAX_NS_TILES || ny > MGS_MAX_NS_TILES || (nx.to_i64() * ny.to_i64()) > MGS_MAX_NS_TILES.to_i64() {
-        return marrow.UiV2.sprite(key, marrow.rect(sx, sy, tw, th_px), sr, tint)
+        return marrow.Ui.sprite(key, marrow.rect(sx, sy, tw, th_px), sr, tint)
     }
     let emitted: bool = false
     let oy: f32 = 0.0f32
@@ -1378,7 +1378,7 @@ priv fn mgs_try_sprite_tile(
         let ox: f32 = 0.0f32
         while ox < sr.w {
             let cw: f32 = mgs_min_f32(tw, sr.w - ox)
-            let ok: bool = marrow.UiV2.sprite(key, marrow.rect(sx, sy, cw, ch), marrow.rect(sr.x + ox, sr.y + oy, cw, ch), tint)
+            let ok: bool = marrow.Ui.sprite(key, marrow.rect(sx, sy, cw, ch), marrow.rect(sr.x + ox, sr.y + oy, cw, ch), tint)
             if !emitted && !ok {
                 return false
             }
@@ -1406,7 +1406,7 @@ priv fn mgs_slot_sprite_path(tone: MgsSlotTone) -> str {
     }
 }
 
-priv fn mgs_slot_normal_sprite(th: kit_vanilla.VanillaTheme, sr: marrow.Rect) -> bool needs { marrow.UiV2 } {
+priv fn mgs_slot_normal_sprite(th: kit_vanilla.VanillaTheme, sr: marrow.Rect) -> bool needs { marrow.Ui } {
     let tint: u32 = if mgs_is_dark(th) { MGS_COL_DARK_TAB_TINT } else { MGS_COL_WHITE }
     mgs_try_sprite(MEK_SPRITE_SLOT_NORMAL, 18.0f32, 18.0f32, sr, tint)
 }
@@ -1472,11 +1472,11 @@ priv fn mgs_gauge_sense_tooltip(
     detail: str,
     clamped: f32,
     sr: marrow.Rect,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     let node_label: str = if title.len() > 0u64 { mgs_cat3(title, ": ", detail) } else { detail.clone() }
-    let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Plot, node_label, clamped, false, true, sr)
+    let inter: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Plot, node_label, clamped, false, true, sr)
     if inter.hovered {
-        marrow.UiV2.capture_mouse()
+        marrow.Ui.capture_mouse()
         if title.len() > 0u64 || detail.len() > 0u64 {
             let body: [str; 1] = [detail.clone()]
             kit_vanilla.mc_tooltip_themed_sdk(th, mgs_cat2(id, ".tip"), title, body)
@@ -1490,16 +1490,16 @@ priv fn mgs_draw_centered_text(
     y_off: f32,
     rgba: u32,
     shadow: bool,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     if label.len() == 0u64 {
         return
     }
     let flags: u8 = if shadow { marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE } else { marrow.GLYPH_FLAG_NO_NODE }
-    let tw: f32 = marrow.UiV2.measure_text(label, 0u8, 1.0f32, if shadow { marrow.GLYPH_FLAG_SHADOW } else { 0u8 })
-    let lh: f32 = marrow.UiV2.line_height(0u8, 1.0f32)
+    let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, if shadow { marrow.GLYPH_FLAG_SHADOW } else { 0u8 })
+    let lh: f32 = marrow.Ui.line_height(0u8, 1.0f32)
     let tx: f32 = kit_vanilla.snap_px(mgs_max_f32(sr.x + 2.0f32, sr.x + (sr.w - tw) * 0.5f32))
     let ty: f32 = kit_vanilla.snap_px(sr.y + (sr.h - lh) * 0.5f32) + y_off
-    marrow.UiV2.glyph_run("", label, tx, ty, 0u8, 1.0f32, rgba, flags)
+    marrow.Ui.glyph_run("", label, tx, ty, 0u8, 1.0f32, rgba, flags)
 }
 
 priv fn mgs_button_ex(
@@ -1511,19 +1511,19 @@ priv fn mgs_button_ex(
     icon_h: f32,
     enabled: bool,
     r: marrow.Rect,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
         return false
     }
     let dark: bool = mgs_is_dark(th)
-    let hov_probe: bool = enabled && marrow.UiV2.hit_test(sr)
+    let hov_probe: bool = enabled && marrow.Ui.hit_test(sr)
     let btn_v: f32 = if !enabled { 0.0f32 } else if hov_probe { 40.0f32 } else { 20.0f32 }
     let btn_tint: u32 = if dark { MGS_COL_DARK_BTN_TINT } else { MGS_COL_WHITE }
     if mgs_try_sprite_nine_sub(MGM_BTN, 0.0f32, btn_v, 200.0f32, 20.0f32, 2.0f32, sr, btn_tint) {
-        let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Button, label, 0.0f32, false, enabled, sr)
+        let inter: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Button, label, 0.0f32, false, enabled, sr)
         if inter.hovered || inter.held {
-            marrow.UiV2.capture_mouse()
+            marrow.Ui.capture_mouse()
         }
         let press_off: f32 = if enabled && inter.held { 1.0f32 } else { 0.0f32 }
         let icon_ok: bool = if icon_path.len() > 0u64 && icon_w > 0.0f32 && icon_h > 0.0f32 {
@@ -1549,13 +1549,13 @@ priv fn mgs_button_ex(
         return enabled && inter.clicked
     }
     if enabled && !dark && th.mode != theme.ThemeMode.HighContrast {
-        let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Button, label, 0.0f32, false, true, sr)
+        let inter: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Button, label, 0.0f32, false, true, sr)
         if inter.hovered || inter.held {
-            marrow.UiV2.capture_mouse()
+            marrow.Ui.capture_mouse()
         }
         let spr: u32 = if inter.hovered { theme.SPR_BTN_HOVER } else { theme.SPR_BTN_IDLE }
         let tint: u32 = if inter.held { MGS_COL_BTN_PRESSED_TINT } else { MGS_COL_WHITE }
-        marrow.UiV2.nine_slice(spr, sr, 1.0f32, false, tint)
+        marrow.Ui.nine_slice(spr, sr, 1.0f32, false, tint)
         let press_off: f32 = if inter.held { 1.0f32 } else { 0.0f32 }
         mgs_draw_centered_text(label, sr, press_off, MGS_COL_INK_LIGHT, false)
         return inter.clicked
@@ -1569,7 +1569,7 @@ priv fn mgs_button(
     label: str,
     enabled: bool,
     r: marrow.Rect,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     mgs_button_ex(th, id, label, "", 0.0f32, 0.0f32, enabled, r)
 }
 
@@ -1582,7 +1582,7 @@ priv fn mgs_icon_button(
     icon_h: f32,
     enabled: bool,
     r: marrow.Rect,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     mgs_button_ex(th, id, label, icon_path, icon_w, icon_h, enabled, r)
 }
 
@@ -1597,7 +1597,7 @@ priv fn mgs_side_tab(
     icon_h: f32,
     active: bool,
     r: marrow.Rect,
-) -> bool needs { marrow.UiV2 } {
+) -> bool needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
         return false
@@ -1606,9 +1606,9 @@ priv fn mgs_side_tab(
     let holder_path: str = if is_left { MGM_HOLDER_L } else { MGM_HOLDER_R }
     let eff_tint: u32 = if dark && holder_tint == MGS_COL_WHITE { MGS_COL_DARK_TAB_TINT } else { holder_tint }
     if mgs_try_sprite_nine(holder_path, 26.0f32, 9.0f32, 4.0f32, sr, eff_tint) {
-        let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Tab, label, 0.0f32, active, true, sr)
+        let inter: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Tab, label, 0.0f32, active, true, sr)
         if inter.hovered {
-            marrow.UiV2.capture_mouse()
+            marrow.Ui.capture_mouse()
         }
         let lit: bool = active || inter.hovered || inter.clicked
         let bx: f32 = sr.x + (if is_left { 3.0f32 } else { 2.0f32 })
@@ -1649,7 +1649,7 @@ priv fn mgs_progress_bar(
     fill_rgba: u32,
     vertical: bool,
     r: marrow.Rect,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
         return
@@ -1671,7 +1671,7 @@ priv fn mgs_progress_bar(
                 mgs_fill(fr, fill_rgba)
             }
         }
-        let _: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Plot, mgs_fmt_pct(p), p, false, false, sr)
+        let _: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Plot, mgs_fmt_pct(p), p, false, false, sr)
         return
     }
     kit_vanilla.mc_progress_bar_sdk(th, id, progress01, fill_rgba, vertical, sr)
@@ -1684,7 +1684,7 @@ priv fn mgs_progress_arrow_ex(
     x: f32,
     y: f32,
     furnace_fallback: bool,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     let sx: f32 = kit_vanilla.snap_px(x)
     let sy: f32 = kit_vanilla.snap_px(y)
     let p: f32 = mgs_clamp01(progress01)
@@ -1698,7 +1698,7 @@ priv fn mgs_progress_arrow_ex(
             let fw: f32 = mgs_min_f32(mgs_max_f32(std.f32.round(p * 22.0f32), 1.0f32), 22.0f32)
             let _: bool = mgs_try_sprite_sub(MGS_SPR_PROG_TALL_RIGHT, 0.0f32, 15.0f32, fw, 15.0f32, marrow.rect(ax, ay, fw, 15.0f32), MGS_COL_WHITE)
         }
-        let _: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Plot, mgs_fmt_pct(p), p, false, false, ar)
+        let _: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Plot, mgs_fmt_pct(p), p, false, false, ar)
         return
     }
     if furnace_fallback {
@@ -1708,7 +1708,7 @@ priv fn mgs_progress_arrow_ex(
     }
 }
 
-priv fn mgs_burn_flame(id: str, burn01: f32, x: f32, y: f32) needs { marrow.UiV2 } {
+priv fn mgs_burn_flame(id: str, burn01: f32, x: f32, y: f32) needs { marrow.Ui } {
     let sx: f32 = kit_vanilla.snap_px(x)
     let sy: f32 = kit_vanilla.snap_px(y)
     let b: f32 = mgs_clamp01(burn01)
@@ -1725,7 +1725,7 @@ priv fn mgs_burn_flame(id: str, burn01: f32, x: f32, y: f32) needs { marrow.UiV2
                 MGS_COL_WHITE,
             )
         }
-        let _: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Plot, mgs_fmt_pct(b), b, false, false, marrow.rect(sx, sy, 14.0f32, 14.0f32))
+        let _: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Plot, mgs_fmt_pct(b), b, false, false, marrow.rect(sx, sy, 14.0f32, 14.0f32))
         return
     }
     kit_vanilla.mc_burn_flame_sdk(id, burn01, sx, sy)
@@ -1737,7 +1737,7 @@ priv fn mgs_energy_bar_detail(
     detail: str,
     fill01: f32,
     r: marrow.Rect,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
         return
@@ -1791,7 +1791,7 @@ priv fn mgs_tank_gauge_detail(
     color_rgba: u32,
     is_fluid: bool,
     r: marrow.Rect,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
         return
@@ -1807,7 +1807,7 @@ priv fn mgs_tank_gauge_detail(
             let fh: f32 = mgs_min_f32(mgs_max_f32(std.f32.round(ih * clamped), 1.0f32), ih)
             let fy: f32 = kit_vanilla.snap_px(inner.y + ih - fh)
             let bot_col: u32 = mgs_scale_rgb(col, 72u32, 100u32)
-            marrow.UiV2.surface(
+            marrow.Ui.surface(
                 marrow.rect(inner.x, fy, iw, fh),
                 marrow.SurfaceStyle {
                     mode: marrow.SURF_SOLID_RECT,
@@ -1839,7 +1839,7 @@ priv fn mgs_tank_gauge_detail(
     kit_vanilla.mc_gauge_sdk(th, id, label, detail, clamped, col, kind, sr)
 }
 
-priv fn mgs_bevel_box(th: kit_vanilla.VanillaTheme, r: marrow.Rect) needs { marrow.UiV2 } {
+priv fn mgs_bevel_box(th: kit_vanilla.VanillaTheme, r: marrow.Rect) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if sr.w < 4.0f32 || sr.h < 4.0f32 {
         return
@@ -1859,7 +1859,7 @@ priv fn mgs_bevel_box(th: kit_vanilla.VanillaTheme, r: marrow.Rect) needs { marr
     mgs_fill(marrow.rect(sr.x + sr.w - 2.0f32, sr.y + 2.0f32, 1.0f32, sr.h - 3.0f32), sh)
 }
 
-priv fn mgs_panel(th: kit_vanilla.VanillaTheme, id: str, title: str, r: marrow.Rect) needs { marrow.UiV2 } {
+priv fn mgs_panel(th: kit_vanilla.VanillaTheme, id: str, title: str, r: marrow.Rect) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
         return
@@ -1872,12 +1872,12 @@ priv fn mgs_panel(th: kit_vanilla.VanillaTheme, id: str, title: str, r: marrow.R
         if title.len() > 0u64 && sr.h >= 14.0f32 {
             let tcol: u32 = if dark { MGS_COL_INK_DARK } else { MGS_COL_INK_LIGHT }
             let tflags: u8 = if dark { marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE } else { marrow.GLYPH_FLAG_NO_NODE }
-            marrow.UiV2.glyph_run("", title, sr.x + 8.0f32, sr.y + 6.0f32, 0u8, 1.0f32, tcol, tflags)
+            marrow.Ui.glyph_run("", title, sr.x + 8.0f32, sr.y + 6.0f32, 0u8, 1.0f32, tcol, tflags)
         }
-        marrow.UiV2.r#region(mgs_cat2(id, ".excl"), sr, true)
-        let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Panel, title, 0.0f32, true, true, sr)
+        marrow.Ui.r#region(mgs_cat2(id, ".excl"), sr, true)
+        let inter: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Panel, title, 0.0f32, true, true, sr)
         if inter.hovered {
-            marrow.UiV2.capture_mouse()
+            marrow.Ui.capture_mouse()
         }
         return
     }
@@ -1889,7 +1889,7 @@ priv fn mgs_panel(th: kit_vanilla.VanillaTheme, id: str, title: str, r: marrow.R
     }
 }
 
-priv fn mgs_recessed_well(th: kit_vanilla.VanillaTheme, r: marrow.Rect) needs { marrow.UiV2 } {
+priv fn mgs_recessed_well(th: kit_vanilla.VanillaTheme, r: marrow.Rect) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if sr.w < 3.0f32 || sr.h < 3.0f32 {
         return
@@ -1909,7 +1909,7 @@ priv fn mgs_recessed_well(th: kit_vanilla.VanillaTheme, r: marrow.Rect) needs { 
     mgs_fill(marrow.rect(sr.x + sr.w - 1.0f32, sr.y + 1.0f32, 1.0f32, sr.h - 1.0f32), br)
 }
 
-priv fn mgs_digital_screen(r: marrow.Rect) needs { marrow.UiV2 } {
+priv fn mgs_digital_screen(r: marrow.Rect) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     if sr.w < 4.0f32 || sr.h < 4.0f32 {
         return
@@ -1924,12 +1924,12 @@ priv fn mgs_digital_screen(r: marrow.Rect) needs { marrow.UiV2 } {
     mgs_fill(marrow.rect(sr.x + sr.w - 1.0f32, sr.y + 1.0f32, 1.0f32, sr.h - 1.0f32), MGS_COL_STEEL_SH)
 }
 
-priv fn mgs_label(th: kit_vanilla.VanillaTheme, id: str, txt: str, x: f32, y: f32) needs { marrow.UiV2 } {
+priv fn mgs_label(th: kit_vanilla.VanillaTheme, id: str, txt: str, x: f32, y: f32) needs { marrow.Ui } {
     kit_vanilla.mc_label_sdk(th, id, txt, kit_vanilla.snap_px(x), kit_vanilla.snap_px(y))
 }
 
-priv fn mgs_draw_backdrop() needs { marrow.UiV2 } {
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+priv fn mgs_draw_backdrop() needs { marrow.Ui } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
     if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) {
         return
     }
@@ -1938,8 +1938,8 @@ priv fn mgs_draw_backdrop() needs { marrow.UiV2 } {
     if !(sw > 0.0f32) || !(sh > 0.0f32) {
         return
     }
-    marrow.UiV2.push_layer(marrow.UiLayer.Bg)
-    marrow.UiV2.surface(
+    marrow.Ui.push_layer(marrow.UiLayer.Bg)
+    marrow.Ui.surface(
         marrow.rect(0.0f32, 0.0f32, sw, sh),
         marrow.SurfaceStyle {
             mode: marrow.SURF_SOLID_RECT,
@@ -1952,7 +1952,7 @@ priv fn mgs_draw_backdrop() needs { marrow.UiV2 } {
             flags: 0u8,
         },
     )
-    marrow.UiV2.pop_layer()
+    marrow.Ui.pop_layer()
 }
 
 priv fn mgs_is_bright_bg(rgba: u32) -> bool {
@@ -1962,8 +1962,8 @@ priv fn mgs_is_bright_bg(rgba: u32) -> bool {
     r * 299u32 + g * 587u32 + b * 114u32 >= 145_000u32
 }
 
-priv fn mgs_label_dark(id: str, txt: str, x: f32, y: f32, rgba: u32) needs { marrow.UiV2 } {
-    marrow.UiV2.glyph_run(
+priv fn mgs_label_dark(id: str, txt: str, x: f32, y: f32, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.glyph_run(
         id,
         txt,
         kit_vanilla.snap_px(x),
@@ -1975,9 +1975,9 @@ priv fn mgs_label_dark(id: str, txt: str, x: f32, y: f32, rgba: u32) needs { mar
     )
 }
 
-priv fn mgs_label_contrast(id: str, txt: str, x: f32, y: f32, bg_rgba: u32) needs { marrow.UiV2 } {
+priv fn mgs_label_contrast(id: str, txt: str, x: f32, y: f32, bg_rgba: u32) needs { marrow.Ui } {
     if mgs_is_bright_bg(bg_rgba) {
-        marrow.UiV2.glyph_run(
+        marrow.Ui.glyph_run(
             id,
             txt,
             kit_vanilla.snap_px(x),
@@ -1992,7 +1992,7 @@ priv fn mgs_label_contrast(id: str, txt: str, x: f32, y: f32, bg_rgba: u32) need
     }
 }
 
-priv fn mgs_swatch(r: marrow.Rect, fill_rgba: u32) needs { marrow.UiV2 } {
+priv fn mgs_swatch(r: marrow.Rect, fill_rgba: u32) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     mgs_fill(sr, MGS_COL_OUTLINE)
     if sr.w > 2.0f32 && sr.h > 2.0f32 {
@@ -2057,7 +2057,7 @@ priv fn mgs_slot(
     tone: MgsSlotTone,
     slot_index: u16,
     r: marrow.Rect,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     let is_ghost: bool = tone == .GhostDrop
     let dark_neutral: bool = mgs_is_dark(th) && (tone == .Normal || is_ghost)
@@ -2070,7 +2070,7 @@ priv fn mgs_slot(
     let flags: u8 = if drawn { base_flags | marrow.SLOT_FLAG_NO_FRAME } else { base_flags }
     let iv: marrow.ItemView = mgs_item_view(key, amount)
     let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, id, iv, flags, sr)
-    let dragging: bool = is_ghost && marrow.UiV2.drag_payload().kind != marrow.DRAG_KIND_NONE
+    let dragging: bool = is_ghost && marrow.Ui.drag_payload().kind != marrow.DRAG_KIND_NONE
     if is_ghost && sr.w > 2.0f32 && sr.h > 2.0f32 {
         mgs_fill(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, sr.h - 2.0f32), MGS_COL_GHOST_BG)
     }
@@ -2096,7 +2096,7 @@ priv fn mgs_player_inventory(
     st: MekModState,
     ox: f32,
     oy: f32,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let sx: f32 = kit_vanilla.snap_px(ox)
     let sy: f32 = kit_vanilla.snap_px(oy)
     mgs_label(th, "mgs.inv.title", "Inventory", sx, sy)
@@ -2156,7 +2156,7 @@ priv fn mgs_energy_bar(
     cap: i64,
     rate_fe_t: i64,
     r: marrow.Rect,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     let detail: str = if rate_fe_t > 0i64 {
         mgs_cat3(mgs_fmt_fe_ratio(energy, cap), " | ", mgs_fmt_fe_rate(rate_fe_t))
@@ -2175,7 +2175,7 @@ priv fn mgs_tank_gauge(
     color_rgba: u32,
     is_fluid: bool,
     r: marrow.Rect,
-) needs { marrow.UiV2 } {
+) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     mgs_tank_gauge_detail(th, id, label, mgs_fmt_mb_ratio(amount_mb, cap_mb), mgs_ratio01(amount_mb, cap_mb), color_rgba, is_fluid, sr)
 }
@@ -2187,12 +2187,12 @@ priv fn mgs_jei_arrow(
     recipe_cat: u32,
     x: f32,
     y: f32,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let sx: f32 = kit_vanilla.snap_px(x)
     let sy: f32 = kit_vanilla.snap_px(y)
     let ar: marrow.Rect = marrow.rect(sx, sy, kit_vanilla.FURNACE_ARROW_W, kit_vanilla.FURNACE_ARROW_H)
     mgs_progress_arrow_ex(th, mgs_cat2(id, ".fill"), progress01, sx, sy, true)
-    let inter: marrow.Interaction = marrow.UiV2.sense_ex(
+    let inter: marrow.Interaction = marrow.Ui.sense_ex(
         id,
         marrow.UiRole.Button,
         "Show Recipes",
@@ -2202,10 +2202,10 @@ priv fn mgs_jei_arrow(
         ar,
     )
     if inter.hovered {
-        marrow.UiV2.capture_mouse()
+        marrow.Ui.capture_mouse()
         mgs_fill(ar, MGS_COL_HOVER_VEIL)
         mgs_frame_1px(ar, MGS_COL_ENERGY)
-        marrow.UiV2.tooltip(mgs_cat2(id, ".tip"), "Show Recipes (JEI)")
+        marrow.Ui.tooltip(mgs_cat2(id, ".tip"), "Show Recipes (JEI)")
     }
     if !inter.clicked {
         return MekGuiSdkAction.none()
@@ -2222,18 +2222,18 @@ priv fn mgs_text_box(
     placeholder: str,
     max_bytes: u32,
     r: marrow.Rect,
-) -> marrow.InputResult needs { marrow.UiV2 } {
+) -> marrow.InputResult needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     mgs_recessed_well(th, sr)
     mgs_fill(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, sr.h - 2.0f32), MGS_COL_DARK_WELL)
-    let ir: marrow.InputResult = marrow.UiV2.text_edit(id, val, placeholder, max_bytes, sr, marrow.EDIT_FLAG_BORDERLESS)
+    let ir: marrow.InputResult = marrow.Ui.text_edit(id, val, placeholder, max_bytes, sr, marrow.EDIT_FLAG_BORDERLESS)
     if ir.focused {
         mgs_frame_1px(sr, MGS_COL_ENERGY)
     }
     let shown: str = if ir.value.len() > 0u64 { ir.value } else { placeholder }
     let col: u32 = if ir.value.len() > 0u64 { text.COLOR_WHITE } else { text.COLOR_GRAY }
-    marrow.UiV2.push_clip(marrow.rect(sr.x + 2.0f32, sr.y + 1.0f32, sr.w - 4.0f32, sr.h - 2.0f32))
-    marrow.UiV2.glyph_run(
+    marrow.Ui.push_clip(marrow.rect(sr.x + 2.0f32, sr.y + 1.0f32, sr.w - 4.0f32, sr.h - 2.0f32))
+    marrow.Ui.glyph_run(
         "",
         shown,
         sr.x + 3.0f32,
@@ -2243,15 +2243,15 @@ priv fn mgs_text_box(
         col,
         marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE,
     )
-    marrow.UiV2.pop_clip()
+    marrow.Ui.pop_clip()
     ir
 }
 
-priv fn mgs_badge(id: str, label: str, bg_rgba: u32, r: marrow.Rect) needs { marrow.UiV2 } {
+priv fn mgs_badge(id: str, label: str, bg_rgba: u32, r: marrow.Rect) needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     mgs_swatch(sr, bg_rgba)
     let tflags: u8 = if mgs_is_bright_bg(bg_rgba) { 0u8 } else { marrow.GLYPH_FLAG_SHADOW }
-    let tw: f32 = marrow.UiV2.measure_text(label, 0u8, 1.0f32, tflags)
+    let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, tflags)
     let tx: f32 = kit_vanilla.snap_px(sr.x + (sr.w - tw) * 0.5f32)
     let ty: f32 = kit_vanilla.snap_px(sr.y + (sr.h - 8.0f32) * 0.5f32)
     mgs_label_contrast(id, label, tx, ty, bg_rgba)
@@ -2369,7 +2369,7 @@ priv fn mgs_side_cube(
     modes: [u8; 6],
     ox: f32,
     oy: f32,
-) -> (i32, u8) needs { marrow.UiV2 } {
+) -> (i32, u8) needs { marrow.Ui } {
     let clicked: i32 = -1i32
     let next_m: u8 = 0u8
     let f: i32 = 0i32
@@ -2379,7 +2379,7 @@ priv fn mgs_side_cube(
         let cur: u8 = modes[fu.to_u64()] % 6u8
         let fid: str = mgs_fmt_id_idx(id_prefix, fu.to_u64())
         let flbl: str = mgs_cat3(mgs_face_name(fu), ": ", mgs_side_mode_short(cur))
-        let inter: marrow.Interaction = marrow.UiV2.sense_ex(
+        let inter: marrow.Interaction = marrow.Ui.sense_ex(
             fid,
             marrow.UiRole.Button,
             flbl,
@@ -2397,9 +2397,9 @@ priv fn mgs_side_cube(
         mgs_swatch(fr, mode_col)
         mgs_label_contrast("", mgs_side_mode_short(show), fr.x + 2.0f32, fr.y + 4.0f32, mode_col)
         if inter.hovered {
-            marrow.UiV2.capture_mouse()
+            marrow.Ui.capture_mouse()
             mgs_frame_1px(fr, text.COLOR_WHITE)
-            marrow.UiV2.tooltip(mgs_cat2(fid, ".tip"), mgs_cat3(mgs_face_name(fu), " - ", mgs_side_mode_short(show)))
+            marrow.Ui.tooltip(mgs_cat2(fid, ".tip"), mgs_cat3(mgs_face_name(fu), " - ", mgs_side_mode_short(show)))
         }
         f += 1i32
     }
@@ -2415,7 +2415,7 @@ priv fn mgs_render_chrome(
     spec: MgsChromeSpec,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let act: MekGuiSdkAction = MekGuiSdkAction.none()
     let lx: f32 = spec.ox - MGS_TAB_W
     let ly: f32 = spec.oy + 8.0f32
@@ -2501,7 +2501,7 @@ priv fn mgs_render_chrome(
 
     // Popover drawers in balanced UiLayer.Popover.
     if spec.has_side_cfg && st.ui.machine_side_config_open {
-        marrow.UiV2.push_layer(marrow.UiLayer.Popover)
+        marrow.Ui.push_layer(marrow.UiLayer.Popover)
         let dw: f32 = 156.0f32
         let dh: f32 = 136.0f32
         let dx: f32 = kit_vanilla.snap_px(spec.ox - MGS_TAB_W - dw - 2.0f32)
@@ -2567,11 +2567,11 @@ priv fn mgs_render_chrome(
             a.flag = next_ae
             act = mgs_pick(act, a)
         }
-        marrow.UiV2.pop_layer()
+        marrow.Ui.pop_layer()
     }
 
     if spec.has_transporter && sdk.transporter_open {
-        marrow.UiV2.push_layer(marrow.UiLayer.Popover)
+        marrow.Ui.push_layer(marrow.UiLayer.Popover)
         let dw: f32 = 156.0f32
         let dh: f32 = 122.0f32
         let dx: f32 = kit_vanilla.snap_px(spec.ox - MGS_TAB_W - dw - 2.0f32)
@@ -2599,7 +2599,7 @@ priv fn mgs_render_chrome(
             let col: u8 = idx0 % 8u8
             let row: u8 = idx0 / 8u8
             let sr: marrow.Rect = marrow.rect(dx + 8.0f32 + col.to_f32() * 17.0f32, dy + 50.0f32 + row.to_f32() * 16.0f32, 15.0f32, 14.0f32)
-            let inter: marrow.Interaction = marrow.UiV2.sense_ex(
+            let inter: marrow.Interaction = marrow.Ui.sense_ex(
                 mgs_fmt_id_idx("mgs.tc.col.", ci.to_u64()),
                 marrow.UiRole.Button,
                 mgs_transit_color_name(ci),
@@ -2634,11 +2634,11 @@ priv fn mgs_render_chrome(
             act = mgs_pick(act, a)
         }
         mgs_swatch(marrow.rect(dx + 8.0f32, dy + 104.0f32, 140.0f32, 8.0f32), mek_ext_transit_color_rgba(sdk.transporter_default_color))
-        marrow.UiV2.pop_layer()
+        marrow.Ui.pop_layer()
     }
 
     if spec.has_upgrades && st.ui.machine_upgrades_open {
-        marrow.UiV2.push_layer(marrow.UiLayer.Popover)
+        marrow.Ui.push_layer(marrow.UiLayer.Popover)
         let dw: f32 = 178.0f32
         let dh: f32 = 154.0f32
         let dx: f32 = kit_vanilla.snap_px(spec.ox + spec.w + MGS_TAB_W + 2.0f32)
@@ -2718,11 +2718,11 @@ priv fn mgs_render_chrome(
                 act = mgs_pick(act, a)
             }
         }
-        marrow.UiV2.pop_layer()
+        marrow.Ui.pop_layer()
     }
 
     if spec.has_energy_info && sdk.energy_info_open {
-        marrow.UiV2.push_layer(marrow.UiLayer.Popover)
+        marrow.Ui.push_layer(marrow.UiLayer.Popover)
         let dw: f32 = 136.0f32
         let dh: f32 = 78.0f32
         let dx: f32 = kit_vanilla.snap_px(spec.ox + spec.w + MGS_TAB_W + 2.0f32)
@@ -2737,7 +2737,7 @@ priv fn mgs_render_chrome(
         let need: i64 = if cap_nn > en_nn { cap_nn - en_nn } else { 0i64 }
         mgs_label_dark("mgs.ei.need", mgs_cat2("Need: ", text.format_energy_fe(need)), dx + 10.0f32, dy + 45.0f32, MGS_COL_SCREEN_DIM)
         mgs_progress_bar(th, "mgs.ei.bar", mgs_ratio01(spec.energy, spec.energy_cap), MGS_COL_ENERGY, false, marrow.rect(dx + 6.0f32, dy + 63.0f32, dw - 12.0f32, 8.0f32))
-        marrow.UiV2.pop_layer()
+        marrow.Ui.pop_layer()
     }
 
     act
@@ -3237,7 +3237,7 @@ priv fn mgs_render_machine_core(
     variant_override: MekGuiSdkVariant,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_find_machine_idx(st.machines, st.selected_id, false)
     let snap: MgsMachSnap = mgs_read_mach_snap(st.machines, st.canonical_item_hashes, idx)
     let v: MekGuiSdkVariant = if variant_override != .Auto {
@@ -3765,7 +3765,7 @@ priv fn mgs_render_factory(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_find_machine_idx(st.machines, st.selected_id, true)
     let lanes: u8 = if idx != MGS_INDEX_NONE {
         mek_gui_normalize_lanes(MekMachinePool.lane_count(st.machines, idx))
@@ -3884,7 +3884,7 @@ priv fn mgs_render_energy_cube(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.energy_cubes.cubes.len(), st.selected_id)
     let cube: EnergyCube = if idx != MGS_INDEX_NONE { st.energy_cubes.cubes[idx] } else { EnergyCube.new(.Basic) }
     let rs: u8 = if idx != MGS_INDEX_NONE { st.energy_cubes.redstone_mode[idx] } else { MEK_GUI_SDK_RS_IGNORED }
@@ -3933,7 +3933,7 @@ priv fn mgs_render_dynamic_tank(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.multiblocks.tanks.len(), st.selected_id)
     let (ckind, cid, amt_mb, cap_mb): (u8, u16, i64, i64) = if idx != MGS_INDEX_NONE {
         let t: DynamicTank = st.multiblocks.tanks[idx]
@@ -3991,7 +3991,7 @@ priv fn mgs_render_standalone_tank(
     is_chemical: bool,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.standalone_tanks.len(), st.selected_id)
     let (tier_u, key_b, amt, cap): (u8, u64, i64, i64) = if idx != MGS_INDEX_NONE {
         let t: MekStandaloneTank = st.standalone_tanks[idx]
@@ -4050,7 +4050,7 @@ priv fn mgs_render_fission(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.multiblocks.fissions.len(), st.selected_id)
     let has: bool = idx != MGS_INDEX_NONE
     let fis: FissionWrap = if has {
@@ -4199,7 +4199,7 @@ priv fn mgs_render_turbine(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.multiblocks.turbines.len(), st.selected_id)
     let has: bool = idx != MGS_INDEX_NONE
     let tur: TurbineWrap = if has {
@@ -4257,7 +4257,7 @@ priv fn mgs_render_fusion(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.multiblocks.fusions.len(), st.selected_id)
     let has: bool = idx != MGS_INDEX_NONE
     let fus: FusionReactor = if has {
@@ -4369,7 +4369,7 @@ priv fn mgs_render_miner(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.miners.len(), st.selected_id)
     let has: bool = idx != MGS_INDEX_NONE
     let running: bool = if has { st.miners[idx].running } else { false }
@@ -4582,7 +4582,7 @@ priv fn mgs_render_qio_dashboard(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let fidx: u64 = mgs_qio_select_visible(st)
     let fnm: str = "None"
     let fpub: bool = false
@@ -4705,7 +4705,7 @@ priv fn mgs_render_qio_dashboard(
     act = mgs_pick(act, mgs_player_inventory(th, st, ox + 17.0f32, oy + 184.0f32))
 
     if st.ui.qio_freq_dropdown_open {
-        marrow.UiV2.push_layer(marrow.UiLayer.Popover)
+        marrow.Ui.push_layer(marrow.UiLayer.Popover)
         let vis: [u64; 6] = [0u64; 6]
         let n_opts: u64 = 0u64
         let ki: u64 = 0u64
@@ -4731,7 +4731,7 @@ priv fn mgs_render_qio_dashboard(
             }
             row_i += 1u64
         }
-        marrow.UiV2.pop_layer()
+        marrow.Ui.pop_layer()
     }
 
     let chrome: MgsChromeSpec = mgs_chrome_default(ox, oy, w, h)
@@ -4756,7 +4756,7 @@ priv fn mgs_render_qio_drive_array(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let fidx: u64 = mgs_qio_select_visible(st)
     let fnm: str = if fidx != MGS_INDEX_NONE && fidx < st.ui.qio_freq_names.len() { st.ui.qio_freq_names[fidx].clone() } else { "None" }
     let (icnt, icap, tcnt, tcap): (i64, i64, i64, i64) = if fidx != MGS_INDEX_NONE {
@@ -4821,7 +4821,7 @@ priv fn mgs_render_boiler(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.multiblocks.boilers.len(), st.selected_id)
     let b: Boiler = if idx != MGS_INDEX_NONE { st.multiblocks.boilers[idx].inner } else { Boiler.new(0u32) }
     let w: f32 = 176.0f32
@@ -4874,7 +4874,7 @@ priv fn mgs_render_evap(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.multiblocks.evaps.len(), st.selected_id)
     let ev: EvapWrap = if idx != MGS_INDEX_NONE {
         st.multiblocks.evaps[idx]
@@ -4918,7 +4918,7 @@ priv fn mgs_render_induction(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.multiblocks.matrices.len(), st.selected_id)
     let m: InductionMatrix = if idx != MGS_INDEX_NONE {
         st.multiblocks.matrices[idx]
@@ -4973,7 +4973,7 @@ priv fn mgs_render_sps(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.multiblocks.sps_list.len(), st.selected_id)
     let sps: Sps = if idx != MGS_INDEX_NONE {
         st.multiblocks.sps_list[idx]
@@ -5014,7 +5014,7 @@ priv fn mgs_render_assemblicator(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let idx: u64 = mgs_select_idx(st.assemblicators.len(), st.selected_id)
     let has: bool = idx != MGS_INDEX_NONE
     let energy: i64 = if has { st.assemblicators[idx].energy } else { 0i64 }
@@ -5127,7 +5127,7 @@ priv fn mgs_render_teleporter(
     is_portable: bool,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let entries: Vec<TeleporterFreqEntry> = TeleporterFreqBook.list_visible(st.tp_freq_book, 0u64, st.ui.active_player_id, st.ui.teleporter_is_public)
     let tidx: u64 = mgs_select_idx(st.tp_blocks.len(), st.selected_id)
     let (en, cap, status): (i64, i64, TeleporterStatusInfo) = if is_portable {
@@ -5217,7 +5217,7 @@ priv fn mgs_render_entangloporter(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let entries: Vec<TeleporterFreqEntry> = TeleporterFreqBook.list_visible(st.tp_freq_book, 0u64, st.ui.active_player_id, st.ui.entangle_is_public)
     let nidx: u64 = mgs_select_idx(st.entangle_nodes.len(), st.selected_id)
     let has: bool = nidx != MGS_INDEX_NONE
@@ -5320,7 +5320,7 @@ priv fn mgs_render_sorter(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let sidx: u64 = mgs_select_idx(st.sorters.len(), st.selected_id)
     let has: bool = sidx != MGS_INDEX_NONE
     let rr_on: bool = if has { st.sorters[sidx].round_robin } else { false }
@@ -5422,7 +5422,7 @@ priv fn mgs_render_mod_station(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     st.ui.mod_station_entries_scratch.clear()
     if st.ui.mod_station_target_is_tool {
         let m: u8 = 0u8
@@ -5529,7 +5529,7 @@ priv fn mgs_render_robit(
     th: kit_vanilla.VanillaTheme,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let ridx: u64 = mgs_select_idx(st.robits.len(), st.selected_id)
     let has_r: bool = ridx != MGS_INDEX_NONE
     let has_a: bool = has_r && ridx < st.robit_aux.len()
@@ -5668,22 +5668,22 @@ priv fn mgs_render_robit(
 // Public entrypoints
 // ---------------------------------------------------------------------------
 
-/// Renders the compact sharp-cornered Geiger Counter and Dosimeter radiation HUD plate via `marrow.UiV2`.
-pub fn mek_gui_sdk_render_rad_hud(st: MekModState) needs { marrow.UiV2 } {
+/// Renders the compact sharp-cornered Geiger Counter and Dosimeter radiation HUD plate via `marrow.Ui`.
+pub fn mek_gui_sdk_render_rad_hud(st: MekModState) needs { marrow.Ui } {
     let pr: marrow.Rect = marrow.rect(8.0f32, 8.0f32, 136.0f32, 28.0f32)
     mgs_fill(pr, MGS_COL_HUD_PLATE)
     mgs_frame_1px(pr, MGS_COL_OUTLINE)
     mgs_label_dark("mgs.rad.geiger", st.ui.last_geiger.formatted, 14.0f32, 13.0f32, text.COLOR_WHITE)
     mgs_label_dark("mgs.rad.dosimeter", st.ui.last_dosimeter.formatted, 14.0f32, 23.0f32, MGS_COL_AMBER)
-    marrow.UiV2.r#region("mgs.rad.plate", pr, true)
+    marrow.Ui.r#region("mgs.rad.plate", pr, true)
 }
 
-/// Renders one of the `35` canonical `MekScreenRef` screens (`24` core + `11` extended) via `marrow.UiV2`.
+/// Renders one of the `35` canonical `MekScreenRef` screens (`24` core + `11` extended) via `marrow.Ui`.
 pub fn mek_gui_sdk_render_screen(
     screen: MekScreenRef,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     mmh_seed_canonical_item_hashes(mut st)
     mgs_draw_backdrop()
     let th: kit_vanilla.VanillaTheme = mgs_theme(st.dark)
@@ -5720,12 +5720,12 @@ pub fn mek_gui_sdk_render_screen(
 
 /// Renders an explicit specialized single-block `MekGuiSdkVariant` (including generators, heaters,
 /// `ChemicalOxidizer`, `PigmentExtractor`, `PigmentMixer`, `NutritionalLiquifier`, QIO peripherals,
-/// `Oredictionificator`, and `SecurityDesk`) via `marrow.UiV2`.
+/// `Oredictionificator`, and `SecurityDesk`) via `marrow.Ui`.
 pub fn mek_gui_sdk_render_variant(
     variant: MekGuiSdkVariant,
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     mmh_seed_canonical_item_hashes(mut st)
     mgs_draw_backdrop()
     let th: kit_vanilla.VanillaTheme = mgs_theme(st.dark)
@@ -5733,11 +5733,11 @@ pub fn mek_gui_sdk_render_variant(
 }
 
 /// Renders whichever screen is currently active in `st.active_screen` (plus the optional Geiger HUD
-/// plate when `st.ui.show_rad_hud` is `true`) strictly via `marrow.UiV2`.
+/// plate when `st.ui.show_rad_hud` is `true`) strictly via `marrow.Ui`.
 pub fn mek_gui_sdk_render_active(
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
-) -> MekGuiSdkAction needs { marrow.UiV2 } {
+) -> MekGuiSdkAction needs { marrow.Ui } {
     let act: MekGuiSdkAction = match st.active_screen {
         .None => MekGuiSdkAction.none(),
         .SecurityDesk => mek_gui_sdk_render_variant(.SecurityDesk, mut st, mut sdk),

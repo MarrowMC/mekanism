@@ -1675,7 +1675,7 @@ pub fn PortableTeleporter.teleport_player(
     src_z: i32,
     yaw: f32,
     pitch: f32,
-) -> Option<TeleporterPad> needs { marrow.World } {
+) -> Option<TeleporterPad> needs { marrow.WorldWrite } {
     let before_e: i64 = pt.energy
     let .Some(dst) = PortableTeleporter.teleport(mut pt, reg, src_dim, src_x, src_y, src_z) else {
         return .None
@@ -1686,7 +1686,7 @@ pub fn PortableTeleporter.teleport_player(
         z: dst.z.to_f64() + 0.5f64,
     }
     let (syaw, spitch): (f32, f32) = tp_sanitize_angles(yaw, pitch)
-    if !marrow.World.player_teleport(player_id, dst.dim, pos, syaw, spitch) {
+    if !marrow.WorldWrite.player_teleport(player_id, dst.dim, pos, syaw, spitch) {
         pt.energy = before_e
         return .None
     }
@@ -1710,7 +1710,7 @@ pub fn trigger_teleporter_player(
     yaw: f32,
     pitch: f32,
     mut energy: i64,
-) -> (TeleporterStatus, Option<TeleporterPad>) needs { marrow.World } {
+) -> (TeleporterStatus, Option<TeleporterPad>) needs { marrow.WorldWrite } {
     let before_e: i64 = energy
     let (st, pad_opt): (TeleporterStatus, Option<TeleporterPad>) = trigger_teleporter(
         reg,
@@ -1734,7 +1734,7 @@ pub fn trigger_teleporter_player(
         z: dst.z.to_f64() + 0.5f64,
     }
     let (syaw, spitch): (f32, f32) = tp_sanitize_angles(yaw, pitch)
-    if !marrow.World.player_teleport(player_id, dst.dim, pos, syaw, spitch) {
+    if !marrow.WorldWrite.player_teleport(player_id, dst.dim, pos, syaw, spitch) {
         energy = before_e
         return (.NoLink, .None)
     }

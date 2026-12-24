@@ -1069,7 +1069,7 @@ test "mek_mod_hooks_all_35_screens_open_render_sharp_and_sync" {
         let br: net.BitReader = net.BitReader.new(raw.view_of())
         assert net.decode_s2c_delta(st.ui.active_sync_schema, mut cli, mut br) == net.SyncErr.Ok
 
-        // For all 11 extended screens, also render directly through marrow.UiV2 (SimHostV2).
+        // For all 11 extended screens, also render directly through marrow.Ui (SimHost).
         if scr is .Ext(ek) {
             let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
             defer marrow.sim_close(move sim)
@@ -1078,13 +1078,13 @@ test "mek_mod_hooks_all_35_screens_open_render_sharp_and_sync" {
                 let ti: u64 = 0u64
                 while ti < 5u64 {
                     st.robit_aux[0u64].active_tab = tabs[ti]
-                    provide { marrow.SimHostV2(sim) } {
+                    provide { marrow.SimHost(sim) } {
                         assert on_hud_2d_ext(mut st)
                     }
                     ti += 1u64
                 }
             } else {
-                provide { marrow.SimHostV2(sim) } {
+                provide { marrow.SimHost(sim) } {
                     assert on_hud_2d_ext(mut st)
                 }
             }
@@ -1264,7 +1264,7 @@ test "mek_hooks_live_tools_robit_suit_tool_rad_and_chunk_gen" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let live: MekLiveState = MekLiveState.new()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         MekLiveState.init(mut live)
     }
     assert live.initialized
@@ -1306,7 +1306,7 @@ test "mek_hooks_live_tools_robit_suit_tool_rad_and_chunk_gen" {
     let cp: ChargepadState = live.state.chargepads[pidx]
     let _: i64 = ChargepadState.insert_energy(mut cp, 10_000i64)
     live.state.chargepads[pidx] = cp
-    let spawned: Option<(u64, ai.EntityId)> = provide { marrow.SimHostV2(sim) } {
+    let spawned: Option<(u64, ai.EntityId)> = provide { marrow.SimHost(sim) } {
         MekLiveState.spawn_robit(mut live, 0i32, 10i32, 64i32, 10i32, 2_000i64)
     }
     let .Some((ridx, _reid)) = spawned else { assert false; return }
@@ -1314,7 +1314,7 @@ test "mek_hooks_live_tools_robit_suit_tool_rad_and_chunk_gen" {
     assert charged > 0i64
     let _sr: MekaSuitTickResult = MekLiveState.tick_entities(mut live)
     assert MekLiveState.open_robit(mut live, 1u64, ridx, 0i32, 10.5f64, 65.0f64, 10.5f64) == .Some(.Ext(.Robit))
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.render_hud_ext(mut live)
     }
     assert MekLiveState.pickup_robit(mut live, ridx).is_some()
@@ -1357,7 +1357,7 @@ test "mek_hooks_live_tools_robit_suit_tool_rad_and_chunk_gen" {
     let _: u8 = MekaToolState.install_module(mut live.state.player_tool, ATTACK_AMPLIFICATION, 4u8)
     let _: u8 = MekaToolState.set_attack_mode(mut live.state.player_tool, 4u8)
     let _: u8 = MekaToolState.install_module(mut live.state.player_tool, TELEPORTATION, 1u8)
-    let mined_count: u32 = provide { marrow.SimHostV2(sim) } {
+    let mined_count: u32 = provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 30i32, 40i32, 30i32, 555u32)
         marrow.WorldWrite.set_block(0i32, 31i32, 40i32, 30i32, 555u32)
         marrow.WorldWrite.set_block(0i32, 30i32, 41i32, 30i32, 555u32)
@@ -1374,7 +1374,7 @@ test "mek_hooks_live_tools_robit_suit_tool_rad_and_chunk_gen" {
     let sample: Vec<MekOrePlacementBlock> = Vec.new<MekOrePlacementBlock>()
     let _: u32 = mek_chunk_gen_veins(0x6D61_7272_6F77u64, 0i32, 2i32, 2i32, mut sample)
     let target: MekOrePlacementBlock = sample[0u64]
-    let placed: u32 = provide { marrow.SimHostV2(sim) } {
+    let placed: u32 = provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, target.x, target.y, target.z, 1001u32)
         marrow.WorldWrite.set_block(0i32, target.x + 1i32, target.y, target.z, 1001u32)
         marrow.WorldWrite.set_block(0i32, target.x - 1i32, target.y, target.z, 1001u32)
@@ -1387,12 +1387,12 @@ test "mek_hooks_live_tools_robit_suit_tool_rad_and_chunk_gen" {
     assert placed >= 1u32 && live.ores_placed_total == placed.to_u64() && live.chunks_generated == 1u64
 
     // Save/load round-trip via marrow.Save preserves companion pool alignment.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.save_world(mut live)
         assert !live.dirty
     }
     let live2: MekLiveState = MekLiveState.new()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.load_world(mut live2)
     }
     assert find_chargepad_at(live2.state, 0i32, 10i32, 64i32, 10i32).is_some()
@@ -1416,7 +1416,7 @@ test "mek_hooks_bmod_v2_all_18_entrypoints" {
 
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         on_init()
         let _ct: bool = on_client_tick()
         let _st: u64 = on_server_tick()
@@ -1441,7 +1441,7 @@ test "mek_hooks_bmod_v2_all_18_entrypoints" {
     let live: MekLiveState = MekLiveState.new()
     assert MekLiveState.open_portable_teleporter(mut live, 1u64, 0i32, 0.0f64, 64.0f64, 0.0f64).is_some()
     marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert MekLiveState.tick_client(mut live)
         assert live.state.active_screen == .None
         assert !MekLiveState.tick_client(mut live)
@@ -1470,7 +1470,7 @@ test "mek_hooks_std_hot_live_state_and_mtlv_roundtrip" {
     defer marrow.sim_close(move sim)
     let seed: MekLiveState = MekLiveState.new()
     assert MekLiveState.place_block(mut seed, "basic_energy_cube", 0i32, 2i32, 64i32, 0i32)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !mek_live_state_snapshot().present
         assert MekLiveState.save_world(mut seed)
 

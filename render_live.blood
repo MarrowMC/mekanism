@@ -5,9 +5,9 @@ namespace mekanism
 // Reuses `mek_emit_*_v32` builders from `pack_builder.blood` and
 // `mesh.Vertex32Builder` to materialize canonical 32-byte `Vertex32` meshes on
 // lazy cache miss, registers non-zero asset handles through
-// `marrow.GpuV2.mesh_upload_v32` (releasing them via `mesh_unregister`), and submits distance-culled, batched 64-byte
-// `marrow.MeshInstance` transforms via `marrow.GpuV2.mesh_draw_instanced` plus
-// optional 12-edge Digital Miner wireframe bounds via `marrow.GpuV2.line_draw`.
+// `marrow.Gpu.mesh_upload_v32` (releasing them via `mesh_unregister`), and submits distance-culled, batched 64-byte
+// `marrow.MeshInstance` transforms via `marrow.Gpu.mesh_draw_instanced` plus
+// optional 12-edge Digital Miner wireframe bounds via `marrow.Gpu.line_draw`.
 //
 // All private items use the `mrl_` / `MRL_` prefix to avoid collisions inside
 // `namespace mekanism`. Steady-state frames with warm cache and scratch buffers
@@ -191,15 +191,15 @@ priv const MRL_FUSION_HOT_TEMP_MK: i64 = 200_000_000_000i64
 /// Per-frame telemetry returned by `mek_submit_world_render`.
 @derive(Eq)
 pub struct MekRenderStats {
-    /// Number of new non-zero `GpuV2.mesh_upload_v32` handles uploaded during this frame.
+    /// Number of new non-zero `Gpu.mesh_upload_v32` handles uploaded during this frame.
     pub meshes_registered: u32,
     /// Number of cached non-zero mesh handle hits that skipped rebuilding during this frame.
     pub cache_hits: u32,
-    /// Number of `GpuV2.mesh_draw_instanced` calls submitted during this frame.
+    /// Number of `Gpu.mesh_draw_instanced` calls submitted during this frame.
     pub draw_calls: u32,
     /// Total number of 64-byte `marrow.MeshInstance` records submitted during this frame.
     pub instances_submitted: u32,
-    /// Number of `GpuV2.line_draw` calls submitted during this frame.
+    /// Number of `Gpu.line_draw` calls submitted during this frame.
     pub line_draw_calls: u32,
     /// Total number of 48-byte `marrow.BeamSegment` records submitted during this frame.
     pub line_segments_submitted: u32,
@@ -256,7 +256,7 @@ pub fn MekRenderStats.zero() -> MekRenderStats {
     }
 }
 
-/// Lazy-populated `GpuV2` mesh-handle cache and reusable scratch buffers for Mekanism world rendering.
+/// Lazy-populated `Gpu` mesh-handle cache and reusable scratch buffers for Mekanism world rendering.
 ///
 /// Every handle starts at `0` (unregistered) and is built via `mesh.Vertex32Builder` and registered
 /// on first visible draw. Scratch buffers retain their allocated capacity across frames so steady-state
@@ -338,7 +338,7 @@ pub struct MekRenderCache {
     priv inst_buf_a: Vec<marrow.MeshInstance>,
     /// Secondary reusable instance batch staging buffer for companion passes.
     priv inst_buf_b: Vec<marrow.MeshInstance>,
-    /// Reusable wireframe segment staging buffer for `GpuV2.line_draw`.
+    /// Reusable wireframe segment staging buffer for `Gpu.line_draw`.
     priv line_buf: Vec<marrow.BeamSegment>,
     /// Reusable list of visible `EnergyCubePool` row indices for the current frame.
     priv vis_cubes: Vec<u32>,
@@ -352,7 +352,7 @@ pub struct MekRenderCache {
     priv tx_next: Vec<u32>,
     /// Staged transmitter `MeshInstance` records grouped by `(variant, conn_mask_6)`.
     priv tx_insts: Vec<marrow.MeshInstance>,
-    /// Deferred non-zero `GpuV2` mesh handles queued by `invalidate` for unregistration.
+    /// Deferred non-zero `Gpu` mesh handles queued by `invalidate` for unregistration.
     priv pending_unregisters: Vec<u32>,
     /// Lazy-uploaded 1x1 pure-white RGBA8 texture keeping tinted meshes off the terrain atlas.
     priv white_tex_id: u32,
@@ -362,7 +362,7 @@ pub struct MekRenderCache {
     priv white_tex_tried: bool,
     /// `true` after `palette_tex_id` upload was attempted (avoids retrying on mock `0` refusal).
     priv palette_tex_tried: bool,
-    /// Deferred non-zero `GpuV2` custom texture handles queued by `invalidate` for deletion.
+    /// Deferred non-zero `Gpu` custom texture handles queued by `invalidate` for deletion.
     priv pending_tex_deletes: Vec<u32>,
 }
 
@@ -483,19 +483,19 @@ priv fn mrl_zero_handle_slots(mut cache: MekRenderCache) {
     cache.palette_tex_tried = false
 }
 
-priv fn mrl_unregister_if_nonzero(mesh_id: u32) needs { marrow.GpuV2 } {
+priv fn mrl_unregister_if_nonzero(mesh_id: u32) needs { marrow.Gpu } {
     if mesh_id != 0u32 {
-        let _: bool = marrow.GpuV2.mesh_unregister(mesh_id)
+        let _: bool = marrow.Gpu.mesh_unregister(mesh_id)
     }
 }
 
-priv fn mrl_delete_tex_if_nonzero(tex_id: u32) needs { marrow.GpuV2 } {
+priv fn mrl_delete_tex_if_nonzero(tex_id: u32) needs { marrow.Gpu } {
     if tex_id != 0u32 {
-        let _: bool = marrow.GpuV2.texture_delete(tex_id)
+        let _: bool = marrow.Gpu.tex_destroy(tex_id)
     }
 }
 
-priv fn mrl_drain_pending_unregisters(mut cache: MekRenderCache) needs { marrow.GpuV2 } {
+priv fn mrl_drain_pending_unregisters(mut cache: MekRenderCache) needs { marrow.Gpu } {
     let n: u64 = cache.pending_unregisters.len()
     if n > 0u64 {
         let i: u64 = 0u64
@@ -518,7 +518,7 @@ priv fn mrl_drain_pending_unregisters(mut cache: MekRenderCache) needs { marrow.
     }
 }
 
-/// Clears all cached `GpuV2` mesh handles back to `0` while retaining scratch buffer capacity,
+/// Clears all cached `Gpu` mesh handles back to `0` while retaining scratch buffer capacity,
 /// queueing non-zero handles for deferred unregistration on the next GPU call.
 pub fn MekRenderCache.invalidate(mut cache: MekRenderCache) {
     let t: u64 = 0u64
@@ -583,9 +583,9 @@ pub fn MekRenderCache.invalidate(mut cache: MekRenderCache) {
     mrl_zero_handle_slots(mut cache)
 }
 
-/// Unregisters all non-zero `GpuV2` mesh handles stored in `cache` and resets them back to `0`
+/// Unregisters all non-zero `Gpu` mesh handles stored in `cache` and resets them back to `0`
 /// while retaining scratch buffer capacity.
-pub fn MekRenderCache.release_gpu_handles(mut cache: MekRenderCache) needs { marrow.GpuV2 } {
+pub fn MekRenderCache.release_gpu_handles(mut cache: MekRenderCache) needs { marrow.Gpu } {
     mrl_drain_pending_unregisters(mut cache)
     let t: u64 = 0u64
     while t < MEK_RENDER_ENERGY_TIER_COUNT {
@@ -624,7 +624,7 @@ pub fn MekRenderCache.release_gpu_handles(mut cache: MekRenderCache) needs { mar
     mrl_zero_handle_slots(mut cache)
 }
 
-/// Returns the cached `GpuV2` handle for transmitter `(kind, tier, flags, conn_mask_6)`, or `0` if unregistered.
+/// Returns the cached `Gpu` handle for transmitter `(kind, tier, flags, conn_mask_6)`, or `0` if unregistered.
 pub fn MekRenderCache.transmitter_mesh_id(
     cache: MekRenderCache,
     kind: TxKind,
@@ -1326,10 +1326,10 @@ priv fn mrl_flush_buf(
     mesh_id: u32,
     mut buf: Vec<marrow.MeshInstance>,
     mut stats: MekRenderStats,
-) needs { marrow.GpuV2 } {
+) needs { marrow.Gpu } {
     let count: u64 = buf.len()
     if mesh_id != 0u32 && count > 0u64 {
-        marrow.GpuV2.mesh_draw_instanced(mesh_id, buf.view_of())
+        marrow.Gpu.mesh_draw_instanced(mesh_id, buf.view_of())
         stats.draw_calls += 1u32
         stats.instances_submitted += count.to_u32()
     }
@@ -1363,18 +1363,18 @@ priv fn mrl_put_pal_swatch(mut buf: [u8], idx: u64, rgba: u32) {
     buf[o + 3u64] = (rgba & 0xFFu32).to_u8()
 }
 
-priv fn mrl_ensure_white_tex(mut cache: MekRenderCache) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_white_tex(mut cache: MekRenderCache) -> u32 needs { marrow.Gpu } {
     if cache.white_tex_id != 0u32 || cache.white_tex_tried {
         return cache.white_tex_id
     }
     cache.white_tex_tried = true
     let px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
-    let tid: u32 = marrow.GpuV2.texture_upload_rgba8(1u32, 1u32, px, marrow.TEX_FLAG_NEAREST)
+    let tid: u32 = marrow.Gpu.texture_upload_rgba8(1u32, 1u32, px, marrow.TEX_FLAG_NEAREST)
     cache.white_tex_id = tid
     tid
 }
 
-priv fn mrl_ensure_palette_tex(mut cache: MekRenderCache) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_palette_tex(mut cache: MekRenderCache) -> u32 needs { marrow.Gpu } {
     if cache.palette_tex_id != 0u32 || cache.palette_tex_tried {
         return cache.palette_tex_id
     }
@@ -1396,7 +1396,7 @@ priv fn mrl_ensure_palette_tex(mut cache: MekRenderCache) -> u32 needs { marrow.
     mrl_put_pal_swatch(mut px, MRL_PAL_PORT_CYAN.to_u64(), 0x38BD_F8FFu32)
     mrl_put_pal_swatch(mut px, MRL_PAL_ENERGY_GREEN.to_u64(), 0x4EFF_88FFu32)
     mrl_put_pal_swatch(mut px, MRL_PAL_TX_WINDOW.to_u64(), 0x555E_6BFFu32)
-    let tid: u32 = marrow.GpuV2.texture_upload_rgba8(MRL_PAL_COUNT, 1u32, px, marrow.TEX_FLAG_NEAREST)
+    let tid: u32 = marrow.Gpu.texture_upload_rgba8(MRL_PAL_COUNT, 1u32, px, marrow.TEX_FLAG_NEAREST)
     cache.palette_tex_id = tid
     tid
 }
@@ -1408,14 +1408,14 @@ priv fn mrl_finalize_register_textured(
     quads: u32,
     flags: u32,
     use_palette: bool,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     if quads == 0u32
         || cache.scratch_vb.verts.len() == 0u64
         || cache.scratch_vb.indices.len() == 0u64
     {
         return 0u32
     }
-    let id: u32 = marrow.GpuV2.mesh_upload_v32(
+    let id: u32 = marrow.Gpu.mesh_upload_v32(
         mrl_nonzero_hash(asset_hash),
         cache.scratch_vb.verts.view_of(),
         cache.scratch_vb.indices.view_of(),
@@ -1433,7 +1433,7 @@ priv fn mrl_finalize_register_textured(
             mrl_ensure_white_tex(mut cache)
         }
         if tid != 0u32 {
-            let _: bool = marrow.GpuV2.mesh_set_texture(id, tid)
+            let _: bool = marrow.Gpu.mesh_set_texture(id, tid)
         }
         cache.registered_mesh_count += 1u32
         stats.meshes_registered += 1u32
@@ -1447,7 +1447,7 @@ priv fn mrl_finalize_register_with_flags(
     asset_hash: u64,
     quads: u32,
     flags: u32,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, flags, false)
 }
 
@@ -1456,7 +1456,7 @@ priv fn mrl_finalize_register(
     mut stats: MekRenderStats,
     asset_hash: u64,
     quads: u32,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, 0u32, false)
 }
 
@@ -1465,7 +1465,7 @@ priv fn mrl_finalize_register_palette(
     mut stats: MekRenderStats,
     asset_hash: u64,
     quads: u32,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, 0u32, true)
 }
 
@@ -1582,7 +1582,7 @@ priv fn mrl_ensure_energy_cube_frame(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
     tier: Tier,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     let tu: u8 = tier_to_u8(tier)
     let ti: u64 = tu.to_u64()
     if cache.energy_cube_frame_ids[ti] != 0u32 {
@@ -1616,7 +1616,7 @@ priv fn mrl_ensure_energy_cube_frame(
 priv fn mrl_ensure_energy_cube_core(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     if cache.energy_cube_core_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.energy_cube_core_id
@@ -1632,7 +1632,7 @@ priv fn mrl_ensure_energy_cube_plate(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
     is_out: bool,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     if is_out {
         if cache.energy_cube_plate_out_id != 0u32 {
             stats.cache_hits += 1u32
@@ -1658,7 +1658,7 @@ priv fn mrl_ensure_energy_cube_plate(
 priv fn mrl_ensure_robit_body(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     if cache.robit_body_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.robit_body_id
@@ -1674,7 +1674,7 @@ priv fn mrl_ensure_robit_body(
 priv fn mrl_ensure_robit_wheel(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     if cache.robit_wheel_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.robit_wheel_id
@@ -1693,7 +1693,7 @@ priv fn mrl_ensure_tx_mesh(
     tier: TxTier,
     variant: u8,
     mask: u8,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     let slot: u64 = variant.to_u64() * MEK_RENDER_TX_MASK_COUNT + mask.to_u64()
     if slot >= cache.tx_mesh_ids.len() {
         return 0u32
@@ -1736,7 +1736,7 @@ priv fn mrl_ensure_tx_stripe(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
     large: bool,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     if large {
         if cache.tx_stripe_large_id != 0u32 {
             stats.cache_hits += 1u32
@@ -1764,7 +1764,7 @@ priv fn mrl_ensure_tx_flange(
     mut stats: MekRenderStats,
     large: bool,
     is_push: bool,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     let rad: f32 = if large { 3.75f32 } else { 2.75f32 }
     if is_push {
         if large {
@@ -1813,7 +1813,7 @@ priv fn mrl_ensure_tx_flange(
 priv fn mrl_ensure_transit_item(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
-) -> u32 needs { marrow.GpuV2 } {
+) -> u32 needs { marrow.Gpu } {
     if cache.transit_item_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.transit_item_id
@@ -1833,7 +1833,7 @@ priv fn mrl_ensure_transit_item(
     id
 }
 
-priv fn mrl_ensure_wind_base(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_wind_base(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
     if cache.wind_gen_base_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.wind_gen_base_id
@@ -1853,7 +1853,7 @@ priv fn mrl_ensure_wind_base(mut cache: MekRenderCache, mut stats: MekRenderStat
     id
 }
 
-priv fn mrl_ensure_wind_rotor(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_wind_rotor(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
     if cache.wind_gen_rotor_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.wind_gen_rotor_id
@@ -1870,7 +1870,7 @@ priv fn mrl_ensure_wind_rotor(mut cache: MekRenderCache, mut stats: MekRenderSta
     id
 }
 
-priv fn mrl_ensure_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
     if cache.solar_gen_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.solar_gen_id
@@ -1887,7 +1887,7 @@ priv fn mrl_ensure_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStat
     id
 }
 
-priv fn mrl_ensure_adv_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_adv_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
     if cache.adv_solar_gen_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.adv_solar_gen_id
@@ -1905,7 +1905,7 @@ priv fn mrl_ensure_adv_solar_gen(mut cache: MekRenderCache, mut stats: MekRender
     id
 }
 
-priv fn mrl_ensure_dynamic_tank_liquid(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_dynamic_tank_liquid(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
     if cache.dynamic_tank_liquid_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.dynamic_tank_liquid_id
@@ -1917,7 +1917,7 @@ priv fn mrl_ensure_dynamic_tank_liquid(mut cache: MekRenderCache, mut stats: Mek
     id
 }
 
-priv fn mrl_ensure_fission_core(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_fission_core(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
     if cache.fission_core_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.fission_core_id
@@ -1929,7 +1929,7 @@ priv fn mrl_ensure_fission_core(mut cache: MekRenderCache, mut stats: MekRenderS
     id
 }
 
-priv fn mrl_ensure_turbine_rotor(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_turbine_rotor(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
     if cache.turbine_rotor_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.turbine_rotor_id
@@ -1941,7 +1941,7 @@ priv fn mrl_ensure_turbine_rotor(mut cache: MekRenderCache, mut stats: MekRender
     id
 }
 
-priv fn mrl_ensure_fusion_plasma(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_fusion_plasma(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
     if cache.fusion_plasma_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.fusion_plasma_id
@@ -1953,7 +1953,7 @@ priv fn mrl_ensure_fusion_plasma(mut cache: MekRenderCache, mut stats: MekRender
     id
 }
 
-priv fn mrl_ensure_digital_miner(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.GpuV2 } {
+priv fn mrl_ensure_digital_miner(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
     if cache.digital_miner_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.digital_miner_id
@@ -1984,7 +1984,7 @@ priv fn mrl_submit_energy_cubes(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.GpuV2 } {
+) needs { marrow.Gpu } {
     cache.vis_cubes.clear()
     let n: u64 = st.energy_cubes.cubes.len()
     let tier_mask: u8 = 0u8
@@ -2148,7 +2148,7 @@ priv fn mrl_submit_robits(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.GpuV2 } {
+) needs { marrow.Gpu } {
     cache.inst_buf_a.clear()
     cache.inst_buf_b.clear()
     let n: u64 = st.robits.len()
@@ -2246,7 +2246,7 @@ priv fn mrl_submit_transmitters(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.GpuV2 } {
+) needs { marrow.Gpu } {
     cache.vis_tx_nodes.clear()
     cache.tx_touched.clear()
     cache.tx_next.clear()
@@ -2410,7 +2410,7 @@ priv fn mrl_submit_tx_flanges(
     cy: f64,
     cz: f64,
     is_push: bool,
-) needs { marrow.GpuV2 } {
+) needs { marrow.Gpu } {
     cache.inst_buf_a.clear()
     cache.inst_buf_b.clear()
     let want_mode: u8 = if is_push { TX_FACE_PUSH } else { TX_FACE_PULL }
@@ -2477,7 +2477,7 @@ priv fn mrl_submit_transit_items(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.GpuV2 } {
+) needs { marrow.Gpu } {
     if st.transit.active_count == 0u32 {
         return
     }
@@ -2552,7 +2552,7 @@ priv fn mrl_submit_generators(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.GpuV2 } {
+) needs { marrow.Gpu } {
     // Wind Generators (base -> buf_a, spinning 3-blade rotor -> buf_b).
     cache.inst_buf_a.clear()
     cache.inst_buf_b.clear()
@@ -2662,7 +2662,7 @@ priv fn mrl_submit_world_blocks(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.GpuV2 } {
+) needs { marrow.Gpu } {
     // Advanced Solar Generators -> buf_a, Digital Miners -> buf_b (+ optional wireframe lines -> line_buf).
     cache.inst_buf_a.clear()
     cache.inst_buf_b.clear()
@@ -2755,7 +2755,7 @@ priv fn mrl_submit_world_blocks(
         mrl_flush_buf(mid, mut cache.inst_buf_b, mut stats)
     }
     if cache.line_buf.len() > 0u64 {
-        marrow.GpuV2.line_draw(cache.line_buf.view_of(), false)
+        marrow.Gpu.line_draw(cache.line_buf.view_of(), false)
         stats.line_draw_calls += 1u32
         stats.line_segments_submitted += cache.line_buf.len().to_u32()
         cache.line_buf.clear()
@@ -2780,7 +2780,7 @@ priv fn mrl_submit_multiblocks(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.GpuV2 } {
+) needs { marrow.Gpu } {
     // 1. Dynamic Tanks (inner liquid volume scaled to `fill_ratio` and tinted by `fluid_tint_rgba`).
     cache.inst_buf_a.clear()
     let nt: u64 = st.multiblocks.tanks.len()
@@ -3016,7 +3016,7 @@ priv fn mrl_submit_multiblocks(
 // ---------------------------------------------------------------------------
 
 /// Submits all visible, distance-culled Mekanism 3D instanced meshes and optional Digital Miner
-/// wireframe bounds from `st` into `marrow.GpuV2` using lazy-registered handles in `cache`.
+/// wireframe bounds from `st` into `marrow.Gpu` using lazy-registered handles in `cache`.
 ///
 /// Distance culling compares squared Euclidean distance against `max_dist * max_dist` (using
 /// closest-point AABB distance for formed multiblocks). Returns `MekRenderStats.zero()` with
@@ -3030,7 +3030,7 @@ pub fn mek_submit_world_render(
     cam_y: f32,
     cam_z: f32,
     max_dist: f32,
-) -> MekRenderStats needs { marrow.GpuV2 } {
+) -> MekRenderStats needs { marrow.Gpu } {
     let stats: MekRenderStats = MekRenderStats.zero()
     if !std.f32.is_finite(cam_x) || !std.f32.is_finite(cam_y) || !std.f32.is_finite(cam_z)
         || !std.f32.is_finite(max_dist) || max_dist < 0.0f32

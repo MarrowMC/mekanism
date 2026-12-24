@@ -168,10 +168,10 @@ test "p1_mekasuit_all_24_modules_and_extended_effects" {
     assert h_dec == rig.pieces[MEKASUIT_HELMET]
     assert h_dec.nutritional_paste_mb == MEKASUIT_PASTE_CAP_MB - 300i64
 
-    // Frost Walker freezes water blocks & Magnetic Attraction queries nearby entities via SimHostV2.
+    // Frost Walker freezes water blocks & Magnetic Attraction queries nearby entities via SimHost.
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 0i32, 9u32)
         marrow.WorldWrite.set_block(0i32, 1i32, 63i32, 0i32, 9u32)
         marrow.WorldWrite.set_block(0i32, 10i32, 63i32, 10i32, 9u32)
@@ -249,7 +249,7 @@ test "p1_mekatool_blasting_extended_vein_farming_shearing" {
     assert MekaToolState.blast_radius(t) == 1u8
     assert MekaToolState.farming_radius(t) == 4u8
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // Blasting 3x3 plane on FACE_UP (XZ plane at y=10).
         let dz: i32 = -1i32
         while dz <= 1i32 {
@@ -321,10 +321,10 @@ test "p1_configurator_cardboard_dropper_and_field_tools" {
     let dumped: Vec<resource.ResourceStack> = configurator_dump_machine_inventory(mut cfg, mut st, 0i32, 4i32, 64i32, 4i32)
     assert dumped.len() == 1u64 && dumped[0u64].amount == 12i64
 
-    // Generic world block wrap/unwrap via SimHostV2.
+    // Generic world block wrap/unwrap via SimHost.
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let payload: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
         let .Some(wmid) = cardboard_wrap_world_block(0i32, 7i32, 64i32, 7i32, "minecraft:chest", 54u32, 999u32, payload, mut tbl) else { assert false; return }
         assert marrow.WorldRead.get_block(0i32, 7i32, 64i32, 7i32) == 999u32
@@ -424,7 +424,7 @@ test "p1_configurator_cardboard_dropper_and_field_tools" {
     assert SeismicVibratorState.step(mut vib) && vib.active
     let sr: SeismicReaderState = SeismicReaderState.new()
     sr.energy = 500i64
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 200i32, 5i32, 200i32, 14u32)
         marrow.WorldWrite.set_block(0i32, 200i32, 6i32, 200i32, 15u32)
         assert SeismicReaderState.scan_column(mut sr, false, 0i32, 200i32, 200i32, 0i32, 10i32).is_none()
@@ -718,7 +718,7 @@ test "p1_teleporter_fe_cost_cross_dim_live_and_entangloporter_heat" {
     provide { marrow.SimHost(sim) } {
         let .Some(dst) = PortableTeleporter.teleport_player(mut pt, reg, 55u32, 0i32, 0i32, 64i32, 0i32, 90.0f32, 0.0f32) else { assert false; return }
         assert dst.dim == -1i32 && pt.energy == 96_000i64
-        assert marrow.World.player_dim(55u32) == .Some(-1i32)
+        assert marrow.WorldRead.player_dim(55u32) == -1i32
     }
 
     // Entangloporter heat domain + node MTLV round-trip.

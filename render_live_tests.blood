@@ -1,6 +1,6 @@
 namespace mekanism
 
-// Unit and `marrow.SimHostV2` integration tests for `render_live.blood`.
+// Unit and `marrow.SimHost` integration tests for `render_live.blood`.
 
 priv fn mrlt_make_mb_res(x0: i32, y0: i32, z0: i32, sx: i32, sy: i32, sz: i32) -> graph.MbResult {
     let x1: i32 = x0 + sx - 1i32
@@ -162,7 +162,7 @@ priv fn mrlt_tx_block_id(variant: u8) -> str {
     }
 }
 
-priv layer MrltZeroAllocGpu(next_id: u32): marrow.GpuV2 {
+priv layer MrltZeroAllocGpu(next_id: u32): marrow.Gpu {
     fn mesh_register(_asset_hash: u64) -> u32 {
         assert false
         0u32
@@ -192,7 +192,7 @@ priv layer MrltZeroAllocGpu(next_id: u32): marrow.GpuV2 {
     fn mesh_unregister(mesh_id: u32) -> bool { mesh_id != 0u32 }
 }
 
-priv layer MrltFailingGpu: marrow.GpuV2 {
+priv layer MrltFailingGpu: marrow.Gpu {
     fn mesh_register(_asset_hash: u64) -> u32 {
         assert false
         0u32
@@ -245,7 +245,7 @@ priv fn mrlt_read_counts(c: std.sync.Shared<std.sync.Mutex<MrltGpuCounts>>) -> M
     std.sync.Shared.with_mutex<MrltGpuCounts, MrltGpuCounts>(c, |mut st: MrltGpuCounts| -> MrltGpuCounts { st })
 }
 
-priv layer MrltCountingGpu(c: std.sync.Shared<std.sync.Mutex<MrltGpuCounts>>): marrow.GpuV2 {
+priv layer MrltCountingGpu(c: std.sync.Shared<std.sync.Mutex<MrltGpuCounts>>): marrow.Gpu {
     fn mesh_register(_asset_hash: u64) -> u32 {
         std.sync.Shared.with_mutex<MrltGpuCounts, u32>(c, |mut st: MrltGpuCounts| -> u32 {
             st.register_calls += 1u32
@@ -312,7 +312,7 @@ test "mek_render_live_record_sizes_and_empty_state" {
     defer marrow.sim_close(move s)
     let st: MekModState = MekModState.new()
     let cache: MekRenderCache = MekRenderCache.new()
-    let stats: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let stats: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.5f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert stats.meshes_registered == 0u32
@@ -324,10 +324,10 @@ test "mek_render_live_record_sizes_and_empty_state" {
     assert mh == 0u64 && md == 0u64 && mi == 0u64 && bd == 0u64 && bs == 0u64
 
     // Invalid camera and negative max_dist perform zero GPU calls.
-    let bad1: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let bad1: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 1.0f32, std.f32.NAN, 0.0f32, 0.0f32, 32.0f32)
     }
-    let bad2: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let bad2: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 1.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32)
     }
     assert bad1.draw_calls == 0u32 && bad2.draw_calls == 0u32
@@ -350,7 +350,7 @@ test "mek_render_live_energy_cubes_all_five_tiers_core_and_io_plates" {
     st.energy_cubes.cubes[4].energy = 0i64
 
     let cache: MekRenderCache = MekRenderCache.new()
-    let stats: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let stats: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.0f32, 4.0f32, 64.0f32, 4.0f32, 64.0f32)
     }
     assert stats.energy_cubes_drawn == 5u32
@@ -408,7 +408,7 @@ test "mek_render_live_energy_cubes_all_five_tiers_core_and_io_plates" {
     // Second frame hits warm cache: 0 new registrations.
     marrow.sim_advance_frame(s)
     let rebuilds_before: u64 = cache.total_rebuilds
-    let stats2: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let stats2: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.25f32, 4.0f32, 64.0f32, 4.0f32, 64.0f32)
     }
     assert stats2.meshes_registered == 0u32
@@ -469,7 +469,7 @@ test "mek_render_live_all_22_transmitters_flanges_and_transit_items" {
     st.transit.progress_q16[pkt_slot.to_u64()] = TRANSIT_Q16_ONE / 2u32
 
     let cache: MekRenderCache = MekRenderCache.new()
-    let stats: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let stats: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.5f32, 10.0f32, 64.0f32, 2.0f32, 128.0f32)
     }
     assert stats.transmitters_drawn == 24u32
@@ -490,7 +490,7 @@ test "mek_render_live_all_22_transmitters_flanges_and_transit_items" {
     }
     marrow.sim_advance_frame(s)
     st.transit.progress_q16[pkt_slot.to_u64()] = (TRANSIT_Q16_ONE * 3u32) / 4u32
-    let stats2: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let stats2: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.5f32, 10.0f32, 64.0f32, 2.0f32, 128.0f32)
     }
     assert stats2.meshes_registered == 0u32
@@ -529,7 +529,7 @@ test "mek_render_live_robit_wind_rotor_and_dynamic_tank_tint" {
     st.multiblocks.tanks.push(tank)
 
     let cache: MekRenderCache = MekRenderCache.new()
-    let st0: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let st0: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert st0.robits_drawn == 1u32
@@ -558,7 +558,7 @@ test "mek_render_live_robit_wind_rotor_and_dynamic_tank_tint" {
     // Advance time_sec to 0.25s: verify wind rotor angle equals `time_sec * wind_speed * 6.0`.
     marrow.sim_advance_frame(s)
     let t1: f32 = 0.25f32
-    let st1: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let st1: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, t1, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert st1.meshes_registered == 0u32
@@ -609,7 +609,7 @@ test "mek_render_live_reactors_turbine_miner_wireframe_and_culling" {
     assert mek_on_block_place(mut st, "mekanismgenerators:wind_generator", 0i32, -500i32, 64i32, 0i32)
 
     let cache: MekRenderCache = MekRenderCache.new()
-    let st0: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let st0: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert st0.fission_reactors_drawn == 1u32
@@ -633,7 +633,7 @@ test "mek_render_live_reactors_turbine_miner_wireframe_and_culling" {
     marrow.sim_advance_frame(s)
     st.multiblocks.fusions[0].ignited = true
     cache.show_miner_bounds = false
-    let st1: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let st1: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.1f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert st1.fusion_reactors_drawn == 1u32
@@ -651,7 +651,7 @@ test "mek_render_live_reactors_turbine_miner_wireframe_and_culling" {
     assert cache.registered_mesh_count == 0u32
     assert cache.fusion_plasma_id == 0u32
     marrow.sim_advance_frame(s)
-    let st2: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let st2: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.2f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert st2.meshes_registered == 4u32
@@ -758,7 +758,7 @@ test "mek_render_live_dim_filter_tank_fallbacks_and_docked_robit" {
     st.miners[0].config.max_y = 68i16
 
     let cache: MekRenderCache = MekRenderCache.new()
-    let s0: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let s0: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert s0.dynamic_tanks_drawn == 1u32
@@ -794,7 +794,7 @@ test "mek_render_live_dim_filter_tank_fallbacks_and_docked_robit" {
     assert std.f32.abs(max_ly - 5.0f32) < 1.0e-3f32
 
     marrow.sim_advance_frame(s)
-    let _s1: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let _s1: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 1.5f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     let .Some(dr1) = mrlt_find_first_part(s, MEK_PART_ROBIT_BODY) else { assert false; return }
@@ -805,7 +805,7 @@ test "mek_render_live_dim_filter_tank_fallbacks_and_docked_robit" {
     // Switch active_dim to -1: renders the Nether EnergyCube and skips Overworld blocks.
     marrow.sim_advance_frame(s)
     cache.active_dim = -1i32
-    let sn: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let sn: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert sn.energy_cubes_drawn == 1u32
@@ -821,7 +821,7 @@ test "mek_render_live_dim_filter_tank_fallbacks_and_docked_robit" {
         v += 1u8
     }
     marrow.sim_advance_frame(s)
-    let _stx: MekRenderStats = provide { marrow.SimHostV2(s) } {
+    let _stx: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, tx_st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 128.0f32)
     }
     assert MekRenderCache.transmitter_mesh_id(cache, .UniversalCable, .Basic, 0u8, 0u8) != 0u32
@@ -836,7 +836,7 @@ priv fn mrlt_submit_counting_zero_alloc_probe(
     mut cache: MekRenderCache,
     st: MekModState,
     t_sec: f32,
-) -> MekRenderStats needs { marrow.GpuV2 } {
+) -> MekRenderStats needs { marrow.Gpu } {
     mek_submit_world_render(mut cache, st, t_sec, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
 }
 
@@ -895,11 +895,11 @@ test "mek_render_live_v32_uploads_warm_hit_and_release_gpu_handles" {
         assert mrlt_read_counts(counts).unregister_calls == g1.upload_calls
     }
 
-    // SimHostV2 verification: mesh_uploads populated with valid geometry, cleared by release_gpu_handles.
+    // SimHost verification: mesh_uploads populated with valid geometry, cleared by release_gpu_handles.
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let scache: MekRenderCache = MekRenderCache.new()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let sw: MekRenderStats = mek_submit_world_render(mut scache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
         let (uc, ok): (u64, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, bool)>(sim, |mut ss: marrow.SimState| -> (u64, bool) {
             let valid: bool = true
@@ -937,7 +937,7 @@ test "mek_render_live_binds_custom_textures_and_releases_them" {
     assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 4i32, 64i32, 0i32)
     st.energy_cubes.cubes[0u64].energy = st.energy_cubes.cubes[0u64].capacity / 2i64
     let cache: MekRenderCache = MekRenderCache.new()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let r0: MekRenderStats = mek_submit_world_render(mut cache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
         assert r0.wind_gens_drawn == 1u32 && r0.energy_cubes_drawn == 1u32
     }
@@ -955,13 +955,13 @@ test "mek_render_live_binds_custom_textures_and_releases_them" {
 
     // Warm frame does not re-upload textures.
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let _: MekRenderStats = mek_submit_world_render(mut cache, st, 0.1f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert marrow.sim_live_custom_tex_count(sim) == 2u32
 
     // release_gpu_handles frees both custom textures without leaks.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         MekRenderCache.release_gpu_handles(mut cache)
     }
     assert marrow.sim_live_custom_tex_count(sim) == 0u32
