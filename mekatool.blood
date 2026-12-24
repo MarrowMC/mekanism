@@ -1260,6 +1260,17 @@ priv fn mt_encode_machine_payload(pool: MekMachinePool, idx: u64, mut w: save.Sa
             save.SaveWriter.put_i64(mut w, 23u16, es.amount)
         }
     }
+    if idx < pool.power_slot.len() {
+        let ps: resource.ResourceStack = pool.power_slot[idx]
+        if resource.key_is_valid(ps.key)
+            && resource.key_kind_raw(ps.key) == 0u8
+            && ps.amount > 0i64
+            && ps.amount <= DEFAULT_ITEM_STACK_LIMIT
+        {
+            save.SaveWriter.put_u64(mut w, 24u16, ps.key.bits)
+            save.SaveWriter.put_i64(mut w, 25u16, ps.amount)
+        }
+    }
     save.SaveWriter.end_nested(mut w)
 }
 
@@ -1391,6 +1402,20 @@ priv fn mt_decode_machine_payload(pr: save.SaveReader, mut pool: MekMachinePool,
                     && ea <= DEFAULT_ITEM_STACK_LIMIT
                 {
                     pool.extra_slot[idx] = resource.stack_new(rk, ea)
+                }
+            }
+        }
+    }
+    if idx < pool.power_slot.len() {
+        if save.SaveReader.get_optional_u64(pr, 24u16) is .Some(pk) {
+            if save.SaveReader.get_optional_i64(pr, 25u16) is .Some(pa) {
+                let rk: resource.ResourceKey = resource.key_from_bits(pk)
+                if resource.key_is_valid(rk)
+                    && resource.key_kind_raw(rk) == 0u8
+                    && pa > 0i64
+                    && pa <= DEFAULT_ITEM_STACK_LIMIT
+                {
+                    pool.power_slot[idx] = resource.stack_new(rk, pa)
                 }
             }
         }
@@ -2717,6 +2742,13 @@ pub fn configurator_dump_machine_inventory(
         if !resource.stack_is_empty(es) {
             st.machines.extra_slot[pu] = resource.stack_empty()
             out.push(es)
+        }
+    }
+    if pu < st.machines.power_slot.len() {
+        let ps: resource.ResourceStack = st.machines.power_slot[pu]
+        if !resource.stack_is_empty(ps) {
+            st.machines.power_slot[pu] = resource.stack_empty()
+            out.push(ps)
         }
     }
     if out.len() > 0u64 {

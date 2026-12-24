@@ -930,7 +930,7 @@ priv fn msn_is_known_top_tag(tag: u16) -> bool {
         || (tag >= 10u16 && tag <= 22u16)
         || (tag >= 30u16 && tag <= 36u16)
         || (tag >= 40u16 && tag <= 54u16)
-        || (tag >= 60u16 && tag <= 72u16)
+        || (tag >= 60u16 && tag <= 74u16)
 }
 
 priv fn msn_all_le_6(a: [u8; 6], max_v: u8) -> bool {
@@ -2735,6 +2735,7 @@ priv const MSN_TLV_MINER_OUT_INVS: u16 = 70u16
 priv const MSN_TLV_MINER_DROP_KEYS: u16 = 71u16
 priv const MSN_TLV_PENDING_SPILLED: u16 = 72u16
 priv const MSN_TLV_MACHINE_EXTRA: u16 = 73u16
+priv const MSN_TLV_MACHINE_POWER: u16 = 74u16
 
 priv const MSN_SLOT_STACK_BYTES: u64 = 20u64
 priv const MSN_ROBIT_AUX_SLOT_COUNT: u64 = 16u64
@@ -3425,6 +3426,42 @@ priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
                 save.SaveWriter.put_u64(mut w, 1u16, i)
                 save.SaveWriter.put_u64(mut w, 2u16, es.key.bits)
                 save.SaveWriter.put_i64(mut w, 3u16, es.amount)
+                save.SaveWriter.end_nested(mut w)
+            }
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    // Optional sparse per-machine battery/power slot (single-block machine screens).
+    let has_any_power: bool = false
+    i = 0u64
+    while i < st.machines.power_slot.len() {
+        let ps: resource.ResourceStack = st.machines.power_slot[i]
+        if resource.key_is_valid(ps.key)
+            && resource.key_kind_raw(ps.key) == 0u8
+            && ps.amount > 0i64
+            && ps.amount <= DEFAULT_ITEM_STACK_LIMIT
+        {
+            has_any_power = true
+            break
+        }
+        i += 1u64
+    }
+    if has_any_power {
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_MACHINE_POWER)
+        i = 0u64
+        while i < st.machines.power_slot.len() {
+            let ps: resource.ResourceStack = st.machines.power_slot[i]
+            if resource.key_is_valid(ps.key)
+                && resource.key_kind_raw(ps.key) == 0u8
+                && ps.amount > 0i64
+                && ps.amount <= DEFAULT_ITEM_STACK_LIMIT
+            {
+                save.SaveWriter.begin_nested(mut w, 1u16)
+                save.SaveWriter.put_u64(mut w, 1u16, i)
+                save.SaveWriter.put_u64(mut w, 2u16, ps.key.bits)
+                save.SaveWriter.put_i64(mut w, 3u16, ps.amount)
                 save.SaveWriter.end_nested(mut w)
             }
             i += 1u64
@@ -5179,6 +5216,7 @@ priv fn msn_decode_mek_mtlv(
     let mach_rs: Vec<u8> = Vec.new<u8>()
     let has_mach_rs: bool = false
     let mach_extras: Vec<(u64, resource.ResourceStack)> = Vec.new<(u64, resource.ResourceStack)>()
+    let mach_powers: Vec<(u64, resource.ResourceStack)> = Vec.new<(u64, resource.ResourceStack)>()
     let has_advanced_solars_tag: bool = false
     let decoded_spilled: Vec<TxSpilledStack> = Vec.new<TxSpilledStack>()
     let seen_robits: Set<u64> = Set.new<u64>()
@@ -6456,6 +6494,42 @@ priv fn msn_decode_mek_mtlv(
                     save.SaveReader.skip_field(mut er, ef)
                 }
             }
+        } else if f.tag == MSN_TLV_MACHINE_POWER {
+            let .Some(pr) = save.SaveReader.read_nested(r, f) else { return .Err("bad machine power") }
+            loop {
+                let .Some(pf) = save.SaveReader.next_field(mut pr) else { break }
+                if pf.tag == 1u16 {
+                    if mach_powers.len() >= max_list { return .Err("too many machine powers") }
+                    let .Some(ir) = save.SaveReader.read_nested(pr, pf) else { return .Err("bad machine power entry") }
+                    let p_idx: u64 = 0u64
+                    let p_key: u64 = 0u64
+                    let p_amt: i64 = 0i64
+                    let got_idx: bool = false
+                    loop {
+                        let .Some(sf) = save.SaveReader.next_field(mut ir) else { break }
+                        if sf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, sf) else { return .Err("bad machine power idx") }
+                            p_idx = v
+                            got_idx = true
+                        } else if sf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, sf) else { return .Err("bad machine power key") }
+                            p_key = v
+                        } else if sf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, sf) else { return .Err("bad machine power amt") }
+                            p_amt = v
+                        } else {
+                            save.SaveReader.skip_field(mut ir, sf)
+                        }
+                    }
+                    let rk: resource.ResourceKey = resource.key_from_bits(p_key)
+                    if !got_idx || !resource.key_is_valid(rk) || resource.key_kind_raw(rk) != 0u8 || p_amt <= 0i64 || p_amt > DEFAULT_ITEM_STACK_LIMIT {
+                        return .Err("bad machine power stack")
+                    }
+                    mach_powers.push((p_idx, resource.stack_new(rk, p_amt)))
+                } else {
+                    save.SaveReader.skip_field(mut pr, pf)
+                }
+            }
         } else {
             save.SaveReader.skip_field(mut r, f)
         }
@@ -6505,6 +6579,15 @@ priv fn msn_decode_mek_mtlv(
         }
         tmp.machines.extra_slot[midx] = estk
         ex_i += 1u64
+    }
+    let pw_i: u64 = 0u64
+    while pw_i < mach_powers.len() {
+        let (midx, pstk): (u64, resource.ResourceStack) = mach_powers[pw_i]
+        if midx >= tmp.machines.power_slot.len() {
+            return .Err("machine power idx out of range")
+        }
+        tmp.machines.power_slot[midx] = pstk
+        pw_i += 1u64
     }
 
     let seen_mach_pos: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()

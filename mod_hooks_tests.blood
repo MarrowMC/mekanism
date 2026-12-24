@@ -1422,6 +1422,7 @@ test "mek_hooks_bmod_v2_all_18_entrypoints" {
         let _st: u64 = on_server_tick()
         on_hud_2d()
         let _cg: u32 = on_chunk_gen()
+        on_player_leave()
         assert !on_net_c2s()
         assert !on_net_s2c()
         on_block_place()

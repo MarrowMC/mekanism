@@ -471,8 +471,12 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
         // 5. on_item_action: Configurator on LogisticalTransporter + sneak-cycle in air + CardboardBox wrap/unwrap
         mhvt_item_ev(sim, "configurator", 0i32, 34i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u32)
         mhvt_item_ev(sim, "configurator", 0i32, 999i32, 64i32, 999i32, world_pool.FACE_NORTH, 1u32, 0u32)
+        let cb_raw_k: resource.ResourceKey = resource.key_from_bits(content.id_hash(MEK_NS, "cardboard_box"))
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: cb_raw_k, amount: 1i64, aux_val: 0u64 })
         mhvt_item_ev(sim, "cardboard_box", 0i32, 30i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u32)
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
         mhvt_item_ev(sim, "cardboard_box", 0i32, 30i32, 64i32, 0i32, world_pool.FACE_NORTH, 1u32, 0u32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: coal_k, amount: 16i64, aux_val: 0u64 })
         // Other tools: AtomicDisassembler sneak-cycle, Flamethrower sneak-cycle, NetworkReader, PortableTeleporter, PortableQioDashboard
         mhvt_item_ev(sim, "atomic_disassembler", 0i32, 0i32, 64i32, 0i32, world_pool.FACE_NORTH, 1u32, 0u32)
         mhvt_item_ev(sim, "flamethrower", 0i32, 0i32, 64i32, 0i32, world_pool.FACE_NORTH, 1u32, 0u32)
@@ -702,7 +706,9 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
         mhvt_break_ev(sim, 0i32, 52i32, 64i32, 0i32)
 
         // Wrap crusher & break CardboardBox -> verify MCP1 CardboardBox preserved
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: cb_raw_k, amount: 1i64, aux_val: 0u64 })
         mhvt_item_ev(sim, "cardboard_box", 0i32, 30i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u32)
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
         let cb_before: u64 = mhvt_dropped_count(sim)
         mhvt_break_ev(sim, 0i32, 30i32, 64i32, 0i32)
         assert mhvt_dropped_count(sim) > cb_before
