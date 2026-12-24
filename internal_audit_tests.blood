@@ -1631,7 +1631,7 @@ test "miat_chunk_gen_canonical_hash_and_resolved_ore_ids" {
         provide { marrow.Data = MiatCanonOnlyData(101u32, 102u32, 104u32, 888u32, 777u32, want_hash) } {
             assert on_chunk_gen() >= 1u32
         }
-        assert marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z) == 777u32
+        assert marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z) == marrow.mod_block_state(777u32)
         on_shutdown()
     }
 }

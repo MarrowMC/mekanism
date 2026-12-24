@@ -373,7 +373,7 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
             mhvt_set_event(sim, sc_ev)
             let sp: u32 = on_chunk_gen()
             assert sp >= 1u32
-            assert marrow.WorldRead.get_block(0i32, salt_x, salt_y, salt_z) == MHVT_SALT_ID
+            assert marrow.WorldRead.get_block(0i32, salt_x, salt_y, salt_z) == marrow.mod_block_state(MHVT_SALT_ID)
         }
 
         // 3. on_block_place x10 via EventContext (including formed 3x4x3 FissionReactor)
