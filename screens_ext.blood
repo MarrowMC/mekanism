@@ -534,7 +534,10 @@ pub fn mek_ext_apply_marrow_slot_action(
             can_reach,
         ),
         .Clone => storage.apply_click(mut sess, rev, sid, .CloneCreative, 0i32, is_creative, can_reach),
-        .PickupAllMatching => storage.apply_click(mut sess, rev, sid, .PickupAll, 0i32, is_creative, can_reach),
+        .PickupAllMatching => {
+            let eff: storage.SlotAction = mmh_resolve_pickup_all(sess, sid)
+            storage.apply_click(mut sess, rev, sid, eff, 0i32, is_creative, can_reach)
+        },
         .QuickCraft { drag_mode, .. } => storage.apply_click(mut sess, rev, sid, .QuickCraft, drag_mode.to_i32(), is_creative, can_reach),
     }
 }

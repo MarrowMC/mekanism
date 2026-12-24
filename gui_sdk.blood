@@ -3312,7 +3312,19 @@ priv fn mgs_render_machine_core(
     let s_out: u16 = sem.output ?? MEK_GUI_SDK_NO_SLOT
     let s_out2: u16 = sem.output2 ?? MEK_GUI_SDK_NO_SLOT
     let s_pwr: u16 = sem.power ?? MEK_GUI_SDK_NO_SLOT
-    let (pwr_key, pwr_amt): (u64, i64) = mgs_session_slot_display(st, s_pwr)
+    let (pwr_key, pwr_amt): (u64, i64) = if idx != MGS_INDEX_NONE
+        && st.ui.machine_screen_override.is_none()
+        && idx < st.machines.power_slot.len()
+    {
+        let ps: resource.ResourceStack = st.machines.power_slot[idx]
+        if ps.key.bits != 0u64 && ps.amount > 0i64 {
+            (mgs_display_res_key(st.canonical_item_hashes, ps.key), ps.amount)
+        } else {
+            mgs_session_slot_display(st, s_pwr)
+        }
+    } else {
+        mgs_session_slot_display(st, s_pwr)
+    }
     let rcat: u32 = mek_gui_sdk_recipe_category(sid, snap.kind, v)
     let show_energy: bool = v != .SolarNeutronActivator
         && v != .FuelwoodHeater

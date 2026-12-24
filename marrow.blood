@@ -15,6 +15,7 @@ Mod {
         .Hud2d,
         .Input,
         .ChunkGen,
+        .PlayerLeave,
         .NetC2s,
         .NetS2c,
         .BlockPlace,
