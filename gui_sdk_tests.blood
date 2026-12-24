@@ -1242,3 +1242,102 @@ test "mek_gui_sdk_machine_slots_emit_canonical_xxh64_item_keys" {
     assert mek_on_world_load(mut st, saved.view_of()) is .Ok(_)
     assert mgs_display_res_key(st.canonical_item_hashes, custom_rs.key) == custom_raw
 }
+
+priv fn mgst_find_excl(s: marrow.SimState, id: str) -> Option<marrow.Rect> {
+    let i: u64 = 0u64
+    while i < s.exclusions.len() {
+        if s.exclusions[i].0 == id {
+            return .Some(s.exclusions[i].1)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "mek_gui_sdk_side_tabs_and_drawers_register_hud_exclusions" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mgst_set_viewport(sim, 640i32, 360i32)
+    let st: MekModState = MekModState.new()
+    let sdk: MekGuiSdkState = MekGuiSdkState.new()
+    assert mek_on_block_place(mut st, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+    st.selected_id = 0u32
+
+    // Enrichment Chamber registers exact exclusion rects for all 2 left and 4 right protruding tabs.
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.EnrichmentChamber, mut st, mut sdk)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let .Some(sc) = mgst_find_excl(s, "mgs.tab.side_config.excl") else { assert false; return }
+        let .Some(tc) = mgst_find_excl(s, "mgs.tab.transporter.excl") else { assert false; return }
+        let .Some(up) = mgst_find_excl(s, "mgs.tab.upgrades.excl") else { assert false; return }
+        let .Some(rs) = mgst_find_excl(s, "mgs.tab.redstone.excl") else { assert false; return }
+        let .Some(sec) = mgst_find_excl(s, "mgs.tab.security.excl") else { assert false; return }
+        let .Some(ei) = mgst_find_excl(s, "mgs.tab.energy_info.excl") else { assert false; return }
+        // Centered 176px panel on 640px viewport spans 232..408; 24px tabs span 208..232 and 408..432.
+        assert sc.x == 208.0f32 && sc.w == 24.0f32 && sc.h == 20.0f32
+        assert tc.x == 208.0f32 && tc.w == 24.0f32 && tc.h == 20.0f32
+        assert up.x == 408.0f32 && up.w == 24.0f32 && up.h == 20.0f32
+        assert rs.x == 408.0f32 && rs.w == 24.0f32 && rs.h == 20.0f32
+        assert sec.x == 408.0f32 && sec.w == 24.0f32 && sec.h == 20.0f32
+        assert ei.x == 408.0f32 && ei.w == 24.0f32 && ei.h == 20.0f32
+
+        let es: layout.ExclusionSet = layout.ExclusionSet.new()
+        let i: u64 = 0u64
+        while i < s.exclusions.len() {
+            let r: marrow.Rect = s.exclusions[i].1
+            let _: bool = layout.ExclusionSet.push(mut es, layout.rect(r.x, r.y, r.w, r.h))
+            i += 1u64
+        }
+        let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, 640.0f32, 360.0f32)
+        let right_panel: layout.Rect = layout.carve_right_panel(screen, 220.0f32, 6.0f32, es)
+        let left_panel: layout.Rect = layout.carve_left_panel(screen, 220.0f32, 6.0f32, es)
+        assert right_panel.x >= 438.0f32
+        assert left_panel.x + left_panel.w <= 202.0f32
+    })
+
+    // Open popover drawers also register exclusion rects (both pairs).
+    st.ui.machine_side_config_open = true
+    st.ui.machine_upgrades_open = true
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.EnrichmentChamber, mut st, mut sdk)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let .Some(sc_d) = mgst_find_excl(s, "mgs.sc.excl") else { assert false; return }
+        let .Some(up_d) = mgst_find_excl(s, "mgs.upg.excl") else { assert false; return }
+        assert sc_d.x + sc_d.w <= 208.0f32 && sc_d.w == 156.0f32
+        assert up_d.x == 434.0f32 && up_d.w == 178.0f32
+    })
+
+    st.ui.machine_side_config_open = false
+    st.ui.machine_upgrades_open = false
+    sdk.transporter_open = true
+    sdk.energy_info_open = true
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.EnrichmentChamber, mut st, mut sdk)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let .Some(tc_d) = mgst_find_excl(s, "mgs.tc.excl") else { assert false; return }
+        let .Some(ei_d) = mgst_find_excl(s, "mgs.ei.excl") else { assert false; return }
+        assert tc_d.x + tc_d.w <= 208.0f32 && tc_d.w == 156.0f32
+        assert ei_d.x == 434.0f32 && ei_d.w == 136.0f32
+    })
+
+    // Robit's 8 protruding right-side tabs also register exclusions via mgs_side_tab.
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Ext(.Robit), mut st, mut sdk)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let ti: u64 = 0u64
+        while ti < MEK_GUI_SDK_ROBIT_TAB_COUNT.to_u64() {
+            let eid: str = mgs_cat2(mgs_fmt_id_idx("mgs.robit.tab.", ti), ".excl")
+            let .Some(tr) = mgst_find_excl(s, eid) else { assert false; return }
+            assert tr.w == 22.0f32 && tr.h == 17.0f32
+            ti += 1u64
+        }
+    })
+}

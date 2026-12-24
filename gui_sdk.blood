@@ -1605,6 +1605,7 @@ priv fn mgs_side_tab(
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
         return false
     }
+    marrow.Ui.r#region(mgs_cat2(id, ".excl"), sr, true)
     let dark: bool = mgs_is_dark(th)
     let holder_path: str = if is_left { MGM_HOLDER_L } else { MGM_HOLDER_R }
     let eff_tint: u32 = if dark && holder_tint == MGS_COL_WHITE { MGS_COL_DARK_TAB_TINT } else { holder_tint }
@@ -2509,7 +2510,9 @@ priv fn mgs_render_chrome(
         let dh: f32 = 136.0f32
         let dx: f32 = kit_vanilla.snap_px(spec.ox - MGS_TAB_W - dw - 2.0f32)
         let dy: f32 = kit_vanilla.snap_px(spec.oy + 4.0f32)
-        mgs_bevel_box(th, marrow.rect(dx, dy, dw, dh))
+        let dr: marrow.Rect = marrow.rect(dx, dy, dw, dh)
+        marrow.Ui.r#region("mgs.sc.excl", dr, true)
+        mgs_bevel_box(th, dr)
         mgs_label(th, "mgs.sc.title", "Side Config", dx + 6.0f32, dy + 5.0f32)
         if mgs_icon_button(th, "mgs.sc.close", "X", MGS_SPR_ICON_CLOSE, 12.0f32, 12.0f32, true, marrow.rect(dx + dw - 18.0f32, dy + 4.0f32, 14.0f32, 12.0f32)) {
             st.ui.machine_side_config_open = false
@@ -2579,7 +2582,9 @@ priv fn mgs_render_chrome(
         let dh: f32 = 122.0f32
         let dx: f32 = kit_vanilla.snap_px(spec.ox - MGS_TAB_W - dw - 2.0f32)
         let dy: f32 = kit_vanilla.snap_px(spec.oy + 4.0f32)
-        mgs_bevel_box(th, marrow.rect(dx, dy, dw, dh))
+        let dr: marrow.Rect = marrow.rect(dx, dy, dw, dh)
+        marrow.Ui.r#region("mgs.tc.excl", dr, true)
+        mgs_bevel_box(th, dr)
         mgs_label(th, "mgs.tc.title", "Transporter", dx + 6.0f32, dy + 5.0f32)
         if mgs_icon_button(th, "mgs.tc.close", "X", MGS_SPR_ICON_CLOSE, 12.0f32, 12.0f32, true, marrow.rect(dx + dw - 18.0f32, dy + 4.0f32, 14.0f32, 12.0f32)) {
             sdk.transporter_open = false
@@ -2646,7 +2651,9 @@ priv fn mgs_render_chrome(
         let dh: f32 = 154.0f32
         let dx: f32 = kit_vanilla.snap_px(spec.ox + spec.w + MGS_TAB_W + 2.0f32)
         let dy: f32 = kit_vanilla.snap_px(spec.oy + 4.0f32)
-        mgs_bevel_box(th, marrow.rect(dx, dy, dw, dh))
+        let dr: marrow.Rect = marrow.rect(dx, dy, dw, dh)
+        marrow.Ui.r#region("mgs.upg.excl", dr, true)
+        mgs_bevel_box(th, dr)
         mgs_label(th, "mgs.upg.title", "Upgrades", dx + 6.0f32, dy + 5.0f32)
         if mgs_icon_button(th, "mgs.upg.close", "X", MGS_SPR_ICON_CLOSE, 12.0f32, 12.0f32, true, marrow.rect(dx + dw - 18.0f32, dy + 4.0f32, 14.0f32, 12.0f32)) {
             st.ui.machine_upgrades_open = false
@@ -2730,7 +2737,9 @@ priv fn mgs_render_chrome(
         let dh: f32 = 78.0f32
         let dx: f32 = kit_vanilla.snap_px(spec.ox + spec.w + MGS_TAB_W + 2.0f32)
         let dy: f32 = kit_vanilla.snap_px(spec.oy + 52.0f32)
-        mgs_bevel_box(th, marrow.rect(dx, dy, dw, dh))
+        let dr: marrow.Rect = marrow.rect(dx, dy, dw, dh)
+        marrow.Ui.r#region("mgs.ei.excl", dr, true)
+        mgs_bevel_box(th, dr)
         mgs_label(th, "mgs.ei.title", "Energy Info", dx + 6.0f32, dy + 5.0f32)
         mgs_digital_screen(marrow.rect(dx + 6.0f32, dy + 17.0f32, dw - 12.0f32, 42.0f32))
         mgs_label_dark("mgs.ei.rate", mgs_cat2("Rate: ", mgs_fmt_fe_rate(spec.energy_rate)), dx + 10.0f32, dy + 21.0f32, MGS_COL_SCREEN_FG)

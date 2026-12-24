@@ -836,3 +836,111 @@ test "gameplay_264_inv_retry_shutdown_refund_and_ghost_set_guard" {
         assert marrow.stack_handle_is_empty(mgp264_player_carried(sim, pid))
     }
 }
+
+test "gameplay_264_portbus_tx_arms_and_world_load_clears_ghost_screen" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 2.0f64 })
+    mgp264_set_viewport(sim, 640i32, 360i32)
+
+    let east: u8 = graph.dir_bit(graph.DIR_EAST)
+    let west: u8 = graph.dir_bit(graph.DIR_WEST)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        // Place universal cable at (0, 64, 0) and logistical transporter at (0, 64, 4).
+        let ev_c: marrow.EventContext = marrow.event_context_empty()
+        ev_c.hook_id = 20u16; ev_c.player_id = pid
+        ev_c.x = 0i32; ev_c.y = 64i32; ev_c.z = 0i32
+        ev_c.block_hash = content.id_hash(MEK_NS, "basic_universal_cable")
+        marrow.sim_set_event_context(sim, ev_c)
+        on_block_place()
+
+        let ev_t: marrow.EventContext = marrow.event_context_empty()
+        ev_t.hook_id = 20u16; ev_t.player_id = pid
+        ev_t.x = 0i32; ev_t.y = 64i32; ev_t.z = 4i32
+        ev_t.block_hash = content.id_hash(MEK_NS, "basic_logistical_transporter")
+        marrow.sim_set_event_context(sim, ev_t)
+        on_block_place()
+
+        // Register external PortBus neighbors (e.g. Ender IO/RS2 energy, vanilla/modded item chest),
+        // plus a mismatched item endpoint on the cable's WEST side that must NOT connect.
+        assert marrow.WorldWrite.port_register(0i32, 1i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, 100_000i64)
+        assert marrow.WorldWrite.port_register(0i32, -1i32, 64i32, 0i32, world_pool.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+        assert marrow.WorldWrite.port_register(0i32, 1i32, 64i32, 4i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 1_728i64)
+
+        let _: u64 = on_server_tick()
+        let h_box: u64 = mhk_load_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let .Some(cn) = graph.GridManager.node_at(value.state.transmitters.gm, 0i32, graph.pack_pos(0i32, 64i32, 0i32)) else { assert false; return }
+            let .Some(tn) = graph.GridManager.node_at(value.state.transmitters.gm, 0i32, graph.pack_pos(0i32, 64i32, 4i32)) else { assert false; return }
+            assert mek_transmitter_conn_mask(value.state, cn) == east
+            assert mek_transmitter_conn_mask(value.state, tn) == east
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+
+        // Removing the external energy endpoint clears the cable's EAST arm on next tick/break.
+        assert marrow.WorldWrite.port_unregister(0i32, 1i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let .Some(cn) = graph.GridManager.node_at(value.state.transmitters.gm, 0i32, graph.pack_pos(0i32, 64i32, 0i32)) else { assert false; return }
+            assert mek_transmitter_conn_mask(value.state, cn) == 0u8
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+
+        // Place an Enrichment Chamber next to the cable and open its screen, then save while open.
+        let ev_m: marrow.EventContext = marrow.event_context_empty()
+        ev_m.hook_id = 20u16; ev_m.player_id = pid
+        ev_m.x = -1i32; ev_m.y = 64i32; ev_m.z = 0i32
+        ev_m.block_hash = content.id_hash(MEK_NS, "enrichment_chamber")
+        marrow.sim_set_event_context(sim, ev_m)
+        on_block_place()
+
+        let ev_i: marrow.EventContext = marrow.event_context_empty()
+        ev_i.hook_id = 22u16; ev_i.player_id = pid
+        ev_i.x = -1i32; ev_i.y = 64i32; ev_i.z = 0i32
+        marrow.sim_set_event_context(sim, ev_i)
+        on_block_interact()
+        assert mek_live_active_screen() == .Machine
+        assert on_world_save()
+
+        // No active_screen key is persisted to Save config (mekanism.bcfg).
+        assert marrow.Save.cfg_get("active_screen", "") == ""
+        assert marrow.Save.cfg_get("mekanism.active_screen", "") == ""
+
+        // Reload via on_world_load must NOT reopen a ghost screen, and must keep cable arms intact.
+        mek_reset_live_state()
+        on_init()
+        assert on_world_load()
+        assert mek_live_active_screen() == .None
+        assert mek_live_active_screen_ref().is_none()
+        let h_re: u64 = mhk_load_handle()
+        if mhk_test_claim_live(h_re) is .Some(value) {
+            let .Some(cn) = graph.GridManager.node_at(value.state.transmitters.gm, 0i32, graph.pack_pos(0i32, 64i32, 0i32)) else { assert false; return }
+            let .Some(tn) = graph.GridManager.node_at(value.state.transmitters.gm, 0i32, graph.pack_pos(0i32, 64i32, 4i32)) else { assert false; return }
+            assert mek_transmitter_conn_mask(value.state, cn) == west
+            assert mek_transmitter_conn_mask(value.state, tn) == east
+            mhk_test_put_live(h_re, move value)
+        } else { assert false; return }
+
+        marrow.sim_advance_frame(sim)
+        on_hud_2d()
+        let hud_nodes: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.tree.len() + s.exclusions.len()
+        })
+        assert hud_nodes == 0u64
+
+        // Lazy hydrate in on_world_render_instanced must also clear any saved active_screen.
+        mek_reset_live_state()
+        on_init()
+        marrow.sim_set_event_context(sim, marrow.event_context_empty())
+        on_world_render_instanced()
+        assert mek_live_active_screen() == .None
+        assert mek_live_active_screen_ref().is_none()
+
+        on_shutdown()
+    }
+}
