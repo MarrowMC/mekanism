@@ -1,5 +1,21 @@
 namespace mekanism
 
+// Cold test-only adapters for the 8-byte `std.Box<MekLiveState>` hot slot (never called by hooks).
+priv fn mhk_test_claim_live(h: u64) -> Option<MekLiveState> {
+    match std.hot.try_box_claim<std.Box<MekLiveState>>(h) {
+        .Claimed { value } => {
+            let bx: std.Box<MekLiveState> = move value
+            .Some(std.Box.take<MekLiveState>(mut bx))
+        },
+        .Busy => .None,
+        .Invalid => .None,
+    }
+}
+
+priv fn mhk_test_put_live(h: u64, move live: MekLiveState) {
+    let _: Option<std.Box<MekLiveState>> = std.hot.try_box_put<std.Box<MekLiveState>>(h, std.Box.new<MekLiveState>(move live))
+}
+
 // End-to-end live lifecycle tests under `marrow.SimHost` covering:
 // 1. All 228 upstream Mekanism + MekanismGenerators block registry hashes (`mek_block_from_hash` & `mek_block_id_from_hash`).
 // 2. Full vertical slice: `on_init` -> `on_chunk_gen` (ores + salt) -> `on_block_place` x10 ->
@@ -472,7 +488,7 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
         let stick_k: u64 = recipe_mc_key("stick")
         let torch_k: u64 = recipe_mc_key("torch")
         let coal_bits: u64 = coal_k.bits
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             // Verify 36-slot player inv sync copied slot 0 -> UI idx 27
             assert live.state.ui.player_inv_keys[27u64] == coal_bits
@@ -512,7 +528,7 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
             let _: i64 = FreeRunnersState.charge(mut live.player_free_runners, 10_000i64)
             live.player_hazmat_mask = HAZMAT_ALL_MASK
             live.state.ui.show_rad_hud = true
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -522,7 +538,7 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
         assert mek_live_active_screen_ref() == .Some(.Ext(.FormulaicAssemblicator))
         let asm_sid: u32 = 0u32
         let asm_rev: u32 = 0u32
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             asm_sid = live.state.ui.active_session.screen_id
             asm_rev = live.state.ui.active_session.screen_rev
@@ -536,7 +552,7 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
                 ASM_SLOT_PLAYER_START + 1u16,
                 storage.SlotStack.new(stick_k, 2i32, 64i32, 0u32),
             )
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         let jpkt: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
             player_entity_id: 1u64
@@ -554,12 +570,12 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
 
         // Push ghost_set to slot ASM_SLOT_GRID_START + 4
         let cur_rev: u32 = 0u32
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.last_jei_transfers == 1u32
             assert live.state.assemblicators[0u64].has_formula
             cur_rev = live.state.ui.active_session.screen_rev
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         let gpkt: net.GhostSetC2s = net.GhostSetC2s {
             player_entity_id: 1u64
@@ -648,14 +664,14 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
         mhvt_set_event(sim, dmg_ev)
         on_combat_damage()
 
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.state.dark && live.state.temp_celsius
             assert live.state.assemblicators[0u64].formula_grid[4u64] == torch_k
             assert live.render_partial_tick == 0.375f32
             assert live.last_combat_remaining_rad == 0.0f32
             assert live.player_free_runners.energy < 10_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
 
         // 11. on_chunk_unload -> on_chunk_load on FissionReactor chunk (0, 0)
@@ -742,7 +758,7 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
         let h2_bits: u64 = chemical_key(CHEM_HYDROGEN).bits
         let coal_bits: u64 = recipe_mc_key("coal")
         let h_box: u64 = mhvt_load_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             if find_standalone_tank_at(live.state, 0i32, 0i32, 64i32, 0i32) is .Some(fi) {
                 live.state.standalone_tanks[fi].content_key = water_bits
@@ -767,7 +783,7 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
             let _: i64 = MekaToolState.charge(mut live.state.player_tool, 100_000i64)
             let _: u8 = MekaToolState.install_module(mut live.state.player_tool, EXCAVATION_ESCALATION, 2u8)
             live.state.player_tool.mode_excavation = 0u8
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
 
         // Verify FluidTank, ChemicalTank, QioDriveArray, PersonalChest MCP1 drops and tank restore on re-place
@@ -806,7 +822,7 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
         mhvt_interact_ev(sim, 0i32, 8i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
         marrow.sim_advance_frame(sim)
         on_hud_2d()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.gui_sdk.variant_override == .ResistiveHeater
             let a_h: MekGuiSdkAction = MekGuiSdkAction.none()
@@ -848,7 +864,7 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
             if find_standalone_tank_at(live.state, 0i32, 0i32, 64i32, 0i32) is .Some(fi) {
                 assert live.state.standalone_tanks[fi].amount_mb < 3_200i64
             }
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
 
         // QioRedstoneAdapter specialized variant render + QioSetThreshold + ghost_set
@@ -858,7 +874,7 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
         assert mhvt_surface_count(sim) > 0u64
 
         let qrev: u32 = 0u32
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             qrev = live.net_screen_rev
             let a_q: MekGuiSdkAction = MekGuiSdkAction.none()
@@ -867,7 +883,7 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
             assert mek_apply_gui_sdk_action(mut live, a_q, 1u32)
             assert live.state.qio_nodes.rate_or_threshold[0u64] == 128i64
             qrev = live.net_screen_rev
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         let gq: net.GhostSetC2s = net.GhostSetC2s {
             player_entity_id: 1u64, screen_id: 0u32, screen_rev: qrev, slot_id: 200u16, item_hash: coal_bits, count: 1i32, meta_id: 0u32,
@@ -898,14 +914,14 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
 
         // MekaSuit physical damage reduces stored suit energy and remaining HP < incoming
         let suit_before: i64 = 0i64
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.gui_sdk.qio_craft_grid[0u64] == coal_bits
             assert live.state.sorters[0u64].filters.len() == 1u64
             assert live.state.miners[0u64].config.filter_states.len() == 1u64
             assert live.state.miners[0u64].config.filter_states[0u64] == 42u32
             suit_before = MekSuitState.total_energy(MekaSuitRig.to_suit_state(live.state.player_suit))
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         let dci: marrow.CombatEventInfo = marrow.combat_event_info_empty()
         dci.target_id = (1u64 << 32u64) | 1u64
@@ -917,11 +933,11 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
         dev.damage = 12.0f32
         mhvt_set_event(sim, dev)
         on_combat_damage()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.last_combat_remaining_dmg < 12.0f32
             assert MekSuitState.total_energy(MekaSuitRig.to_suit_state(live.state.player_suit)) < suit_before
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
 
         on_shutdown()
@@ -1056,7 +1072,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
         on_init()
         let h: u64 = mhvt_load_handle()
         assert h != 0u64
-        if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
+        if mhk_test_claim_live(h) is .Some(value) {
             let live: MekLiveState = move value
             // Non-generator EnrichmentChamber at (0, 64, 0) with insert-only WEST face (energy + item).
             assert MekLiveState.place_block(mut live, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
@@ -1068,7 +1084,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
             assert MekLiveState.place_block(mut live, "mekanism:basic_chemical_tank", 0i32, 20i32, 64i32, 0i32)
             assert set_block_port_mode(mut live.state, 0i32, 20i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_CHEMICAL, .Input)
             let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move live)
+            mhk_test_put_live(h, move live)
         }
     }
 
@@ -1094,13 +1110,13 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
     provide { marrow.SimHost(sim) } {
         let _: u64 = on_server_tick()
         let h: u64 = mhvt_load_handle()
-        if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
+        if mhk_test_claim_live(h) is .Some(value) {
             let live: MekLiveState = move value
             assert live.state.machines.energy[0u64] == 5_000i64
             assert resource.Inventory.count_of(live.state.machines.input_inv[0u64], ore, true) == 12i64
             assert live.state.standalone_tanks[0u64].amount_mb == 1i64
             assert live.state.standalone_tanks[1u64].amount_mb == 250i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move live)
+            mhk_test_put_live(h, move live)
         }
     }
     assert mhvt_port_amount(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY) == 0i64
@@ -1111,7 +1127,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
     // Preserve unaccepted 19-unit fluid residual across side-config disable -> re-enable -> on_world_save -> on_world_load!
     provide { marrow.SimHost(sim) } {
         let h: u64 = mhvt_load_handle()
-        if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
+        if mhk_test_claim_live(h) is .Some(value) {
             let live: MekLiveState = move value
             assert set_block_port_mode(mut live.state, 0i32, 10i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_FLUID, .Disabled)
             let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
@@ -1119,7 +1135,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
             let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
             // Also fill EnrichmentChamber to max energy so a new 1,200 FE push stays buffered on WEST.
             live.state.machines.energy[0u64] = live.state.machines.energy_cap[0u64]
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move live)
+            mhk_test_put_live(h, move live)
         }
     }
     assert mhvt_port_amount(sim, 0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID) == 19i64
@@ -1135,12 +1151,12 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
         assert on_world_save()
         // Push an extra 300 FE into a separate EnergyCube right before shutdown to verify shutdown reclaim!
         let h: u64 = mhvt_load_handle()
-        if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
+        if mhk_test_claim_live(h) is .Some(value) {
             let live: MekLiveState = move value
             assert MekLiveState.place_block(mut live, "mekanism:basic_energy_cube", 0i32, 30i32, 64i32, 0i32)
             let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
             live.dirty = false
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move live)
+            mhk_test_put_live(h, move live)
         }
     }
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
@@ -1157,10 +1173,10 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
         assert mhvt_port_amount(sim, 0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID) == 19i64
         assert mhvt_port_amount(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY) == 1_200i64
         let h2: u64 = mhvt_load_handle()
-        if std.hot.try_box_claim<MekLiveState>(h2) is .Claimed { value } {
+        if mhk_test_claim_live(h2) is .Some(value) {
             let live: MekLiveState = move value
             assert live.state.energy_cubes.cubes[0u64].energy == 300i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h2, move live)
+            mhk_test_put_live(h2, move live)
         }
 
         // Break EnrichmentChamber while 1,200 FE is buffered on WEST with an accepting external neighbor at (-1, 64, 0),
@@ -1169,7 +1185,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
         assert marrow.sim_port_register_full(sim, nb_fe, MHVT_SLOT_EXT, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64, 0u32)
         // Fill machine input_inv to capacity so the buffered item cannot be drained into it and must drop directly.
         let h3: u64 = mhvt_load_handle()
-        if std.hot.try_box_claim<MekLiveState>(h3) is .Claimed { value } {
+        if mhk_test_claim_live(h3) is .Some(value) {
             let live: MekLiveState = move value
             let nslots: u64 = resource.Inventory.slot_count(live.state.machines.input_inv[0u64])
             let si: u64 = 0u64
@@ -1178,7 +1194,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
                 let _: i64 = resource.Inventory.insert_at(mut live.state.machines.input_inv[0u64], si, ore, lim, false)
                 si += 1u64
             }
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h3, move live)
+            mhk_test_put_live(h3, move live)
         }
         assert marrow.WorldWrite.port_sync_state(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, ore.bits, 5u32, 7i64)
         let drops_before: u64 = mhvt_dropped_count(sim)
@@ -1277,11 +1293,11 @@ test "mek_f5_net_c2s_recipe_transfer_guard_and_passive_lava_heat" {
         // 2. With a non-Assemblicator machine screen open, on_net_c2s must NOT consume it.
         let h_box: u64 = mhk_load_handle()
         assert h_box != 0u64
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert MekLiveState.place_block(mut live, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
             assert MekLiveState.place_block(mut live, "mekanismgenerators:heat_generator", 0i32, 0i32, 64i32, 5i32)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -1295,11 +1311,11 @@ test "mek_f5_net_c2s_recipe_transfer_guard_and_passive_lava_heat" {
         marrow.WorldWrite.set_block(0i32, -1i32, 64i32, 5i32, 500u32)
         marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 5i32, 500u32)
         let _: u64 = on_server_tick()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let .Some(hg) = find_machine_at(value.state, 0i32, 64i32, 5i32) else { assert false; return }
             assert value.state.machines.active[hg]
             assert value.state.machines.energy[hg] == 20i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -1366,12 +1382,12 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
         mhvt_place_ev(sim1, "mekanismgenerators", "heat_generator", 0i32, 4i32, 64i32, 0i32, 0u32)
         mhvt_place_ev(sim1, "mekanism", "metallurgic_infuser", 0i32, 6i32, 64i32, 0i32, 0u32)
         let h1: u64 = mhvt_load_handle()
-        match std.hot.try_box_claim<MekLiveState>(h1) {
-            .Claimed { value } => {
+        match mhk_test_claim_live(h1) {
+            .Some(value) => {
                 let live: MekLiveState = move value
                 let .Some(hg) = find_machine_at(live.state, 4i32, 64i32, 0i32) else { assert false; return }
                 resource.Inventory.set(mut live.state.machines.input_inv[hg], 0u64, resource.stack_new(mhk_port_to_res_key(coal_raw, 0u32), 63i64))
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h1, move live)
+                mhk_test_put_live(h1, move live)
             },
             _ => { assert false; return },
         }
@@ -1407,11 +1423,11 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
         assert mek_live_active_screen() == .Machine
         // Hotbar slot 0 (UI index 27) is synced immediately on on_block_interact after rejoin.
         let h_imm: u64 = mhvt_load_handle()
-        match std.hot.try_box_claim<MekLiveState>(h_imm) {
-            .Claimed { value } => {
+        match mhk_test_claim_live(h_imm) {
+            .Some(value) => {
                 assert value.state.ui.player_inv_keys[27u64] == cobble_raw
                 assert value.state.ui.player_inv_amounts[27u64] == 16i64
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_imm, move value)
+                mhk_test_put_live(h_imm, move value)
             },
             _ => { assert false; return },
         }
@@ -1463,19 +1479,19 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
         mhvt_interact_ev_as(sim2, 18u32, 0i32, 12i32, 64i32, 0i32, 0u64, 0u32, hg_hash)
         mhvt_interact_ev_as(sim2, 18u32, 0i32, 12i32, 64i32, 0i32, hg_hash, MHK_EV_FLAG_SNEAK, 0u64)
         let h2: u64 = mhvt_load_handle()
-        match std.hot.try_box_claim<MekLiveState>(h2) {
-            .Claimed { value } => {
+        match mhk_test_claim_live(h2) {
+            .Some(value) => {
                 assert find_machine_at(value.state, 12i32, 64i32, 0i32).is_none()
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h2, move value)
+                mhk_test_put_live(h2, move value)
             },
             _ => { assert false; return },
         }
         mhvt_interact_ev_as(sim2, 18u32, 0i32, 12i32, 64i32, 0i32, hg_hash, 0u32, 0u64)
-        match std.hot.try_box_claim<MekLiveState>(h2) {
-            .Claimed { value } => {
+        match mhk_test_claim_live(h2) {
+            .Some(value) => {
                 assert find_machine_at(value.state, 12i32, 64i32, 0i32).is_some()
                 assert world_pool.WorldPool.count(value.state.world_pool) == 3u32
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h2, move value)
+                mhk_test_put_live(h2, move value)
             },
             _ => { assert false; return },
         }

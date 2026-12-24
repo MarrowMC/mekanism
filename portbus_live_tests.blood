@@ -673,12 +673,12 @@ test "mek_portbus_formed_multiblock_and_canonical_hooks_lifecycle" {
         assert mpbt_expect_port(sim, 0i32, 3i32, 65i32, 1i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount == 0i64
         let h: u64 = mpbt_load_live_handle()
         assert h != 0u64
-        if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
+        if mhk_test_claim_live(h) is .Some(value) {
             let live: MekLiveState = move value
             assert live.state.multiblocks.tanks[0u64].amount == 1_500i64 * MPBT_DROPLETS_PER_MB
             // Place a new EnergyCube and call on_block_place.
             assert MekLiveState.place_block(mut live, "mekanism:basic_energy_cube", 0i32, 50i32, 64i32, 0i32)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move live)
+            mhk_test_put_live(h, move live)
         } else {
             assert false
         }
@@ -690,11 +690,11 @@ test "mek_portbus_formed_multiblock_and_canonical_hooks_lifecycle" {
         assert mpbt_expect_port(sim, 0i32, 50i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).owner_mod_slot == MPBT_SLOT_MEK
 
         // Break the EnergyCube and unform the DynamicTank, then invoke on_block_break.
-        if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
+        if mhk_test_claim_live(h) is .Some(value) {
             let live: MekLiveState = move value
             let _: Vec<(u64, i64)> = MekLiveState.break_block(mut live, 0i32, 50i32, 64i32, 0i32)
             let _: Vec<(u64, i64)> = MekLiveState.break_block(mut live, 0i32, 0i32, 64i32, 0i32)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move live)
+            mhk_test_put_live(h, move live)
         } else {
             assert false
         }
