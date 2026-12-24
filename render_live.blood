@@ -344,6 +344,8 @@ pub struct MekRenderCache {
     priv vis_cubes: Vec<u32>,
     /// Reusable list of visible `TransmitterGrid` node indices for the current frame.
     priv vis_tx_nodes: Vec<u32>,
+    /// Effective 6-bit rendered connection masks parallel to `vis_tx_nodes` for the current frame.
+    priv vis_tx_masks: Vec<u8>,
     /// Intrusive per-slot linked-list heads (`1408` entries, `MRL_NONE_U32` when empty).
     priv tx_bucket_head: Vec<u32>,
     /// Slot indices pushed during the current frame for `O(k)` bucket reset and flush.
@@ -410,6 +412,7 @@ pub fn MekRenderCache.with_capacity(inst_cap: u64, line_cap: u64) -> MekRenderCa
         line_buf: Vec.with_capacity<marrow.BeamSegment>(line_cap),
         vis_cubes: Vec.with_capacity<u32>(64u64),
         vis_tx_nodes: Vec.with_capacity<u32>(inst_cap),
+        vis_tx_masks: Vec.with_capacity<u8>(inst_cap),
         tx_bucket_head: Vec.filled<u32>(MEK_RENDER_TX_CACHE_SLOTS, MRL_NONE_U32),
         tx_touched: Vec.with_capacity<u16>(64u64),
         tx_next: Vec.with_capacity<u32>(inst_cap),
@@ -1686,6 +1689,35 @@ priv fn mrl_ensure_robit_wheel(
     id
 }
 
+priv fn mrl_tx_palette_uvs(kind: TxKind, variant: u8) -> MekTransmitterUvs {
+    let stripe_uv: mesh.SpriteUv = if variant == MEK_TX_VARIANT_RESTRICTIVE {
+        mrl_pal_uv(MRL_PAL_GUNMETAL)
+    } else if variant == MEK_TX_VARIANT_DIVERSION {
+        mrl_pal_uv(MRL_PAL_TIER_ADV)
+    } else {
+        mrl_tier_pal_uv(variant % TX_TIER_COUNT)
+    }
+    // Windowed transmitters (transporters, pipes, tubes) paint their disconnected face caps with
+    // the dark slate window swatch, so give their outer hub frame the tier accent swatch.
+    let has_window: bool = match kind {
+        .MechanicalPipe | .PressurizedTube | .LogisticalTransporter => true,
+        .UniversalCable | .ThermodynamicConductor => false,
+    }
+    let center_uv: mesh.SpriteUv = if has_window {
+        stripe_uv
+    } else {
+        mrl_pal_uv(MRL_PAL_DARK_STEEL)
+    }
+    MekTransmitterUvs {
+        center: center_uv,
+        side: mrl_pal_uv(MRL_PAL_STEEL),
+        cap: mrl_pal_uv(MRL_PAL_GUNMETAL),
+        collar: mrl_pal_uv(MRL_PAL_GUNMETAL),
+        stripe: stripe_uv,
+        window: mrl_pal_uv(MRL_PAL_TX_WINDOW),
+    }
+}
+
 priv fn mrl_ensure_tx_mesh(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
@@ -1704,21 +1736,7 @@ priv fn mrl_ensure_tx_mesh(
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
     let neutral: [u8; 6] = [TX_FACE_NORMAL; 6]
-    let stripe_uv: mesh.SpriteUv = if variant == MEK_TX_VARIANT_RESTRICTIVE {
-        mrl_pal_uv(MRL_PAL_GUNMETAL)
-    } else if variant == MEK_TX_VARIANT_DIVERSION {
-        mrl_pal_uv(MRL_PAL_TIER_ADV)
-    } else {
-        mrl_tier_pal_uv(variant % TX_TIER_COUNT)
-    }
-    let tx_uvs: MekTransmitterUvs = MekTransmitterUvs {
-        center: mrl_pal_uv(MRL_PAL_DARK_STEEL),
-        side: mrl_pal_uv(MRL_PAL_STEEL),
-        cap: mrl_pal_uv(MRL_PAL_GUNMETAL),
-        collar: mrl_pal_uv(MRL_PAL_GUNMETAL),
-        stripe: stripe_uv,
-        window: mrl_pal_uv(MRL_PAL_TX_WINDOW),
-    }
+    let tx_uvs: MekTransmitterUvs = mrl_tx_palette_uvs(kind, variant)
     let q: u32 = mek_emit_transmitter_mesh_v32(
         mut cache.scratch_vb,
         kind,
@@ -2238,6 +2256,224 @@ priv fn mrl_submit_robits(
     }
 }
 
+priv fn mrl_tx_domain_mask(kind: TxKind) -> u8 {
+    match kind {
+        .UniversalCable => MEK_PORT_MASK_ENERGY,
+        .MechanicalPipe => MEK_PORT_MASK_FLUID,
+        .PressurizedTube => MEK_PORT_MASK_CHEMICAL,
+        .LogisticalTransporter => MEK_PORT_MASK_ITEM,
+        .ThermodynamicConductor => MEK_PORT_MASK_HEAT,
+    }
+}
+
+priv fn mrl_tx_entangle_domain(kind: TxKind) -> u8 {
+    match kind {
+        .LogisticalTransporter => ENTANGLE_DOMAIN_ITEM,
+        .MechanicalPipe => ENTANGLE_DOMAIN_FLUID,
+        .PressurizedTube => ENTANGLE_DOMAIN_CHEMICAL,
+        .UniversalCable => ENTANGLE_DOMAIN_ENERGY,
+        .ThermodynamicConductor => ENTANGLE_DOMAIN_HEAT,
+    }
+}
+
+priv fn mrl_machine_native_mask(mk: MekMachineKind) -> u8 {
+    match mk {
+        .EnergizedSmelter
+        | .EnrichmentChamber
+        | .Crusher
+        | .Combiner
+        | .PrecisionSawmill
+        | .BioGen => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_ITEM,
+        .MetallurgicInfuser
+        | .PurificationChamber
+        | .OsmiumCompressor
+        | .ChemicalInjectionChamber
+        | .ChemicalOxidizer
+        | .ChemicalInfuser
+        | .ChemicalDissolution
+        | .ChemicalCrystallizer
+        | .IsotopicCentrifuge
+        | .GasBurningGen => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_ITEM | MEK_PORT_MASK_CHEMICAL,
+        .ElectrolyticSeparator
+        | .RotaryCondensentrator
+        | .ChemicalWasher
+        | .PressurizedReaction => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_ITEM | MEK_PORT_MASK_FLUID | MEK_PORT_MASK_CHEMICAL,
+        .SolarNeutronActivator => MEK_PORT_MASK_ITEM | MEK_PORT_MASK_CHEMICAL,
+        .HeatGen => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_ITEM | MEK_PORT_MASK_FLUID | MEK_PORT_MASK_HEAT,
+        .SolarGen | .WindGen => MEK_PORT_MASK_ENERGY,
+    }
+}
+
+priv fn mrl_block_default_port_mask(bk: MekBlockKind) -> u8 {
+    match bk {
+        .FluidTank => MEK_PORT_MASK_FLUID,
+        .ChemicalTank | .RadioactiveWasteBarrel => MEK_PORT_MASK_CHEMICAL,
+        .Bin
+        | .PersonalChest
+        | .PersonalBarrel
+        | .LogisticalSorter
+        | .QioImporter
+        | .QioExporter
+        | .Oredictionificator
+        | .LaserTractorBeam => MEK_PORT_MASK_ITEM,
+        .AdvancedSolarGenerator
+        | .Teleporter
+        | .Laser
+        | .Chargepad
+        | .SeismicVibrator
+        | .DimensionalStabilizer
+        | .ModificationStation => MEK_PORT_MASK_ENERGY,
+        .DigitalMiner | .FormulaicAssemblicator => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_ITEM,
+        .ElectricPump | .FluidicPlenisher => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_FLUID,
+        .ResistiveHeater => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_HEAT,
+        .FuelwoodHeater => MEK_PORT_MASK_ITEM | MEK_PORT_MASK_HEAT,
+        .PaintingMachine
+        | .PigmentExtractor
+        | .AntiprotonicNucleosynthesizer => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_ITEM | MEK_PORT_MASK_CHEMICAL,
+        .PigmentMixer => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_CHEMICAL,
+        .NutritionalLiquifier => MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_ITEM | MEK_PORT_MASK_FLUID,
+        _ => 0u8,
+    }
+}
+
+priv fn mrl_tx_connects_mek_neighbor(
+    st: MekModState,
+    kind: TxKind,
+    dom_mask: u8,
+    nb_h: world_pool.WorldHandle,
+    opp: u8,
+) -> bool {
+    let .Some(nb_d) = world_pool.WorldPool.dense_of(st.world_pool, nb_h) else {
+        return false
+    }
+    let nb_du: u64 = nb_d.to_u64()
+    if nb_du >= st.world_pool.dense_kind.len() || nb_du >= st.world_payload.len() {
+        return false
+    }
+    let .Some(nb_bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[nb_du]) else {
+        return false
+    }
+    if nb_bk == .Transmitter {
+        return false
+    }
+    if world_pool.SidePortTable.is_wrench_disabled(st.ports, nb_d, opp) {
+        return false
+    }
+    let pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, nb_d, opp)
+    let kmask: u8 = world_pool.SidePortTable.get_kind_mask(st.ports, nb_d, opp)
+    let pu: u64 = st.world_payload[nb_du].to_u64()
+
+    if nb_bk == .Machine {
+        if pu >= st.machines.kind.len() || pm == .Disabled {
+            return false
+        }
+        if (mrl_machine_native_mask(st.machines.kind[pu]) & dom_mask) == 0u8 {
+            return false
+        }
+        // `MEK_PORT_MASK_ALL` omits `MEK_PORT_MASK_HEAT`, so heat-capable machines (HeatGen)
+        // still connect on default non-disabled faces while honoring single-domain restrictions.
+        if kind == .ThermodynamicConductor {
+            return (kmask & MEK_PORT_MASK_HEAT) != 0u8 || kmask == MEK_PORT_MASK_ALL
+        }
+        return (kmask & dom_mask) != 0u8
+    }
+    if nb_bk == .EnergyCube {
+        return kind == .UniversalCable
+            && pu < st.energy_cubes.cubes.len()
+            && pm != .Disabled
+            && (kmask & MEK_PORT_MASK_ENERGY) != 0u8
+    }
+    if nb_bk == .QuantumEntangloporter {
+        if pu < st.entangle_nodes.len() {
+            let ed: u64 = mrl_tx_entangle_domain(kind).to_u64()
+            if st.entangle_nodes[pu].face_modes[ed][opp.to_u64()] != kit_vanilla.SIDE_NONE {
+                return true
+            }
+        }
+        return mhk_block_has_explicit_port_cfg(st.ports, nb_du)
+            && pm != .Disabled
+            && (kmask & dom_mask) != 0u8
+    }
+    if mek_block_is_mb_port(nb_bk) {
+        return pm != .Disabled && (kmask & dom_mask) != 0u8
+    }
+    let def_mask: u8 = mrl_block_default_port_mask(nb_bk)
+    if (def_mask & dom_mask) == 0u8 {
+        return false
+    }
+    if mhk_block_has_explicit_port_cfg(st.ports, nb_du) {
+        pm != .Disabled && (kmask & dom_mask) != 0u8
+    } else {
+        true
+    }
+}
+
+/// Computes the effective 6-bit rendered connection mask (`0..=63`) for live transmitter `node`,
+/// combining transmitter-to-transmitter links (`node_link_mask`), compatible adjacent Mekanism
+/// blocks (respecting `TX_FACE_NONE`, `SideMode.None` / `PortMode.Disabled`, and wrench-disabled
+/// faces), and cached external `PortBus` neighbors (`node_ext_mask`).
+@budget(max_heap_allocs: 0)
+pub fn mek_transmitter_conn_mask(st: MekModState, node: u32) -> u8 {
+    let nu: u64 = node.to_u64()
+    if nu >= st.transmitters.node_kind.len()
+        || nu >= st.transmitters.gm.node_alive.len()
+        || nu >= st.transmitters.node_link_mask.len()
+        || st.transmitters.gm.node_alive[nu] == 0u8
+    {
+        return 0u8
+    }
+    let .Some(kind) = tx_kind_from_u8(st.transmitters.node_kind[nu]) else {
+        return 0u8
+    }
+    let mask: u8 = st.transmitters.node_link_mask[nu] & MEK_TX_CONN_MASK_ALL
+    if mask == MEK_TX_CONN_MASK_ALL {
+        return mask
+    }
+    let packed_modes: u16 = if nu < st.transmitters.node_face_modes.len() {
+        st.transmitters.node_face_modes[nu]
+    } else {
+        0u16
+    }
+    let ext_mask: u8 = if nu < st.transmitters.node_ext_mask.len() {
+        st.transmitters.node_ext_mask[nu] & MEK_TX_CONN_MASK_ALL
+    } else {
+        0u8
+    }
+    let dim: i32 = st.transmitters.gm.node_dim[nu]
+    let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(st.transmitters.gm.node_pos[nu])
+    let pos: world_pool.DimPos = world_pool.DimPos.new(dim, bx, by, bz)
+    let self_dense: Option<u32> = match world_pool.WorldPool.get_at(st.world_pool, pos) {
+        .Some(sh) => world_pool.WorldPool.dense_of(st.world_pool, sh),
+        .None => .None,
+    }
+    let dom_mask: u8 = mrl_tx_domain_mask(kind)
+    let d: u8 = 0u8
+    while d < graph.DIR_COUNT {
+        let bit: u8 = graph.dir_bit(d)
+        if (mask & bit) == 0u8 && mrl_tx_face_mode_get(packed_modes, d) != TX_FACE_NONE {
+            let self_ok: bool = match self_dense {
+                .Some(sd) => !world_pool.SidePortTable.is_wrench_disabled(st.ports, sd, d)
+                    && world_pool.SidePortTable.get_mode(st.ports, sd, d) != .Disabled
+                    && (world_pool.SidePortTable.get_kind_mask(st.ports, sd, d) & dom_mask) != 0u8,
+                .None => true,
+            }
+            if self_ok {
+                if world_pool.DimPos.offset(pos, d) is .Some(nb_pos) {
+                    if world_pool.WorldPool.get_at(st.world_pool, nb_pos) is .Some(nb_h) {
+                        if mrl_tx_connects_mek_neighbor(st, kind, dom_mask, nb_h, graph.dir_opposite(d)) {
+                            mask = mask | bit
+                        }
+                    } else if (ext_mask & bit) != 0u8 {
+                        mask = mask | bit
+                    }
+                }
+            }
+        }
+        d += 1u8
+    }
+    mask
+}
+
 priv fn mrl_submit_transmitters(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
@@ -2248,6 +2484,7 @@ priv fn mrl_submit_transmitters(
     max_sq: f64,
 ) needs { marrow.Gpu } {
     cache.vis_tx_nodes.clear()
+    cache.vis_tx_masks.clear()
     cache.tx_touched.clear()
     cache.tx_next.clear()
     cache.tx_insts.clear()
@@ -2273,7 +2510,7 @@ priv fn mrl_submit_transmitters(
                             .None => .Basic,
                         }
                         let flags: u8 = st.transmitters.node_flags[i]
-                        let mask: u8 = st.transmitters.node_link_mask[i] & MEK_TX_CONN_MASK_ALL
+                        let mask: u8 = mek_transmitter_conn_mask(st, i.to_u32())
                         let variant: u8 = mek_transmitter_variant_index(kind, tier, flags)
                         let slot: u64 = variant.to_u64() * MEK_RENDER_TX_MASK_COUNT + mask.to_u64()
                         let mesh_id: u32 = mrl_ensure_tx_mesh(mut cache, mut stats, kind, tier, variant, mask)
@@ -2305,6 +2542,7 @@ priv fn mrl_submit_transmitters(
                             ))
                         }
                         cache.vis_tx_nodes.push(i.to_u32())
+                        cache.vis_tx_masks.push(mask)
                         stats.transmitters_drawn += 1u32
                     }
                 } else {
@@ -2347,7 +2585,7 @@ priv fn mrl_submit_transmitters(
     let vi: u64 = 0u64
     while vi < vn {
         let nu: u64 = cache.vis_tx_nodes[vi].to_u64()
-        let mask: u8 = st.transmitters.node_link_mask[nu] & MEK_TX_CONN_MASK_ALL
+        let mask: u8 = cache.vis_tx_masks[vi]
         if mask != 0u8 {
             if tx_kind_from_u8(st.transmitters.node_kind[nu]) is .Some(kind) {
                 let tier: TxTier = match tx_tier_from_u8(st.transmitters.node_tier[nu]) {

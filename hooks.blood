@@ -1278,10 +1278,83 @@ priv fn mhk_drop_registered_ports_raw(mut live: MekLiveState) needs { marrow.Wor
     }
 }
 
+priv fn mhk_tx_port_domain(kind: TxKind) -> Option<u64> {
+    match kind {
+        .UniversalCable => .Some(marrow.PORT_DOMAIN_ENERGY),
+        .MechanicalPipe => .Some(marrow.PORT_DOMAIN_FLUID),
+        .PressurizedTube => .Some(marrow.PORT_DOMAIN_CHEMICAL),
+        .LogisticalTransporter => .Some(marrow.PORT_DOMAIN_ITEM),
+        .ThermodynamicConductor => .None,
+    }
+}
+
+priv fn mhk_refresh_tx_ext_masks(mut live: MekLiveState) needs { marrow.WorldRead } {
+    let n: u64 = live.state.transmitters.node_kind.len()
+    if n == 0u64 {
+        return
+    }
+    let alive_n: u64 = live.state.transmitters.gm.node_alive.len()
+    let loaded_n: u64 = live.state.transmitters.gm.node_loaded.len()
+    let ext_n: u64 = live.state.transmitters.node_ext_mask.len()
+    let lim0: u64 = if n < alive_n { n } else { alive_n }
+    let lim1: u64 = if lim0 < loaded_n { lim0 } else { loaded_n }
+    let lim: u64 = if lim1 < ext_n { lim1 } else { ext_n }
+    let i: u64 = 0u64
+    while i < lim {
+        if live.state.transmitters.gm.node_alive[i] != 0u8
+            && live.state.transmitters.gm.node_loaded[i] != 0u8
+        {
+            let ext: u8 = 0u8
+            let dom_opt: Option<u64> = match tx_kind_from_u8(live.state.transmitters.node_kind[i]) {
+                .Some(tk) => mhk_tx_port_domain(tk),
+                .None => .None,
+            }
+            if dom_opt is .Some(dom) {
+                let dim: i32 = live.state.transmitters.gm.node_dim[i]
+                let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(live.state.transmitters.gm.node_pos[i])
+                let pos: world_pool.DimPos = world_pool.DimPos.new(dim, bx, by, bz)
+                let self_dense: Option<u32> = match world_pool.WorldPool.get_at(live.state.world_pool, pos) {
+                    .Some(sh) => world_pool.WorldPool.dense_of(live.state.world_pool, sh),
+                    .None => .None,
+                }
+                let link_mask: u8 = live.state.transmitters.node_link_mask[i]
+                let packed_modes: u16 = live.state.transmitters.node_face_modes[i]
+                let d: u8 = 0u8
+                while d < graph.DIR_COUNT {
+                    let bit: u8 = graph.dir_bit(d)
+                    if (link_mask & bit) == 0u8 && mrl_tx_face_mode_get(packed_modes, d) != TX_FACE_NONE {
+                        let self_ok: bool = match self_dense {
+                            .Some(sd) => !world_pool.SidePortTable.is_wrench_disabled(live.state.ports, sd, d)
+                                && world_pool.SidePortTable.get_mode(live.state.ports, sd, d) != .Disabled,
+                            .None => true,
+                        }
+                        if self_ok {
+                            if world_pool.DimPos.offset(pos, d) is .Some(nb_pos) {
+                                if world_pool.WorldPool.get_at(live.state.world_pool, nb_pos).is_none() {
+                                    let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(dim, bx, by, bz, d, dom)
+                                    if nb.present && nb.access != marrow.PORT_ACCESS_NONE {
+                                        ext = ext | bit
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    d += 1u8
+                }
+            }
+            live.state.transmitters.node_ext_mask[i] = ext
+        } else {
+            live.state.transmitters.node_ext_mask[i] = 0u8
+        }
+        i += 1u64
+    }
+}
+
 /// Synchronizes `live.port_registered` against placed Mekanism blocks and formed multiblock ports,
 /// calling `marrow.WorldWrite.port_register` and `port_unregister` only on topology, access, or
-/// capacity changes (zero host calls on steady-state ticks), while preserving or releasing any
-/// buffered endpoint balance across reconfiguration or removal. Returns `(registered, unregistered)`.
+/// capacity changes (zero registration calls on steady-state ticks), while preserving or releasing
+/// any buffered endpoint balance across reconfiguration or removal and refreshing each loaded
+/// transmitter's external `PortBus` connection mask. Returns `(registered, unregistered)`.
 pub fn MekLiveState.sync_port_bus(mut live: MekLiveState) -> (u32, u32) needs { marrow.WorldRead, marrow.WorldWrite } {
     let next_ep: u64 = mhk_bump_epoch(live.port_sync_epoch)
     if next_ep == 0u64 {
@@ -1337,6 +1410,7 @@ pub fn MekLiveState.sync_port_bus(mut live: MekLiveState) -> (u32, u32) needs { 
         }
     }
     let _: u32 = mhk_release_orphan_saved_bufs(mut live)
+    mhk_refresh_tx_ext_masks(mut live)
     (registered, unregistered)
 }
 
@@ -6293,6 +6367,14 @@ priv fn mhk_load_world_status(mut live: MekLiveState) -> MhkWorldLoadStatus need
     }
     match mek_on_world_load(mut live.state, buf.view_of()[0u64..need]) {
         .Ok(_) => {
+            // Never reopen a saved MTLV/MKSV1 active_screen as a ghost overlay after world reload.
+            close_screen(mut live.state)
+            live.state.ui.machine_side_config_open = false
+            live.state.ui.machine_upgrades_open = false
+            live.pending_gui_actions.clear()
+            live.pending_host_open_screen = false
+            live.pending_host_open_screen_id = 0u16
+            live.pending_host_close_screen = false
             MekRenderCache.invalidate(mut live.render_cache)
             live.render_last_stats = MekRenderStats.zero()
             live.dirty = false

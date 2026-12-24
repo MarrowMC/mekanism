@@ -990,3 +990,189 @@ test "transit_ring_diversion_restrictive_fallback_and_pause" {
     let d2: Result<TransitRing, save.SaveError> = try decode_transit_ring(short_raw)
     assert match d2 { .Ok { .. } => false, .Err { error } => error is .Truncated }
 }
+
+priv fn tx_test_node_must(st: MekModState, x: i32, y: i32, z: i32) -> u32 {
+    match graph.GridManager.node_at(st.transmitters.gm, 0i32, graph.pack_pos(x, y, z)) {
+        .Some(n) => n,
+        .None => {
+            assert false
+            0u32
+        },
+    }
+}
+
+priv fn tx_test_assert_cube_two_cables_chamber(st: MekModState) {
+    let west: u8 = graph.dir_bit(graph.DIR_WEST)
+    let east: u8 = graph.dir_bit(graph.DIR_EAST)
+    let c1: u32 = tx_test_node_must(st, 1i32, 64i32, 0i32)
+    let c2: u32 = tx_test_node_must(st, 2i32, 64i32, 0i32)
+    // Internal graph link mask stays strictly transmitter-to-transmitter.
+    assert st.transmitters.node_link_mask[c1.to_u64()] == east
+    assert st.transmitters.node_link_mask[c2.to_u64()] == west
+    // Rendered connection mask includes both adjacent energy endpoints.
+    assert mek_transmitter_conn_mask(st, c1) == (west | east)
+    assert mek_transmitter_conn_mask(st, c2) == (west | east)
+}
+
+test "transmitter_machine_arms_all_orders_kinds_config_and_reload" {
+    let west: u8 = graph.dir_bit(graph.DIR_WEST)
+    let east: u8 = graph.dir_bit(graph.DIR_EAST)
+    let north: u8 = graph.dir_bit(graph.DIR_NORTH)
+    let south: u8 = graph.dir_bit(graph.DIR_SOUTH)
+    let up: u8 = graph.dir_bit(graph.DIR_UP)
+
+    // Order 1: left-to-right (cube -> cable1 -> cable2 -> chamber).
+    let st1: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st1, "mekanism:creative_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st1, "mekanism:basic_universal_cable", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st1, "mekanism:basic_universal_cable", 0i32, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st1, "mekanism:enrichment_chamber", 0i32, 3i32, 64i32, 0i32)
+    tx_test_assert_cube_two_cables_chamber(st1)
+
+    // Order 2: cables first, then cube and chamber.
+    let st2: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st2, "mekanism:basic_universal_cable", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st2, "mekanism:basic_universal_cable", 0i32, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st2, "mekanism:enrichment_chamber", 0i32, 3i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st2, "mekanism:creative_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    tx_test_assert_cube_two_cables_chamber(st2)
+
+    // Order 3: endpoints first, then cable2, then cable1.
+    let st3: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st3, "mekanism:creative_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st3, "mekanism:enrichment_chamber", 0i32, 3i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st3, "mekanism:basic_universal_cable", 0i32, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st3, "mekanism:basic_universal_cable", 0i32, 1i32, 64i32, 0i32)
+    tx_test_assert_cube_two_cables_chamber(st3)
+
+    // Live render submitter emits WEST|EAST meshes and 4 arm tier stripes (2 per cable).
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cache: MekRenderCache = MekRenderCache.new()
+    let rstats: MekRenderStats = provide { marrow.SimHost(sim) } {
+        mek_submit_world_render(mut cache, st2, 0.0f32, 1.5f32, 64.0f32, 4.0f32, 64.0f32)
+    }
+    assert rstats.transmitters_drawn == 2u32
+    assert MekRenderCache.transmitter_mesh_id(cache, .UniversalCable, .Basic, 0u8, west | east) != 0u32
+    let (tx_seen, stripes_seen): (u32, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u32, u32)>(sim, |mut s: marrow.SimState| -> (u32, u32) {
+        let tc: u32 = 0u32
+        let sc: u32 = 0u32
+        let di: u64 = 0u64
+        while di < s.mesh_draws.len() {
+            let ii: u64 = 0u64
+            while ii < s.mesh_draws[di].instances.len() {
+                let inst: marrow.MeshInstance = s.mesh_draws[di].instances[ii]
+                if inst.meta[3u64] == MEK_PART_TRANSMITTER {
+                    let drawn_mask: u8 = ((inst.meta[1u64] >> 5u16) & 0x3Fu16).to_u8()
+                    assert drawn_mask == (west | east)
+                    tc += 1u32
+                } else if inst.meta[3u64] == MEK_PART_TX_TIER_STRIPE {
+                    sc += 1u32
+                }
+                ii += 1u64
+            }
+            di += 1u64
+        }
+        (tc, sc)
+    })
+    assert tx_seen == 2u32 && stripes_seen == 4u32
+
+    // Save/load round-trip preserves both endpoint arms without altering node_link_mask.
+    let saved: Vec<u8> = mek_on_world_save(mut st2)
+    let loaded: MekModState = MekModState.new()
+    assert mek_on_world_load(mut loaded, saved.view_of()) is .Ok(_)
+    tx_test_assert_cube_two_cables_chamber(loaded)
+
+    // Neighbor add (metallurgic_infuser), SideMode.None, TX_FACE_NONE, wrench disable, and break.
+    let c1: u32 = tx_test_node_must(st2, 1i32, 64i32, 0i32)
+    let c2: u32 = tx_test_node_must(st2, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st2, "mekanism:metallurgic_infuser", 0i32, 2i32, 64i32, -1i32)
+    assert mek_transmitter_conn_mask(st2, c2) == (west | east | north)
+
+    assert set_block_side_mode(mut st2, 0i32, 3i32, 64i32, 0i32, world_pool.FACE_WEST, .None)
+    assert mek_transmitter_conn_mask(st2, c2) == (west | north)
+    assert set_block_side_mode(mut st2, 0i32, 3i32, 64i32, 0i32, world_pool.FACE_WEST, .Energy)
+    assert mek_transmitter_conn_mask(st2, c2) == (west | east | north)
+
+    assert set_block_wrench_disabled(mut st2, 0i32, 2i32, 64i32, -1i32, world_pool.FACE_SOUTH, true)
+    assert mek_transmitter_conn_mask(st2, c2) == (west | east)
+
+    assert TransmitterGrid.set_face_mode(mut st2.transmitters, c1, graph.DIR_WEST, TX_FACE_NONE)
+    assert mek_transmitter_conn_mask(st2, c1) == east
+    assert TransmitterGrid.set_face_mode(mut st2.transmitters, c1, graph.DIR_WEST, TX_FACE_NORMAL)
+    assert mek_transmitter_conn_mask(st2, c1) == (west | east)
+
+    let _: Vec<(u64, i64)> = mek_on_block_break(mut st2, 0i32, 3i32, 64i32, 0i32)
+    assert mek_transmitter_conn_mask(st2, c2) == west
+
+    // All 5 transmitter families connect only to compatible Mekanism blocks.
+    let all: MekModState = MekModState.new()
+    // 1. UniversalCable (energy) at (0, 64, 10)
+    assert mek_on_block_place(mut all, "mekanism:basic_universal_cable", 0i32, 0i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanismgenerators:wind_generator", 0i32, -1i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanismgenerators:advanced_solar_generator", 0i32, 1i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:induction_port", 0i32, 0i32, 64i32, 9i32)
+    assert set_block_port_mode(mut all, 0i32, 0i32, 64i32, 9i32, world_pool.FACE_SOUTH, MEK_PORT_MASK_ENERGY, .Energy)
+    assert mek_on_block_place(mut all, "mekanism:basic_fluid_tank", 0i32, 0i32, 64i32, 11i32)
+    assert mek_on_block_place(mut all, "mekanism:solar_neutron_activator", 0i32, 0i32, 65i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:steel_casing", 0i32, 0i32, 63i32, 10i32)
+    assert mek_transmitter_conn_mask(all, tx_test_node_must(all, 0i32, 64i32, 10i32)) == (west | east | north)
+
+    // 2. MechanicalPipe (fluid) at (10, 64, 10)
+    assert mek_on_block_place(mut all, "mekanism:basic_mechanical_pipe", 0i32, 10i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:basic_fluid_tank", 0i32, 9i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:electrolytic_separator", 0i32, 11i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:electric_pump", 0i32, 10i32, 64i32, 9i32)
+    assert mek_on_block_place(mut all, "mekanism:enrichment_chamber", 0i32, 10i32, 64i32, 11i32)
+    assert mek_on_block_place(mut all, "mekanism:basic_chemical_tank", 0i32, 10i32, 65i32, 10i32)
+    assert mek_transmitter_conn_mask(all, tx_test_node_must(all, 10i32, 64i32, 10i32)) == (west | east | north)
+
+    // 3. PressurizedTube (chemical) at (20, 64, 10)
+    assert mek_on_block_place(mut all, "mekanism:basic_pressurized_tube", 0i32, 20i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:basic_chemical_tank", 0i32, 19i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:metallurgic_infuser", 0i32, 21i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:radioactive_waste_barrel", 0i32, 20i32, 64i32, 9i32)
+    assert mek_on_block_place(mut all, "mekanism:enrichment_chamber", 0i32, 20i32, 64i32, 11i32)
+    assert mek_on_block_place(mut all, "mekanism:basic_fluid_tank", 0i32, 20i32, 65i32, 10i32)
+    assert mek_transmitter_conn_mask(all, tx_test_node_must(all, 20i32, 64i32, 10i32)) == (west | east | north)
+
+    // 4. LogisticalTransporter (item) at (30, 64, 10)
+    assert mek_on_block_place(mut all, "mekanism:basic_logistical_transporter", 0i32, 30i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:basic_bin", 0i32, 29i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:enrichment_chamber", 0i32, 31i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:personal_chest", 0i32, 30i32, 64i32, 9i32)
+    assert mek_on_block_place(mut all, "mekanism:basic_energy_cube", 0i32, 30i32, 64i32, 11i32)
+    assert mek_on_block_place(mut all, "mekanismgenerators:wind_generator", 0i32, 30i32, 65i32, 10i32)
+    assert mek_transmitter_conn_mask(all, tx_test_node_must(all, 30i32, 64i32, 10i32)) == (west | east | north)
+
+    // 5. ThermodynamicConductor (heat) at (40, 64, 10)
+    assert mek_on_block_place(mut all, "mekanism:basic_thermodynamic_conductor", 0i32, 40i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:resistive_heater", 0i32, 39i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanism:fuelwood_heater", 0i32, 41i32, 64i32, 10i32)
+    assert mek_on_block_place(mut all, "mekanismgenerators:heat_generator", 0i32, 40i32, 64i32, 9i32)
+    assert mek_on_block_place(mut all, "mekanism:boiler_valve", 0i32, 40i32, 64i32, 11i32)
+    assert set_block_port_mode(mut all, 0i32, 40i32, 64i32, 11i32, world_pool.FACE_NORTH, MEK_PORT_MASK_HEAT, .InputOutput)
+    assert mek_on_block_place(mut all, "mekanism:quantum_entangloporter", 0i32, 40i32, 65i32, 10i32)
+    let hc: u32 = tx_test_node_must(all, 40i32, 64i32, 10i32)
+    // Entangloporter starts with SIDE_NONE on all domains, so UP is disconnected until configured.
+    assert mek_transmitter_conn_mask(all, hc) == (west | east | north | south)
+    assert all.entangle_nodes.len() == 1u64
+    let en: EntangloporterNode = all.entangle_nodes[0u64]
+    assert EntangloporterNode.set_face_mode(mut en, ENTANGLE_DOMAIN_HEAT, world_pool.FACE_DOWN, kit_vanilla.SIDE_BOTH)
+    all.entangle_nodes[0u64] = en
+    assert mek_transmitter_conn_mask(all, hc) == (west | east | north | south | up)
+
+    // Windowed transmitters (including basic_logistical_transporter) use tier accent on their hub frame.
+    let lt_basic: MekTransmitterUvs = mrl_tx_palette_uvs(.LogisticalTransporter, mek_transmitter_variant_index(.LogisticalTransporter, .Basic, 0u8))
+    let lt_ult: MekTransmitterUvs = mrl_tx_palette_uvs(.LogisticalTransporter, mek_transmitter_variant_index(.LogisticalTransporter, .Ultimate, 0u8))
+    let mp_adv: MekTransmitterUvs = mrl_tx_palette_uvs(.MechanicalPipe, mek_transmitter_variant_index(.MechanicalPipe, .Advanced, 0u8))
+    let pt_elite: MekTransmitterUvs = mrl_tx_palette_uvs(.PressurizedTube, mek_transmitter_variant_index(.PressurizedTube, .Elite, 0u8))
+    let uc_basic: MekTransmitterUvs = mrl_tx_palette_uvs(.UniversalCable, mek_transmitter_variant_index(.UniversalCable, .Basic, 0u8))
+    assert lt_basic.center.u0 == mrl_pal_uv(MRL_PAL_TIER_BASIC).u0
+    assert lt_basic.window.u0 == mrl_pal_uv(MRL_PAL_TX_WINDOW).u0
+    assert lt_ult.center.u0 == mrl_pal_uv(MRL_PAL_TIER_ULT).u0
+    assert mp_adv.center.u0 == mrl_pal_uv(MRL_PAL_TIER_ADV).u0
+    assert pt_elite.center.u0 == mrl_pal_uv(MRL_PAL_TIER_ELITE).u0
+    assert uc_basic.center.u0 == mrl_pal_uv(MRL_PAL_DARK_STEEL).u0
+    assert uc_basic.stripe.u0 == mrl_pal_uv(MRL_PAL_TIER_BASIC).u0
+}

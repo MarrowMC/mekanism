@@ -657,6 +657,8 @@ pub struct TransmitterGrid {
     pub node_diversion_blocked: Vec<u8>
     /// 6-bit mask of cardinal directions currently linked by an edge in `gm`.
     pub node_link_mask: Vec<u8>
+    /// 6-bit mask of cardinal directions facing a live external (non-Mekanism) `PortBus` endpoint.
+    pub node_ext_mask: Vec<u8>
     /// Cached per-node capacity (`tx_capacity(kind, tier)`) per node slot.
     pub node_cap: Vec<i64>
     /// Cached per-node pull rate (`tx_pull_rate(kind, tier)`) per node slot.
@@ -740,6 +742,7 @@ pub fn TransmitterGrid.new(initial_cap: u64) -> TransmitterGrid {
         node_diversion_modes: Vec.with_capacity<u16>(initial_cap)
         node_diversion_blocked: Vec.with_capacity<u8>(initial_cap)
         node_link_mask: Vec.with_capacity<u8>(initial_cap)
+        node_ext_mask: Vec.with_capacity<u8>(initial_cap)
         node_cap: Vec.with_capacity<i64>(initial_cap)
         node_pull: Vec.with_capacity<i64>(initial_cap)
         node_prev_comp: Vec.with_capacity<u32>(initial_cap)
@@ -788,6 +791,7 @@ priv fn tx_ensure_slot(mut grid: TransmitterGrid, slot: u32) {
         grid.node_diversion_modes.push(0u16)
         grid.node_diversion_blocked.push(0u8)
         grid.node_link_mask.push(0u8)
+        grid.node_ext_mask.push(0u8)
         grid.node_cap.push(0i64)
         grid.node_pull.push(0i64)
         grid.node_prev_comp.push(graph.COMP_NONE)
@@ -937,6 +941,7 @@ priv fn tx_insert_node_unlinked(
     grid.node_diversion_modes[nu] = 0u16
     grid.node_diversion_blocked[nu] = 0u8
     grid.node_link_mask[nu] = 0u8
+    grid.node_ext_mask[nu] = 0u8
     grid.node_cap[nu] = tx_capacity(kind, tier)
     grid.node_pull[nu] = tx_pull_rate(kind, tier)
     grid.node_prev_comp[nu] = graph.COMP_NONE
@@ -1019,6 +1024,7 @@ pub fn TransmitterGrid.remove_transmitter(mut grid: TransmitterGrid, node: u32) 
     grid.node_diversion_modes[nu] = 0u16
     grid.node_diversion_blocked[nu] = 0u8
     grid.node_link_mask[nu] = 0u8
+    grid.node_ext_mask[nu] = 0u8
     grid.node_cap[nu] = 0i64
     grid.node_pull[nu] = 0i64
     grid.node_prev_comp[nu] = graph.COMP_NONE
@@ -1141,6 +1147,9 @@ pub fn TransmitterGrid.set_face_mode(
     let dim: i32 = grid.gm.node_dim[nu]
     let pos: u64 = grid.gm.node_pos[nu]
     let np: u64 = graph.offset_pos(pos, dir)
+    if mode == TX_FACE_NONE && nu < grid.node_ext_mask.len() {
+        grid.node_ext_mask[nu] = grid.node_ext_mask[nu] & (~graph.dir_bit(dir))
+    }
     if mode == TX_FACE_NONE && (grid.node_link_mask[nu] & graph.dir_bit(dir)) != 0u8 {
         match graph.GridManager.node_at(grid.gm, dim, np) {
             .Some(nb) => {
