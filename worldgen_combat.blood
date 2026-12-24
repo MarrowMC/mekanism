@@ -1545,13 +1545,24 @@ pub fn mek_chunk_gen_veins(
     added
 }
 
+priv fn mwc_neighbor_is_air(dim: i32, cx: i32, cz: i32, nx: i32, ny: i32, nz: i32) -> bool needs { marrow.WorldRead } {
+    let ncx: i32 = prim.floor_div_i32(nx, 16i32)
+    let ncz: i32 = prim.floor_div_i32(nz, 16i32)
+    if (ncx != cx || ncz != cz) && !marrow.WorldRead.is_loaded(dim, ncx, ncz) {
+        return false
+    }
+    marrow.WorldRead.get_block(dim, nx, ny, nz) == 0u32
+}
+
 priv fn mwc_touches_air(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
-    (x < std.i32.MAX && marrow.WorldRead.get_block(dim, x + 1i32, y, z) == 0u32)
-        || (x > std.i32.MIN && marrow.WorldRead.get_block(dim, x - 1i32, y, z) == 0u32)
+    let cx: i32 = prim.floor_div_i32(x, 16i32)
+    let cz: i32 = prim.floor_div_i32(z, 16i32)
+    (x < std.i32.MAX && mwc_neighbor_is_air(dim, cx, cz, x + 1i32, y, z))
+        || (x > std.i32.MIN && mwc_neighbor_is_air(dim, cx, cz, x - 1i32, y, z))
         || (y < std.i32.MAX && marrow.WorldRead.get_block(dim, x, y + 1i32, z) == 0u32)
         || (y > std.i32.MIN && marrow.WorldRead.get_block(dim, x, y - 1i32, z) == 0u32)
-        || (z < std.i32.MAX && marrow.WorldRead.get_block(dim, x, y, z + 1i32) == 0u32)
-        || (z > std.i32.MIN && marrow.WorldRead.get_block(dim, x, y, z - 1i32) == 0u32)
+        || (z < std.i32.MAX && mwc_neighbor_is_air(dim, cx, cz, x, y, z + 1i32))
+        || (z > std.i32.MIN && mwc_neighbor_is_air(dim, cx, cz, x, y, z - 1i32))
 }
 
 /// Returns `true` when an ore placement at `(dim, x, y, z)` should be discarded due to
@@ -1601,9 +1612,9 @@ pub fn on_chunk_gen_ores(
         if is_stone || is_deep {
             if !mek_ore_discarded_by_air(seed, dim, p.x, p.y, p.z, p.discard_air_bps) {
                 let matched_ore: u16 = mek_ore_replace_host(p.ore_id, is_deep)
-                let state_id: u32 = mek_ore_block_state_id(matched_ore)
-                if state_id != 0u32 {
-                    marrow.WorldWrite.set_block(dim, p.x, p.y, p.z, state_id)
+                let raw_id: u32 = mek_ore_block_state_id(matched_ore)
+                if raw_id != 0u32 {
+                    marrow.WorldWrite.set_block(dim, p.x, p.y, p.z, marrow.mod_block_state(raw_id))
                     placed += 1u32
                 }
             }

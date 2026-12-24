@@ -632,6 +632,8 @@ pub struct MekMachinePool {
     pub input_inv: Vec<resource.Inventory>,
     /// 9-slot item output inventory per row.
     pub output_inv: Vec<resource.Inventory>,
+    /// Dedicated shared secondary/extra item slot per row (used by factories such as Infusing Factory).
+    pub extra_slot: Vec<resource.ResourceStack>,
     /// Remaining burn ticks for fueled generators (`HeatGen`, `BioGen`, `GasBurningGen`).
     pub fuel_ticks_rem: Vec<i32>,
     /// FE generated per tick by the currently burning fuel packet in `GasBurningGen`.
@@ -681,6 +683,7 @@ pub fn MekMachinePool.new() -> MekMachinePool {
         lanes: Vec.new<FactoryLane>(),
         input_inv: Vec.new<resource.Inventory>(),
         output_inv: Vec.new<resource.Inventory>(),
+        extra_slot: Vec.new<resource.ResourceStack>(),
         fuel_ticks_rem: Vec.new<i32>(),
         fuel_fe_per_tick: Vec.new<i64>(),
         active: Vec.new<bool>(),
@@ -808,6 +811,7 @@ pub fn MekMachinePool.add_machine_in_dim(
     pool.lanes.push(FactoryLane.empty())
     pool.input_inv.push(resource.Inventory.new(MAX_FACTORY_LANES, DEFAULT_ITEM_STACK_LIMIT))
     pool.output_inv.push(resource.Inventory.new(MAX_FACTORY_LANES, DEFAULT_ITEM_STACK_LIMIT))
+    pool.extra_slot.push(resource.stack_empty())
     pool.fuel_ticks_rem.push(0i32)
     pool.fuel_fe_per_tick.push(0i64)
     pool.active.push(false)
@@ -883,6 +887,7 @@ pub fn MekMachinePool.swap_pop_row(mut pool: MekMachinePool, idx: u64) -> Option
     let _: Option<FactoryLane> = try { .Some(pool.lanes.swap_remove(idx)?) } catch { std.NotFound { .. } => .None }
     let _: Option<resource.Inventory> = try { .Some(pool.input_inv.swap_remove(idx)?) } catch { std.NotFound { .. } => .None }
     let _: Option<resource.Inventory> = try { .Some(pool.output_inv.swap_remove(idx)?) } catch { std.NotFound { .. } => .None }
+    let _: Option<resource.ResourceStack> = try { .Some(pool.extra_slot.swap_remove(idx)?) } catch { std.NotFound { .. } => .None }
     world_pool.swap_pop_i32(mut pool.fuel_ticks_rem, sw)
     world_pool.swap_pop_i64(mut pool.fuel_fe_per_tick, sw)
     world_pool.swap_pop_bool(mut pool.active, sw)

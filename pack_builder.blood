@@ -1346,7 +1346,7 @@ priv fn mpb_add_fallback_atlas_models_and_textures(mut clot: pack.ClotBuilder) {
         MPB_XP_UPGRADE_MODEL,
     )
 
-    // 4. Static vanilla-safe models under models/marrow_fallback/ (34 assets) consumed by
+    // 4. Static vanilla-safe models under models/marrow_fallback/ (35 assets) consumed by
     // VirtualPackV2 when upstream JAR models use custom loaders or invisible parents.
     clot.add_asset(
         "assets/mekanism/models/marrow_fallback/block/energy_cube/base.json",
@@ -1413,6 +1413,10 @@ priv fn mpb_add_fallback_atlas_models_and_textures(mut clot: pack.ClotBuilder) {
     )
     clot.add_asset(
         "assets/mekanism/models/marrow_fallback/block/transmitter/large/large.json",
+        MPB_MARROW_FB_TX_LARGE_BASE,
+    )
+    clot.add_asset(
+        "assets/mekanism/models/marrow_fallback/block/transmitter/large/logistical_transporter/transporter.json",
         MPB_MARROW_FB_TX_LARGE_BASE,
     )
     let fti: u8 = 0u8

@@ -722,10 +722,10 @@ test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
         let h_raw: str = marrow.Save.cfg_get("mekanism.__live_state_handle", "")
         let h_val: u64 = try { std.num.parse_u64_radix(h_raw, 16u8)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
         assert h_val != 0u64
-        if std.hot.try_box_claim<MekLiveState>(h_val) is .Claimed { value } {
+        if mhk_test_claim_live(h_val) is .Some(value) {
             let live: MekLiveState = move value
             live.state.ui.show_rad_hud = true
-            let _ = std.hot.try_box_put<MekLiveState>(h_val, move live)
+            mhk_test_put_live(h_val, move live)
         }
         on_hud_2d()
         assert miat_sim_surface_count(hsim) > 0u64
@@ -1452,16 +1452,16 @@ test "miat_break_dedup_survival_creative_and_mcp1_cancel" {
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "enrichment_chamber", 0i32, 2i32, 64i32, 0i32))
         on_block_place()
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert insert_machine_item_dim(mut live.state, 0i32, 2i32, 64i32, 0i32, k_iron.bits, 5i64) == 5i64
             let .Some(midx) = find_machine_at_dim(live.state, 0i32, 2i32, 64i32, 0i32) else {
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                mhk_test_put_live(h_box, move live)
                 assert false
                 return
             }
             let _: i64 = resource.Inventory.insert_at(mut live.state.machines.output_inv[midx], 0u64, resource.key_from_bits(k_enr), 1i64, false)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         let d1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
         marrow.sim_set_event_cancelled(sim, false)
@@ -1475,15 +1475,15 @@ test "miat_break_dedup_survival_creative_and_mcp1_cancel" {
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 4i32, 64i32, 0i32))
         on_block_place()
         marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 0i32, 77u32)
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(cidx) = find_energy_cube_at(live.state, 0i32, 4i32, 64i32, 0i32) else {
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                mhk_test_put_live(h_box, move live)
                 assert false
                 return
             }
             live.state.energy_cubes.cubes[cidx].energy = 500_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         let d2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
         marrow.sim_set_event_cancelled(sim, false)
@@ -1506,16 +1506,16 @@ test "miat_break_dedup_survival_creative_and_mcp1_cancel" {
         on_block_place()
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 8i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert insert_machine_item_dim(mut live.state, 0i32, 6i32, 64i32, 0i32, k_iron.bits, 9i64) == 9i64
             let .Some(cidx) = find_energy_cube_at(live.state, 0i32, 8i32, 64i32, 0i32) else {
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                mhk_test_put_live(h_box, move live)
                 assert false
                 return
             }
             live.state.energy_cubes.cubes[cidx].energy = 250_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         let _ps = marrow.WorldWrite.port_sync_state(0i32, 6i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, k_ore.bits, 0u32, 4i64)
         let d3: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
@@ -1618,8 +1618,9 @@ test "miat_chunk_gen_canonical_hash_and_resolved_ore_ids" {
         assert marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z) == 999u32
     }
 
-    // With canonical_hash only (find_def_id returns None for minecraft:granite/stone), granite is
-    // replaced with the resolved Data ore ID (777u32) instead of hardcoded BLK_ID_*.
+    // Data.canonical_hash indexes MCNT mod blocks only on 26.4.1 and must NOT classify vanilla
+    // host blocks; once registered via WorldRead block-state registry, granite is replaced with
+    // the resolved Data ore ID (777u32) tagged with mod_block_state.
     provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z, 102u32)
         marrow.WorldWrite.set_block(0i32, vt.x + 1i32, vt.y, vt.z, 101u32)
@@ -1628,6 +1629,14 @@ test "miat_chunk_gen_canonical_hash_and_resolved_ore_ids" {
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y - 1i32, vt.z, 101u32)
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z + 1i32, 101u32)
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z - 1i32, 101u32)
+        provide { marrow.Data = MiatCanonOnlyData(101u32, 102u32, 104u32, 888u32, 777u32, want_hash) } {
+            assert on_chunk_gen() == 0u32
+        }
+        assert marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z) == 102u32
+        let no_boxes: [f32; 0] = []
+        marrow.sim_register_block_state(sim, 101u32, "minecraft:stone", true, 0u32, 1.5f32, no_boxes)
+        marrow.sim_register_block_state(sim, 102u32, "minecraft:granite", true, 0u32, 1.5f32, no_boxes)
+        marrow.sim_register_block_state(sim, 104u32, "minecraft:sand", true, 0u32, 0.5f32, no_boxes)
         provide { marrow.Data = MiatCanonOnlyData(101u32, 102u32, 104u32, 888u32, 777u32, want_hash) } {
             assert on_chunk_gen() >= 1u32
         }
@@ -1693,14 +1702,14 @@ test "miat_keybinds_all_10_registered_and_polled_zero_alloc" {
         mek_reset_live_state()
         on_init()
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             live.state.player_suit = MekaSuitRig.full_charged()
             let _: u8 = MekaSuitPiece.install_module(mut live.state.player_suit.pieces[MEKASUIT_HELMET], MEKASUIT_MOD_VISION_ENHANCEMENT, 1u8)
             let _: u8 = MekaSuitPiece.install_module(mut live.state.player_suit.pieces[MEKASUIT_LEGS], MEKASUIT_MOD_LOCOMOTIVE_BOOSTING, 2u8)
             let _: u8 = MekaToolState.install_module(mut live.state.player_tool, EXCAVATION_ESCALATION, 2u8)
             live.state.player_tool.mode_excavation = 2u8
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
 
         // 1. N (mode) wraps MekaTool excavation 2 -> 0 on rising edge; holding does not repeat.
@@ -1722,7 +1731,7 @@ test "miat_keybinds_all_10_registered_and_polled_zero_alloc" {
         marrow.sim_set_key(sim, marrow.KEY_H, true)
         marrow.sim_set_key(sim, marrow.KEY_LEFT_CONTROL, true)
         assert !on_client_tick()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.state.player_tool.mode_excavation == 0u8
             assert live.state.player_suit.pieces[MEKASUIT_CHEST].jetpack_mode is .Hover
@@ -1731,7 +1740,7 @@ test "miat_keybinds_all_10_registered_and_polled_zero_alloc" {
             assert live.suit_input.sprint_held
             let want_p: u16 = MEK_KEY_BIT_HEAD_MODE | MEK_KEY_BIT_CHEST_MODE | MEK_KEY_BIT_LEGS_MODE | MEK_KEY_BIT_FEET_MODE | MEK_KEY_BIT_HUD | MEK_KEY_BIT_BOOST
             assert (MekLiveState.last_keybind_pressed_mask(live) & want_p) == want_p
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         // Release all, confirm boost clears.
         marrow.sim_set_key(sim, marrow.KEY_V, false)
@@ -1741,10 +1750,10 @@ test "miat_keybinds_all_10_registered_and_polled_zero_alloc" {
         marrow.sim_set_key(sim, marrow.KEY_H, false)
         marrow.sim_set_key(sim, marrow.KEY_LEFT_CONTROL, false)
         assert !on_client_tick()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert !live.suit_input.sprint_held
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
 
         // 3. Backslash opens portable Module Tweaker, renders on on_hud_2d, cycles armor slot, and closes on second tap.
@@ -1763,12 +1772,12 @@ test "miat_keybinds_all_10_registered_and_polled_zero_alloc" {
         marrow.sim_set_key(sim, marrow.KEY_N, true)
         marrow.sim_set_key(sim, marrow.KEY_H, true)
         assert !on_client_tick()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert (MekLiveState.keybind_held_mask(live) & (MEK_KEY_BIT_DETAILS | MEK_KEY_BIT_DESCRIPTION)) == (MEK_KEY_BIT_DETAILS | MEK_KEY_BIT_DESCRIPTION)
             assert (MekLiveState.keybind_held_mask(live) & MEK_KEY_BIT_HUD) == 0u16
             assert live.state.ui.show_rad_hud
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         // Close Module Tweaker via backslash while Shift+N released.
         marrow.sim_set_key(sim, marrow.KEY_LEFT_SHIFT, false)
@@ -1779,10 +1788,10 @@ test "miat_keybinds_all_10_registered_and_polled_zero_alloc" {
         // Still holding N right after closing via backslash must not fire mode because raw N stayed held.
         marrow.sim_set_key(sim, marrow.KEY_BACKSLASH, false)
         assert !on_client_tick()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert (MekLiveState.last_keybind_pressed_mask(live) & MEK_KEY_BIT_MODE) == 0u16
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         }
         marrow.sim_set_key(sim, marrow.KEY_N, false)
         on_shutdown()
@@ -1876,9 +1885,9 @@ priv fn miat_make_cube_mcp1_bytes(energy: i64) -> Vec<u8> {
 }
 
 priv fn miat_pending_mcp1_len(h_box: u64) -> u64 {
-    if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+    if mhk_test_claim_live(h_box) is .Some(value) {
         let n: u64 = value.pending_uninterned_mcp1.len()
-        let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+        mhk_test_put_live(h_box, move value)
         n
     } else {
         0u64
@@ -1886,9 +1895,9 @@ priv fn miat_pending_mcp1_len(h_box: u64) -> u64 {
 }
 
 priv fn miat_mcp_table_len(h_box: u64) -> u64 {
-    if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+    if mhk_test_claim_live(h_box) is .Some(value) {
         let n: u64 = component.ComponentInternTable.len(value.mcp_table)
-        let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+        mhk_test_put_live(h_box, move value)
         n
     } else {
         0u64
@@ -1930,7 +1939,7 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         on_block_place()
 
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c10) = find_energy_cube_at(live.state, 0i32, 10i32, 64i32, 0i32) else { assert false; return }
             let .Some(c12) = find_energy_cube_at(live.state, 0i32, 12i32, 64i32, 0i32) else { assert false; return }
@@ -1943,7 +1952,7 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
             // Pin mcp_table to 0 capacity so new payloads fail interning.
             live.mcp_table = component.ComponentInternTable.with_limits(0u64, 0u64)
             live.dirty = false
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -1963,19 +1972,19 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         assert mek_live_port_snapshot().registered_count == ports_before_cancel
         assert miat_sum_drops_since(sim, drops_0, k_cube).0 == 0u64
         assert miat_pending_mcp1_len(h_box) == 0u64
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let .Some(c10) = find_energy_cube_at(value.state, 0i32, 10i32, 64i32, 0i32) else { assert false; return }
             assert value.state.energy_cubes.cubes[c10].energy >= 500_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
 
         // 2. Committed removal with MCP1 table space preserves replacement stone, never cancels, and drops stateful cube.
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             live.mcp_table = component.ComponentInternTable.with_limits(1u64, 4_096u64)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2003,13 +2012,13 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         //    preserves replacement stone, never cancels, retires cube + ports, drops charge_inv iron,
         //    omits bare cube drop, and saves uninterned MCP1 payload for recovery.
         let saved_c10_energy: i64 = 0i64
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c10) = find_energy_cube_at(live.state, 0i32, 10i32, 64i32, 0i32) else { assert false; return }
             saved_c10_energy = live.state.energy_cubes.cubes[c10].energy
             assert find_energy_cube_at(live.state, 0i32, 12i32, 64i32, 0i32).is_none()
             live.dirty = false
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2024,12 +2033,12 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         assert miat_sum_drops_since(sim, drops_2, k_iron.bits).1 == 3i64
         assert miat_sum_drops_since(sim, drops_2, k_cube).1 == 0i64
         assert miat_pending_mcp1_len(h_box) == 1u64
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert find_energy_cube_at(live.state, 0i32, 10i32, 64i32, 0i32).is_none()
             assert live.dirty
             live.dirty = false
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2039,9 +2048,9 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         let _: u64 = on_server_tick()
         assert miat_sum_drops_since(sim, drops_3, k_cube).0 == 0u64
         assert miat_pending_mcp1_len(h_box) == 1u64
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             assert !value.dirty
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -2052,20 +2061,20 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         mek_reset_live_state()
         on_init()
         let h_box2_pre: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box2_pre) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2_pre) is .Some(value) {
             let live: MekLiveState = move value
             live.mcp_table = component.ComponentInternTable.with_limits(1u64, 4_096u64)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2_pre, move live)
+            mhk_test_put_live(h_box2_pre, move live)
         } else {
             assert false
         }
         assert on_world_load()
         let h_box2: u64 = miat_load_live_handle()
         assert miat_pending_mcp1_len(h_box2) == 1u64
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             assert component.ComponentInternTable.max_entries(value.mcp_table) == 1u64
             assert component.ComponentInternTable.len(value.mcp_table) == 1u64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+            mhk_test_put_live(h_box2, move value)
         } else {
             assert false
         }
@@ -2082,20 +2091,20 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         marrow.sim_set_event_context(sim, ev_place_c12)
         on_block_place()
         assert miat_mcp_table_len(h_box2) == 0u64
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let .Some(c12_restored) = find_energy_cube_at(value.state, 0i32, 12i32, 64i32, 0i32) else { assert false; return }
             assert value.state.energy_cubes.cubes[c12_restored].energy == 600_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+            mhk_test_put_live(h_box2, move value)
         } else {
             assert false
         }
 
         // Unloaded chunk retains pending entry without dirtying even after the slot is freed.
         marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             live.dirty = false
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
@@ -2103,9 +2112,9 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         let _: u64 = on_server_tick()
         assert miat_sum_drops_since(sim, drops_4, k_cube).0 == 0u64
         assert miat_pending_mcp1_len(h_box2) == 1u64
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             assert !value.dirty
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+            mhk_test_put_live(h_box2, move value)
         } else {
             assert false
         }
@@ -2150,10 +2159,10 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
 
         // 4. Committed Creative break (CREATIVE | COMMITTED) with full table emits 0 drops,
         //    preserves replacement stone, never cancels, and retires cube + machine + ports.
-        if std.hot.try_box_claim<MekLiveState>(h_box3) is .Claimed { value } {
+        if mhk_test_claim_live(h_box3) is .Some(value) {
             let live: MekLiveState = move value
             live.mcp_table = component.ComponentInternTable.with_limits(0u64, 0u64)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box3, move live)
+            mhk_test_put_live(h_box3, move live)
         } else {
             assert false
         }
@@ -2197,13 +2206,13 @@ test "miat_pending_mcp1_shutdown_dedup_and_corrupt_rejection" {
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 2i32, 64i32, 0i32))
         on_block_place()
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c2) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
             live.state.energy_cubes.cubes[c2].energy = 123_456i64
             live.mcp_table = component.ComponentInternTable.with_limits(1u64, 4_096u64)
             assert component.ComponentInternTable.intern_canonical(mut live.mcp_table, valid_canon.view_of()).is_some()
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2218,7 +2227,7 @@ test "miat_pending_mcp1_shutdown_dedup_and_corrupt_rejection" {
         // 2. Shutdown retains pending entry while chunk is unloaded (even when live.dirty is false),
         //    and flushes + clears it when chunk is loaded on reload + shutdown.
         marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             // Invalid out-of-range coordinate is rejected cleanly by stash.
             assert !mhk_stash_pending_mcp1(
@@ -2234,7 +2243,7 @@ test "miat_pending_mcp1_shutdown_dedup_and_corrupt_rejection" {
                 miat_make_cube_mcp1_bytes(321_000i64),
             )
             live.dirty = true
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2542,7 +2551,7 @@ test "miat_pending_mcp1_transient_drop_stays_pending_without_spam" {
         on_block_place()
 
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c1) = find_energy_cube_at(live.state, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
             let .Some(c2) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
@@ -2552,7 +2561,7 @@ test "miat_pending_mcp1_transient_drop_stays_pending_without_spam" {
             live.state.energy_cubes.cubes[c2].energy = 222_000i64
             live.state.energy_cubes.cubes[c3].energy = 333_000i64
             live.state.energy_cubes.cubes[c4].energy = 444_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2589,14 +2598,14 @@ test "miat_pending_mcp1_transient_drop_stays_pending_without_spam" {
             assert miat_read_u64_shared(calls) == 3u64
             assert miat_pending_mcp1_len(h_box) == 0u64
             assert miat_mcp_table_len(h_box) == 3u64
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 assert value.inflight_mcp1_drops.len() == 3u64
                 op1 = value.inflight_mcp1_drops[0u64].op_id
                 op2 = value.inflight_mcp1_drops[1u64].op_id
                 op3 = value.inflight_mcp1_drops[2u64].op_id
                 assert op1 != 0u64 && op2 != 0u64 && op3 != 0u64
                 assert op1 != op2 && op2 != op3 && op1 != op3
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+                mhk_test_put_live(h_box, move value)
             } else {
                 assert false
             }
@@ -2617,7 +2626,7 @@ test "miat_pending_mcp1_transient_drop_stays_pending_without_spam" {
 
         // 3. Explicit ack removes op2 and deduplicates later ack/fail/pending retry;
         //    explicit fail requeues op1 and op3 for exact single retry on a confirming host.
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert MekLiveState.ack_mcp1_drop(mut live, op2)
             assert !MekLiveState.ack_mcp1_drop(mut live, op2)
@@ -2633,7 +2642,7 @@ test "miat_pending_mcp1_transient_drop_stays_pending_without_spam" {
                 canon: miat_make_cube_mcp1_bytes(222_000i64),
                 op_id: op2,
             })
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2666,9 +2675,9 @@ test "miat_pending_mcp1_transient_drop_stays_pending_without_spam" {
         }
         assert miat_pending_mcp1_len(h_box) == 1u64
         assert miat_mcp_table_len(h_box) == tbl_before_null
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             assert value.state.transmitters.pending_spilled.len() == 0u64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -2702,7 +2711,7 @@ test "miat_pending_mcp1_detached_across_worlds_and_failed_load" {
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 6i32, 64i32, 0i32))
         on_block_place()
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert mhk_stash_pending_mcp1(
                 mut live,
@@ -2710,7 +2719,7 @@ test "miat_pending_mcp1_detached_across_worlds_and_failed_load" {
                 k_cube,
                 miat_make_cube_mcp1_bytes(777_000i64),
             )
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2748,7 +2757,7 @@ test "miat_pending_mcp1_detached_across_worlds_and_failed_load" {
         assert b_pending_len == 0u64
 
         // World B's own pending drops still retry and deliver cleanly.
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert mhk_stash_pending_mcp1(
                 mut live,
@@ -2756,7 +2765,7 @@ test "miat_pending_mcp1_detached_across_worlds_and_failed_load" {
                 k_cube,
                 miat_make_cube_mcp1_bytes(123_000i64),
             )
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2770,7 +2779,7 @@ test "miat_pending_mcp1_detached_across_worlds_and_failed_load" {
         assert db_1.energy == 123_000i64
 
         // 2. Corrupt world C main blob detaches queue, disables retries, and blocks overwriting C.
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert mhk_stash_pending_mcp1(
                 mut live,
@@ -2778,7 +2787,7 @@ test "miat_pending_mcp1_detached_across_worlds_and_failed_load" {
                 k_cube,
                 miat_make_cube_mcp1_bytes(456_000i64),
             )
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2869,7 +2878,7 @@ test "miat_mcp1_ownership_reclaim_same_limit_across_reload" {
         on_block_place()
 
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c0) = find_energy_cube_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
             let .Some(c1) = find_energy_cube_at(live.state, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
@@ -2880,7 +2889,7 @@ test "miat_mcp1_ownership_reclaim_same_limit_across_reload" {
             live.state.energy_cubes.cubes[c2].energy = 800_000i64
             live.state.energy_cubes.cubes[c3].energy = 900_000i64
             live.mcp_table = component.ComponentInternTable.with_limits(2u64, 8_192u64)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -2916,19 +2925,19 @@ test "miat_mcp1_ownership_reclaim_same_limit_across_reload" {
         mek_reset_live_state()
         on_init()
         let h_box2: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             live.mcp_table = component.ComponentInternTable.with_limits(2u64, 8_192u64)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
         assert on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             assert component.ComponentInternTable.max_entries(value.mcp_table) == 2u64
             assert component.ComponentInternTable.len(value.mcp_table) == 2u64
             assert component.ComponentInternTable.refcount(value.mcp_table, mid_a1) == 2u32
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+            mhk_test_put_live(h_box2, move value)
         } else {
             assert false
         }
@@ -2977,14 +2986,14 @@ test "miat_mcp1_ownership_reclaim_same_limit_across_reload" {
         assert on_world_save()
         // In-place reload keeps the 2-entry limit without resetting.
         assert on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             assert component.ComponentInternTable.max_entries(live.mcp_table) == 2u64
             let .Some(c2_r) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
             let .Some(c3_r) = find_energy_cube_at(live.state, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
             live.state.energy_cubes.cubes[c2_r].energy = 1_100_000i64
             live.state.energy_cubes.cubes[c3_r].energy = 1_200_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
@@ -3004,7 +3013,7 @@ test "miat_mcp1_ownership_reclaim_same_limit_across_reload" {
         on_block_place()
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 13i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(b1) = find_energy_cube_at(live.state, 0i32, 11i32, 64i32, 0i32) else { assert false; return }
             let .Some(b2) = find_energy_cube_at(live.state, 0i32, 12i32, 64i32, 0i32) else { assert false; return }
@@ -3014,7 +3023,7 @@ test "miat_mcp1_ownership_reclaim_same_limit_across_reload" {
             live.state.energy_cubes.cubes[b3].energy = 30_000i64
             live.mcp_table = component.ComponentInternTable.with_limits(16u64, one_len * 2u64)
             mhk_reset_mcp_tracking(mut live)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
@@ -3092,13 +3101,13 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
         on_item_action()
         marrow.sim_set_event_context(sim, miat_ev_item("robit", 0i32, 2i32, 64i32, 0i32, world_pool.FACE_UP, 0u32, 0u32))
         on_item_action()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(r0) = mhk_find_robit_at(live.state, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
             live.state.robits[r0].energy = 25_000i64
             live.state.robit_aux[r0].name = "Sparky"
             assert resource.Inventory.insert(mut live.state.robits[r0].inv, k_iron, 7i64, false) == 7i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3115,14 +3124,14 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
             marrow.sim_set_event_context(sim, miat_ev_item("robit", 0i32, 2i32, 64i32, 0i32, world_pool.FACE_UP, MHK_EV_FLAG_SNEAK, 0u32))
             on_item_action()
             assert miat_read_u64_shared(calls) == 2u64
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 let live: MekLiveState = move value
                 assert live.inflight_mcp1_drops.len() == 2u64
                 op_r0 = live.inflight_mcp1_drops[0u64].op_id
                 let op_r1: u64 = live.inflight_mcp1_drops[1u64].op_id
                 assert MekLiveState.ack_mcp1_drop(mut live, op_r1)
                 assert live.state.robits.len() == 0u64
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                mhk_test_put_live(h_box, move live)
             } else {
                 assert false
             }
@@ -3133,10 +3142,10 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
         let d_r0: u64 = miat_sum_drops_since(sim, 0u64, k_robit).0
         let _: u64 = on_server_tick()
         assert miat_sum_drops_since(sim, d_r0, k_robit).0 == 0u64
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert MekLiveState.fail_mcp1_drop(mut live, op_r0)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3148,12 +3157,12 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
             resource.key_meta_hash(s.dropped_items[d_r0].stack.key)
         })
         assert mid_r0 != 0u32
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let .Some((rst, raux)) = mek_decode_robit_mcp1(value.mcp_table, mid_r0) else { assert false; return }
             assert raux.name == "Sparky"
             assert rst.energy == 25_000i64
             assert resource.Inventory.count_of(rst.inv, k_iron, false) == 7i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -3178,7 +3187,7 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 5i32, 64i32, 0i32))
         on_block_place()
         let cfg_energy_after_first: i64 = 0i64
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c4) = find_energy_cube_at(live.state, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
             let .Some(c5) = find_energy_cube_at(live.state, 0i32, 5i32, 64i32, 0i32) else { assert false; return }
@@ -3186,7 +3195,7 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
             live.state.energy_cubes.cubes[c5].energy = 660_000i64
             live.state.player_configurator.mode = .Wrench
             live.state.player_configurator.energy = CONFIGURATOR_ENERGY_CAP
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3199,21 +3208,21 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
             assert miat_read_u64_shared(calls) == calls_before_cfg + 1u64
             assert miat_pending_mcp1_len(h_box) == 0u64
             assert miat_mcp_table_len(h_box) == tbl_before_cfg + 1u64
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 let live: MekLiveState = move value
                 assert find_block_at(live.state, 0i32, 4i32, 64i32, 0i32).is_none()
                 cfg_energy_after_first = live.state.player_configurator.energy
                 op_c4 = live.inflight_mcp1_drops[0u64].op_id
                 live.state.player_configurator.mode = .Rotate
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                mhk_test_put_live(h_box, move live)
             } else {
                 assert false
             }
             marrow.sim_set_event_context(sim, miat_ev_item("configurator", 0i32, 5i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u32))
             on_item_action()
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 assert value.state.player_configurator.energy < cfg_energy_after_first
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+                mhk_test_put_live(h_box, move value)
             } else {
                 assert false
             }
@@ -3223,10 +3232,10 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
         let d_c4: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
         let _: u64 = on_server_tick()
         assert miat_sum_drops_since(sim, d_c4, k_cube).0 == 0u64
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert MekLiveState.fail_mcp1_drop(mut live, op_c4)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3243,7 +3252,7 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
         marrow.sim_set_event_context(sim, miat_ev_item("robit", 0i32, 6i32, 64i32, 0i32, world_pool.FACE_UP, 0u32, 0u32))
         on_item_action()
         let tbl_before_full: u64 = miat_mcp_table_len(h_box)
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             live.state.player_configurator.mode = .Wrench
             live.state.player_configurator.energy = CONFIGURATOR_ENERGY_CAP
@@ -3258,7 +3267,7 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
                 })
                 fi += 1u64
             }
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3271,14 +3280,14 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
         }
         assert miat_read_u64_shared(calls) == calls_before_full
         assert miat_mcp_table_len(h_box) == tbl_before_full
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert find_energy_cube_at(live.state, 0i32, 5i32, 64i32, 0i32).is_some()
             assert live.state.player_configurator.energy == CONFIGURATOR_ENERGY_CAP
             assert mhk_find_robit_at(live.state, 0i32, 6i32, 64i32, 0i32).is_some()
             // Clear pending queue and verify null drop on configurator dismantle stashes cleanly.
             live.pending_uninterned_mcp1.clear()
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3294,7 +3303,7 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
         // 5. Full MCP1 table refuses configurator dismantle and Robit pickup before removal.
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 7i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c7) = find_energy_cube_at(live.state, 0i32, 7i32, 64i32, 0i32) else { assert false; return }
             live.state.energy_cubes.cubes[c7].energy = 777_000i64
@@ -3303,7 +3312,7 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
             mhk_reset_mcp_tracking(mut live)
             let occ: Vec<u8> = miat_make_cube_mcp1_bytes(99_000i64)
             assert mhk_intern_mcp1_canonical(mut live, occ.view_of()) != 0u32
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3311,10 +3320,10 @@ test "miat_robit_pickup_and_configurator_dismantle_guard_unconfirmed_drops" {
         on_item_action()
         marrow.sim_set_event_context(sim, miat_ev_item("robit", 0i32, 6i32, 64i32, 0i32, world_pool.FACE_UP, MHK_EV_FLAG_SNEAK, 0u32))
         on_item_action()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             assert find_energy_cube_at(value.state, 0i32, 7i32, 64i32, 0i32).is_some()
             assert mhk_find_robit_at(value.state, 0i32, 6i32, 64i32, 0i32).is_some()
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -3349,19 +3358,19 @@ test "miat_legacy_mcp1_rows_stay_pinned_across_saves_and_placement" {
         mek_reset_live_state()
         on_init()
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             live.mcp_table = component.ComponentInternTable.with_limits(1u64, 4_096u64)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
         assert on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             assert component.ComponentInternTable.len(value.mcp_table) == 1u64
             assert component.ComponentInternTable.refcount(value.mcp_table, legacy_mid) == MHK_DROP_META_ID_INVALID
             assert mhk_lookup_mcp_live_refs(value, legacy_mid).is_none()
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -3378,18 +3387,18 @@ test "miat_legacy_mcp1_rows_stay_pinned_across_saves_and_placement" {
         mek_reset_live_state()
         on_init()
         let h_box2: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             live.mcp_table = component.ComponentInternTable.with_limits(1u64, 4_096u64)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
         assert on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             assert component.ComponentInternTable.refcount(value.mcp_table, legacy_mid) == MHK_DROP_META_ID_INVALID
             assert mhk_lookup_mcp_live_refs(value, legacy_mid).is_none()
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+            mhk_test_put_live(h_box2, move value)
         } else {
             assert false
         }
@@ -3397,11 +3406,11 @@ test "miat_legacy_mcp1_rows_stay_pinned_across_saves_and_placement" {
         // Distinct charged cube cannot evict the pinned legacy row at the 1-entry limit.
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 2i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c2) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
             live.state.energy_cubes.cubes[c2].energy = 999_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
@@ -3422,13 +3431,13 @@ test "miat_legacy_mcp1_rows_stay_pinned_across_saves_and_placement" {
         p3.meta_id = legacy_mid
         marrow.sim_set_event_context(sim, p3)
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let .Some(c1) = find_energy_cube_at(value.state, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
             let .Some(c3) = find_energy_cube_at(value.state, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
             assert value.state.energy_cubes.cubes[c1].energy == 450_000i64
             assert value.state.energy_cubes.cubes[c3].energy == 450_000i64
             assert component.ComponentInternTable.refcount(value.mcp_table, legacy_mid) == MHK_DROP_META_ID_INVALID
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+            mhk_test_put_live(h_box2, move value)
         } else {
             assert false
         }
@@ -3473,7 +3482,7 @@ test "miat_world_switch_resets_handheld_player_fields" {
             on_item_action()
             scan_i += 1u32
         }
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.player_network_reader_energy == 0i64
             assert live.last_network_report.is_some()
@@ -3490,7 +3499,7 @@ test "miat_world_switch_resets_handheld_player_fields" {
             live.owner_pos = robit_pos(99.0f64, 120.0f64, -44.0f64)
             live.suit_input.sprint_held = true
             live.net_screen_rev = 14u32
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3498,7 +3507,7 @@ test "miat_world_switch_resets_handheld_player_fields" {
         // Load a fresh empty world B (.Absent) on the same live handle: player state resets to defaults.
         assert !on_world_load()
         assert miat_load_live_handle() == h_box
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             assert value.player_network_reader_energy == NETWORK_READER_CAP_FE
             assert value.last_network_report.is_none()
             assert value.player_hazmat_mask == 0u8
@@ -3514,7 +3523,7 @@ test "miat_world_switch_resets_handheld_player_fields" {
             assert value.owner_pos.x == 0.0f64 && value.owner_pos.y == 64.0f64 && value.owner_pos.z == 0.0f64
             assert !value.suit_input.sprint_held
             assert value.net_screen_rev == 0u32
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -3524,12 +3533,12 @@ test "miat_world_switch_resets_handheld_player_fields" {
         on_block_place()
         marrow.sim_set_event_context(sim, miat_ev_item("network_reader", 0i32, 3i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u32))
         on_item_action()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.last_network_report.is_some()
             assert live.player_network_reader_energy == NETWORK_READER_CAP_FE - NETWORK_READER_USE_COST_FE
             live.player_network_reader_energy = 0i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3545,12 +3554,12 @@ test "miat_world_switch_resets_handheld_player_fields" {
             },
         )
         assert !on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.player_network_reader_energy == NETWORK_READER_CAP_FE
             assert live.last_network_report.is_none()
             live.player_network_reader_energy = 0i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3558,10 +3567,10 @@ test "miat_world_switch_resets_handheld_player_fields" {
             s.save_blobs = move saved_b
         })
         assert on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             assert value.player_network_reader_energy == NETWORK_READER_CAP_FE
             assert value.last_network_report.is_none()
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -3782,7 +3791,7 @@ test "miat_mcp1_blood_range_intern_order_and_fault_recovery" {
         on_block_place()
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 3i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c1) = find_energy_cube_at(live.state, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
             let .Some(c2) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
@@ -3790,7 +3799,7 @@ test "miat_mcp1_blood_range_intern_order_and_fault_recovery" {
             live.state.energy_cubes.cubes[c1].energy = 210_000i64
             live.state.energy_cubes.cubes[c2].energy = 320_000i64
             live.state.energy_cubes.cubes[c3].energy = 430_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -3825,10 +3834,10 @@ test "miat_mcp1_blood_range_intern_order_and_fault_recovery" {
             assert evs_deny[0u64].1 >= component.BLOOD_META_ID_MIN
             assert miat_pending_mcp1_len(h_box) == 1u64
             assert miat_mcp_table_len(h_box) == tbl_before_deny
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 assert value.last_break_mcp1_meta_id == 0u32
                 assert value.last_break_mcp1_bytes.len() == 0u64
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+                mhk_test_put_live(h_box, move value)
             } else {
                 assert false
             }
@@ -3882,11 +3891,11 @@ test "miat_mcp1_blood_range_intern_order_and_fault_recovery" {
             assert evs_tr.len() == 2u64 && evs_tr[0u64].0 == 1u8 && evs_tr[1u64].0 == 2u8
             assert miat_pending_mcp1_len(h_box) == 0u64
             assert miat_mcp_table_len(h_box) == tbl_before_tr + 1u64
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 let live: MekLiveState = move value
                 assert live.inflight_mcp1_drops.len() == 1u64
                 assert MekLiveState.ack_mcp1_drop(mut live, live.inflight_mcp1_drops[0u64].op_id)
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                mhk_test_put_live(h_box, move live)
             } else {
                 assert false
             }
@@ -3896,7 +3905,7 @@ test "miat_mcp1_blood_range_intern_order_and_fault_recovery" {
             on_block_place()
             marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 5i32, 64i32, 0i32))
             on_block_place()
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 let live: MekLiveState = move value
                 let .Some(c4) = find_energy_cube_at(live.state, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
                 let .Some(c5) = find_energy_cube_at(live.state, 0i32, 5i32, 64i32, 0i32) else { assert false; return }
@@ -3904,7 +3913,7 @@ test "miat_mcp1_blood_range_intern_order_and_fault_recovery" {
                 live.state.energy_cubes.cubes[c5].energy = 620_000i64
                 live.mcp_table = component.ComponentInternTable.with_limits(1u64, 4_096u64)
                 mhk_reset_mcp_tracking(mut live)
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                mhk_test_put_live(h_box, move live)
             } else {
                 assert false
             }
@@ -3967,13 +3976,13 @@ test "miat_mcp1_legacy_low_id_skips_host_intern_and_suppress_drops_scope" {
         assert on_world_load()
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 0i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert component.ComponentInternTable.refcount(live.mcp_table, legacy_mid) == MHK_DROP_META_ID_INVALID
             assert mhk_lookup_mcp_live_refs(live, legacy_mid).is_none()
             let .Some(c0) = find_energy_cube_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
             live.state.energy_cubes.cubes[c0].energy = 475_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4008,11 +4017,11 @@ test "miat_mcp1_legacy_low_id_skips_host_intern_and_suppress_drops_scope" {
         pl_alias.meta_id = alias_mid
         marrow.sim_set_event_context(sim, pl_alias)
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             assert component.ComponentInternTable.refcount(value.mcp_table, legacy_mid) == MHK_DROP_META_ID_INVALID
             let .Some(c0) = find_energy_cube_at(value.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
             assert value.state.energy_cubes.cubes[c0].energy == 475_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -4028,11 +4037,11 @@ test "miat_mcp1_legacy_low_id_skips_host_intern_and_suppress_drops_scope" {
         pl.meta_id = legacy_mid
         marrow.sim_set_event_context(sim, pl)
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             assert component.ComponentInternTable.refcount(value.mcp_table, legacy_mid) == MHK_DROP_META_ID_INVALID
             let .Some(c0) = find_energy_cube_at(value.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
             assert value.state.energy_cubes.cubes[c0].energy == 475_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -4049,10 +4058,10 @@ test "miat_mcp1_legacy_low_id_skips_host_intern_and_suppress_drops_scope" {
         // Non-stateful machine with inventory in survival: false.
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "enrichment_chamber", 0i32, 2i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert insert_machine_item_dim(mut live.state, 0i32, 2i32, 64i32, 0i32, k_iron.bits, 4i64) == 4i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4078,14 +4087,14 @@ test "miat_mcp1_legacy_low_id_skips_host_intern_and_suppress_drops_scope" {
         on_block_place()
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 4i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c3) = find_energy_cube_at(live.state, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
             let .Some(c4) = find_energy_cube_at(live.state, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
             live.state.energy_cubes.cubes[c3].energy = 150_000i64
             live.state.energy_cubes.cubes[c4].energy = 250_000i64
             live.mcp_table = component.ComponentInternTable.with_limits(0u64, 0u64)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4097,10 +4106,10 @@ test "miat_mcp1_legacy_low_id_skips_host_intern_and_suppress_drops_scope" {
         assert !marrow.sim_vanilla_drops_suppressed(sim)
 
         // Stateful block survival break (non-committed) with room: true.
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             live.mcp_table = component.ComponentInternTable.new_blood_range()
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4146,13 +4155,13 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 2i32, 64i32, 0i32))
         on_block_place()
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c2) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
             live.state.energy_cubes.cubes[c2].energy = 500_000i64
             live.state.player_configurator.mode = .Wrench
             live.state.player_configurator.energy = CONFIGURATOR_ENERGY_CAP
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4160,10 +4169,10 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
         let bad_pending: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
         assert marrow.Save.save_blob(MHK_SAVE_KEY_PENDING_MCP1, bad_pending)
         assert on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             assert value.pending_mcp1_save_blocked
             assert !value.pending_mcp1_retry_enabled
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            mhk_test_put_live(h_box, move value)
         } else {
             assert false
         }
@@ -4184,7 +4193,7 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
             assert ic == 0u64 && dc == 0u64
             assert miat_mcp_table_len(h_box) == 0u64
         }
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert mhk_find_robit_at(live.state, 0i32, 1i32, 64i32, 0i32).is_some()
             assert find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32).is_some()
@@ -4201,7 +4210,7 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
             live.pending_mcp1_save_blocked = false
             live.pending_mcp1_retry_enabled = true
             assert mhk_can_stash_pending_mcp1(live, pos2, k_cube, sample.view_of())
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4212,7 +4221,7 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
         mhk_clear_blob(MHK_SAVE_KEY_PENDING_MCP1)
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 3i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c3) = find_energy_cube_at(live.state, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
             live.state.energy_cubes.cubes[c3].energy = 888_000i64
@@ -4227,7 +4236,7 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
                 })
                 fi += 1u64
             }
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4255,11 +4264,11 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
             assert !marrow.sim_event_cancelled(sim)
             assert marrow.sim_vanilla_drops_suppressed(sim)
             assert miat_pending_mcp1_len(h_box) == MHK_PENDING_MCP1_MAX_ENTRIES
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 assert value.state.transmitters.pending_spilled.len() == 1u64
                 retained_mid = resource.key_meta_hash(value.state.transmitters.pending_spilled[0u64].key)
                 assert retained_mid >= component.BLOOD_META_ID_MIN && retained_mid <= component.BLOOD_META_ID_MAX
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+                mhk_test_put_live(h_box, move value)
             } else {
                 assert false
             }
@@ -4273,11 +4282,11 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
             // Second committed break while drops fail and queue is full also retains via pending_spilled.
             marrow.sim_set_event_context(sim, miat_ev_break(0i32, 3i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
             on_block_break()
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 assert value.state.transmitters.pending_spilled.len() == 2u64
                 let m3: u32 = resource.key_meta_hash(value.state.transmitters.pending_spilled[1u64].key)
                 assert m3 >= component.BLOOD_META_ID_MIN && m3 != retained_mid
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+                mhk_test_put_live(h_box, move value)
             } else {
                 assert false
             }
@@ -4285,10 +4294,10 @@ test "miat_mcp1_disabled_or_full_recovery_queue_guards" {
 
         // Clear the synthetic 4,096 filler entries, save, reload on a confirming host with empty host intern table,
         // and verify both retained spilled MCP1 cubes are re-interned strictly before drop_item.
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             live.pending_uninterned_mcp1.clear()
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4419,13 +4428,13 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
         mek_reset_live_state()
         on_init()
         let h_box: u64 = miat_load_live_handle()
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             let smid: u32 = mhk_intern_mcp1_canonical(mut live, cube_raw.view_of())
             assert smid >= component.BLOOD_META_ID_MIN
             let sk: resource.ResourceKey = resource.key_with_meta(resource.key_from_bits(k_cube), smid)
             TransmitterGrid.push_spilled(mut live.state.transmitters, resource.stack_new(sk, 2i64), world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32))
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4433,11 +4442,11 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
             miat_probe_set(probe, false, false, true)
             miat_probe_set_transient_then_null(probe, 1u64)
             let _: u64 = on_server_tick()
-            if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            if mhk_test_claim_live(h_box) is .Some(value) {
                 assert value.inflight_mcp1_drops.len() == 1u64
                 assert value.state.transmitters.pending_spilled.len() == 1u64
                 assert value.state.transmitters.pending_spilled[0u64].amount == 1i64
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+                mhk_test_put_live(h_box, move value)
             } else {
                 assert false
             }
@@ -4474,7 +4483,7 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
         on_block_place()
         marrow.sim_set_event_context(sim2, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 3i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c2) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
             let .Some(c3) = find_energy_cube_at(live.state, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
@@ -4485,7 +4494,7 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
             assert component.ComponentInternTable.insert_with_id(mut live.mcp_table, 0x8000_0005u32, pin_bytes.view_of())
             let _: bool = component.ComponentInternTable.retain_n(mut live.mcp_table, 0x8000_0005u32, MHK_DROP_META_ID_INVALID)
             mhk_reset_mcp_tracking(mut live)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
@@ -4493,13 +4502,13 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
         let corrupt: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
         assert marrow.Save.save_blob(MHK_SAVE_KEY_PENDING_MCP1, corrupt)
         assert on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             assert live.pending_mcp1_save_blocked && !live.pending_mcp1_retry_enabled
             // Direct mhk_stash_pending_mcp1 enforces the guards and refuses insertion.
             assert !mhk_stash_pending_mcp1(mut live, world_pool.DimPos.new(0i32, 2i32, 64i32, 0i32), k_cube, miat_make_cube_mcp1_bytes(99i64))
             assert live.pending_uninterned_mcp1.len() == 0u64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
@@ -4509,10 +4518,10 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
         marrow.sim_set_event_context(sim2, miat_ev_break(0i32, 2i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
         on_block_break()
         assert marrow.sim_vanilla_drops_suppressed(sim2)
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             assert value.pending_uninterned_mcp1.len() == 0u64
             assert value.overflow_uninterned_mcp1.len() == 1u64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+            mhk_test_put_live(h_box2, move value)
         } else {
             assert false
         }
@@ -4532,11 +4541,11 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
         // When overflow persistence itself is blocked (save_blob returns false), do NOT suppress vanilla loot.
         provide { marrow.Save = MiatErrSave(-2i64) } {
             marrow.sim_set_vanilla_drops_suppressed(sim2, false)
-            if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+            if mhk_test_claim_live(h_box2) is .Some(value) {
                 let live: MekLiveState = move value
                 assert !mhk_stash_committed_overflow_mcp1(mut live, world_pool.DimPos.new(0i32, 3i32, 64i32, 0i32), k_cube, miat_make_cube_mcp1_bytes(888_000i64))
                 assert live.overflow_uninterned_mcp1.len() == 1u64
-                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+                mhk_test_put_live(h_box2, move live)
             } else {
                 assert false
             }
@@ -4545,18 +4554,18 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
         // Reload with fresh room in mcp_table while corrupt pending blob stays present;
         // overflow recovers cube 2 (777_000 FE) cleanly.
         assert on_world_save()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             live.mcp_table = component.ComponentInternTable.new_blood_range()
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
         assert on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             assert value.pending_mcp1_save_blocked && !value.pending_mcp1_retry_enabled
             assert value.overflow_uninterned_mcp1.len() == 1u64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+            mhk_test_put_live(h_box2, move value)
         } else {
             assert false
         }
@@ -4693,7 +4702,7 @@ test "miat_mcp1_disjoint_partition_remaps_legacy_and_preserves_foreign_ids" {
         let alias_low: u32 = 0u32
         let alias_oldb: u32 = 0u32
         let fresh_mid: u32 = 0u32
-        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+        if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert live.dirty
             // Pinned canonical rows remain intact at their original IDs.
@@ -4751,7 +4760,7 @@ test "miat_mcp1_disjoint_partition_remaps_legacy_and_preserves_foreign_ids" {
             // Spilling a foreign-mod stack preserves its meta_id without interning.
             let fk: resource.ResourceKey = resource.key_with_meta(resource.key_from_bits(k_iron), rs_foreign_mid)
             TransmitterGrid.push_spilled(mut live.state.transmitters, resource.stack_new(fk, 1i64), world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32))
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+            mhk_test_put_live(h_box, move live)
         } else {
             assert false
         }
@@ -4774,7 +4783,7 @@ test "miat_mcp1_disjoint_partition_remaps_legacy_and_preserves_foreign_ids" {
         on_init()
         let h_box2: u64 = miat_load_live_handle()
         assert on_world_load()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             assert !live.dirty
             assert live.mcp_legacy_to_alias.lookup(low_mid) == .Some(alias_low)
@@ -4784,7 +4793,7 @@ test "miat_mcp1_disjoint_partition_remaps_legacy_and_preserves_foreign_ids" {
             assert component.ComponentInternTable.contains(live.mcp_table, eio_foreign_mid)
             assert component.ComponentInternTable.contains(live.mcp_table, lio_foreign_mid)
             assert component.ComponentInternTable.contains(live.mcp_table, host_mid)
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }
@@ -4798,11 +4807,11 @@ test "miat_mcp1_disjoint_partition_remaps_legacy_and_preserves_foreign_ids" {
         // Dropping a cube matching the pinned legacy 0x8000_0000 row uses alias_oldb, never 0x8000_0000.
         marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 0i32, 64i32, 0i32))
         on_block_place()
-        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+        if mhk_test_claim_live(h_box2) is .Some(value) {
             let live: MekLiveState = move value
             let .Some(c0) = find_energy_cube_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
             live.state.energy_cubes.cubes[c0].energy = 525_000i64
-            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+            mhk_test_put_live(h_box2, move live)
         } else {
             assert false
         }

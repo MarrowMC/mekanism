@@ -1683,7 +1683,7 @@ test "mek_f5_default_ports_tx_pull_raw_infusant_and_session_refresh" {
     // 5. Open machine session refreshes newly crafted outputs on mek_on_server_tick without clobbering carried.
     st.ui.active_player_id = 1u64
     assert on_block_interact_ex(mut st, 1u64, 0i32, 20.5f64, 64.0f64, 0.5f64, 0i32, 20i32, 64i32, 0i32).is_some()
-    let (_, _, out_opt): (Option<u16>, Option<u16>, Option<u16>) = mmh_semantic_machine_slots(.MetallurgicInfuser)
+    let out_opt: Option<u16> = mek_screen_semantic_slots(.MetallurgicInfuser).output
     let .Some(out_slot) = out_opt else { assert false; return }
     let cursor_key: u64 = item_key(999u32).bits
     st.ui.active_session.carried = storage.SlotStack.new(cursor_key, 7i32, 64i32, 0u32)

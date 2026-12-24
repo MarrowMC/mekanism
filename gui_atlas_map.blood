@@ -1545,6 +1545,65 @@ pub fn mek_screen_slot(id: MekScreenId, idx: u64) -> Option<MekSlotCoord> {
     if idx < slots.len() { .Some(slots[idx].clone()) } else { .None }
 }
 
+/// Canonical container-session slot indices resolved from `mek_screen_slots` by semantic role.
+@derive(Copy, Eq)
+pub struct MekSemanticSlots {
+    /// Primary input slot (`.Input` or `.Input1`), or `.None` when absent.
+    pub input: Option<u16>,
+    /// Secondary/extra input slot (`.Extra` or `.Input2`), or `.None` when absent.
+    pub extra: Option<u16>,
+    /// Primary output slot (`.Output` or `.Output1`), or `.None` when absent.
+    pub output: Option<u16>,
+    /// Secondary output slot (`.Output2`), or `.None` when absent.
+    pub output2: Option<u16>,
+    /// Battery/energy slot (`.Power`), or `.None` when absent.
+    pub power: Option<u16>,
+}
+
+/// Resolves the first container-session slot index for each semantic role of `id` directly from
+/// `mek_screen_slots(id)` so GUI widgets and `ContainerSession` sync share one source of truth.
+pub fn mek_screen_semantic_slots(id: MekScreenId) -> MekSemanticSlots {
+    let slots: Vec<MekSlotCoord> = mek_screen_slots(id)
+    let out: MekSemanticSlots = MekSemanticSlots {
+        input: .None,
+        extra: .None,
+        output: .None,
+        output2: .None,
+        power: .None,
+    }
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let kind: MekSlotKind = slots[i].kind
+        let idx: u16 = slots[i].index
+        if out.input.is_none() && (kind == .Input || kind == .Input1) {
+            out.input = .Some(idx)
+        } else if out.extra.is_none() && (kind == .Extra || kind == .Input2) {
+            out.extra = .Some(idx)
+        } else if out.output.is_none() && (kind == .Output || kind == .Output1) {
+            out.output = .Some(idx)
+        } else if out.output2.is_none() && kind == .Output2 {
+            out.output2 = .Some(idx)
+        } else if out.power.is_none() && kind == .Power {
+            out.power = .Some(idx)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns the container-session slot index whose `MekSlotCoord.id` equals `slot_id` on `id`.
+pub fn mek_screen_slot_index_by_id(id: MekScreenId, slot_id: str) -> Option<u16> {
+    let slots: Vec<MekSlotCoord> = mek_screen_slots(id)
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].id == slot_id {
+            return .Some(slots[i].index)
+        }
+        i += 1u64
+    }
+    .None
+}
+
 /// Computes the upstream `MekSlotCoord` for a player inventory index (`0..9` hotbar,
 /// `9..36` main 3x9 backpack, `36..40` armor boots-to-helmet, `40` offhand when enabled).
 pub fn mek_player_inv_slot(spec: MekScreenSpec, inv_idx: u16) -> Option<MekSlotCoord> {
