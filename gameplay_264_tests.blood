@@ -382,11 +382,19 @@ test "gameplay_264_robit_single_tick_and_creative_cube_ports" {
         if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
             assert MekLiveState.place_block(mut live, "mekanism:chargepad", 0i32, 0i32, 64i32, 0i32)
-            let .Some(pidx) = find_chargepad_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+            let .Some(pidx) = find_chargepad_at(live.state, 0i32, 0i32, 64i32, 0i32) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
             let cp: ChargepadState = live.state.chargepads[pidx]
             let _: i64 = ChargepadState.insert_energy(mut cp, 100_000i64)
             live.state.chargepads[pidx] = cp
-            let .Some((ridx, _)) = MekLiveState.spawn_robit(mut live, 0i32, 0i32, 64i32, 0i32, 1_000i64) else { assert false; return }
+            let .Some((ridx, _)) = MekLiveState.spawn_robit(mut live, 0i32, 0i32, 64i32, 0i32, 1_000i64) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
             assert ridx == 0u64
             mhk_test_put_live(h_box, move live)
         } else { assert false; return }
@@ -587,5 +595,244 @@ test "gameplay_264_combat_victim_key_e_local_pid_and_mrc2_init" {
         assert mek_live_active_screen() == .None
         assert marrow.sim_event_cancelled(sim)
         on_shutdown()
+    }
+}
+
+test "gameplay_264_cardboard_creative_interact_filled_guard_and_factory_extra" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let cb_def_id: u32 = 42u32
+    let fac_state: u32 = 2345u32
+    let cb_raw: u64 = content.id_hash(MEK_NS, "cardboard_box")
+    marrow.sim_register_def(sim, content.TBL_BLOCK.to_u8(), cb_raw, cb_def_id)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        // Place an Ultimate Infusing Factory with 7 redstone in extra_slot.
+        let pev: marrow.EventContext = marrow.event_context_empty()
+        pev.hook_id = 20u16; pev.player_id = pid
+        pev.x = 2i32; pev.y = 64i32; pev.z = 0i32
+        pev.block_hash = content.id_hash(MEK_NS, "ultimate_infusing_factory")
+        marrow.sim_set_event_context(sim, pev)
+        on_block_place()
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, fac_state)
+
+        let rs_key: resource.ResourceKey = recipe_item_key(MC_NS, "redstone")
+        let h_box: u64 = mhk_load_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(fi) = find_machine_at(live.state, 2i32, 64i32, 0i32) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            live.state.machines.extra_slot[fi] = resource.stack_new(rs_key, 7i64)
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        // 1. Filled Cardboard Box (aux_val != 0 while ctx_ev.meta_id == 0) must NOT wrap or be consumed.
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(cb_raw), amount: 1i64, aux_val: 99u64 })
+        let iev: marrow.EventContext = marrow.event_context_empty()
+        iev.hook_id = 22u16; iev.player_id = pid
+        iev.x = 2i32; iev.y = 64i32; iev.z = 0i32
+        iev.face = world_pool.FACE_NORTH
+        iev.item_hash = cb_raw
+        iev.meta_id = 0u32
+        marrow.sim_set_event_context(sim, iev)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == fac_state
+        let held_filled: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 0u16)
+        assert held_filled.amount == 1i64 && held_filled.aux_val == 99u64
+
+        // Packed ResourceKey with non-zero key_meta_hash and aux_val == 0 must also be rejected.
+        let cb_packed_filled: resource.ResourceKey = resource.key_with_meta(recipe_item_key(MEK_NS, "cardboard_box"), 55u32)
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: cb_packed_filled, amount: 1i64, aux_val: 0u64 })
+        marrow.sim_set_event_context(sim, iev)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == fac_state
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).key.bits == cb_packed_filled.bits
+
+        // Empty held slot with non-zero ev.meta_id must also be rejected on both hooks.
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(cb_raw), amount: 1i64, aux_val: 0u64 })
+        iev.meta_id = 77u32
+        marrow.sim_set_event_context(sim, iev)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == fac_state
+        iev.hook_id = 35u16
+        marrow.sim_set_event_context(sim, iev)
+        on_item_action()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == fac_state
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 1i64
+
+        // 2. on_block_interact Creative via player_vitals (flags == 0): wrap & unwrap without consume/drop,
+        //    AND preserve Infusing Factory extra_slot across wrap/unwrap.
+        let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+        vit.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+        iev.hook_id = 22u16
+        iev.meta_id = 0u32
+        iev.flags = 0u32
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, iev)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == marrow.mod_block_state(cb_def_id)
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 1i64
+        assert marrow.sim_event_cancelled(sim)
+
+        let drops_before: u64 = mgp264_drops_len(sim)
+        iev.flags = MHK_EV_FLAG_SNEAK
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, iev)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == fac_state
+        assert mgp264_drops_len(sim) == drops_before
+        assert marrow.sim_event_cancelled(sim)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(fi2) = find_machine_at(live.state, 2i32, 64i32, 0i32) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            assert live.state.machines.extra_slot[fi2].key.bits == rs_key.bits
+            assert live.state.machines.extra_slot[fi2].amount == 7i64
+            // configurator_dump_machine_inventory also drains extra_slot.
+            let cfg: ConfiguratorState = ConfiguratorState.new()
+            cfg.mode = .Empty
+            cfg.energy = 10_000i64
+            let dumped: Vec<resource.ResourceStack> = configurator_dump_machine_inventory(mut cfg, mut live.state, 0i32, 2i32, 64i32, 0i32)
+            assert dumped.len() == 1u64 && dumped[0u64].key.bits == rs_key.bits && dumped[0u64].amount == 7i64
+            assert resource.stack_is_empty(live.state.machines.extra_slot[fi2])
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        on_shutdown()
+    }
+}
+
+test "gameplay_264_inv_retry_shutdown_refund_and_ghost_set_guard" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let cobble_raw: u64 = content.id_hash(MC_NS, "cobblestone")
+    let pid: u32 = 7u32
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        // 1. With no Mekanism screen open, on_net_c2s must NOT pop another mod's marrow:ghost_set packet.
+        let ch_ghost: u64 = marrow.channel_hash(MEK_JEI_GHOST_SET_CHANNEL)
+        let gpkt: net.GhostSetC2s = net.GhostSetC2s {
+            player_entity_id: 7u64,
+            screen_id: 1u32,
+            screen_rev: 0u32,
+            slot_id: 0u16,
+            item_hash: cobble_raw,
+            count: 1i32,
+            meta_id: 0u32,
+        }
+        let gw: net.BitWriter = net.BitWriter.with_capacity(64u64)
+        assert (try net.encode_ghost_set_c2s(gpkt, mut gw)).is_ok()
+        marrow.sim_push_packet(sim, ch_ghost, pid, net.BitWriter.flush_view(mut gw))
+        assert !on_net_c2s()
+        let probe: [u8; 64] = [0u8; 64]
+        assert marrow.Net.recv(ch_ghost, mut probe) is .Some(_)
+
+        // 2. Failed set_player_slot (player 7 not yet present) stays armed & dirty; snapshot does not wipe it.
+        let h_box: u64 = mhk_load_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            live.state.ui.player_inv_keys[0u64] = cobble_raw
+            live.state.ui.player_inv_amounts[0u64] = 12i64
+            live.state.ui.player_inv_metas[0u64] = 33u32
+            live.state.ui.player_inv_dirty_mask = 1u64
+            live.pending_player_inv_flush = true
+            live.pending_player_inv_pid = pid
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.pending_player_inv_flush
+            assert live.pending_player_inv_pid == pid
+            assert live.state.ui.player_inv_dirty_mask == 1u64
+            // Direct snapshot sync must also skip dirty slot 0.
+            let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid)
+            assert live.state.ui.player_inv_dirty_mask == 1u64
+            assert live.state.ui.player_inv_amounts[0u64] == 12i64
+            assert live.state.ui.player_inv_metas[0u64] == 33u32
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        // 3. Register player 7 at out-of-bounds Y (so drop_item returns ENTITY_NULL) with overflow queued:
+        //    slot 0 (vanilla 9) commits on retry, while overflow stays retained until Y is valid.
+        let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 5000.0f64, z: 0.5f64 })
+        let packed_meta_key: resource.ResourceKey = resource.key_with_meta(recipe_item_key(MEK_NS, "energy_tablet"), 44u32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            live.state.ui.pending_carried_overflow.push(storage.SlotStack.new(packed_meta_key.bits, 1i32, 1i32, 0u32))
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        let drops_0: u64 = mgp264_drops_len(sim)
+        let _: u64 = on_server_tick()
+        let s9: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+        assert s9.key.bits == cobble_raw && s9.amount == 12i64 && s9.aux_val == 33u64
+        assert mgp264_drops_len(sim) == drops_0
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert !value.pending_player_inv_flush
+            assert value.state.ui.player_inv_dirty_mask == 0u64
+            assert value.state.ui.pending_carried_overflow.len() == 1u64
+            mhk_test_put_live(h_box, move value)
+        } else { assert false; return }
+
+        // Move player 7 to valid Y=65 -> overflow retries, drops, and preserves packed meta_id 44.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let i: u64 = 0u64
+            while i < s.players.len() {
+                if s.players[i].id == pid {
+                    s.players[i].pos = marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 }
+                }
+                i += 1u64
+            }
+        })
+        let _: u64 = on_server_tick()
+        assert mgp264_drops_len(sim) == drops_0 + 1u64
+        let dropped_meta: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+            resource.key_meta_hash(s.dropped_items[drops_0].stack.key)
+        })
+        assert dropped_meta == 44u32
+
+        // 4. on_shutdown closes an open screen and refunds carried stack BEFORE dropping the live box.
+        let pev: marrow.EventContext = marrow.event_context_empty()
+        pev.hook_id = 20u16; pev.player_id = pid
+        pev.x = 0i32; pev.y = 64i32; pev.z = 0i32
+        pev.block_hash = content.id_hash(MEK_NS, "enrichment_chamber")
+        marrow.sim_set_event_context(sim, pev)
+        on_block_place()
+        let iev: marrow.EventContext = marrow.event_context_empty()
+        iev.hook_id = 22u16; iev.player_id = pid
+        iev.x = 0i32; iev.y = 64i32; iev.z = 0i32
+        marrow.sim_set_event_context(sim, iev)
+        on_block_interact()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            live.state.ui.active_session.carried = storage.SlotStack.new(cobble_raw, 3i32, 64i32, 55u32)
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        assert marrow.WorldWrite.set_carried(pid, marrow.StackHandle { key: resource.key_from_bits(cobble_raw), amount: 3i64, aux_val: 55u64 })
+
+        on_shutdown()
+        let s10: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 10u16)
+        assert s10.key.bits == cobble_raw && s10.amount == 3i64 && s10.aux_val == 55u64
+        assert marrow.stack_handle_is_empty(mgp264_player_carried(sim, pid))
     }
 }

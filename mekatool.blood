@@ -1249,6 +1249,17 @@ priv fn mt_encode_machine_payload(pool: MekMachinePool, idx: u64, mut w: save.Sa
     save.SaveWriter.put_bytes(mut w, 20u16, in_b.view_of())
     let out_b: Vec<u8> = resource.Inventory.serialize_bin(pool.output_inv[idx])
     save.SaveWriter.put_bytes(mut w, 21u16, out_b.view_of())
+    if idx < pool.extra_slot.len() {
+        let es: resource.ResourceStack = pool.extra_slot[idx]
+        if resource.key_is_valid(es.key)
+            && resource.key_kind_raw(es.key) == 0u8
+            && es.amount > 0i64
+            && es.amount <= DEFAULT_ITEM_STACK_LIMIT
+        {
+            save.SaveWriter.put_u64(mut w, 22u16, es.key.bits)
+            save.SaveWriter.put_i64(mut w, 23u16, es.amount)
+        }
+    }
     save.SaveWriter.end_nested(mut w)
 }
 
@@ -1367,6 +1378,20 @@ priv fn mt_decode_machine_payload(pr: save.SaveReader, mut pool: MekMachinePool,
         if resource.Inventory.deserialize_bin(ob) is .Some(inv) {
             if resource.Inventory.slot_count(inv) == resource.Inventory.slot_count(pool.output_inv[idx]) {
                 pool.output_inv[idx] = move inv
+            }
+        }
+    }
+    if idx < pool.extra_slot.len() {
+        if save.SaveReader.get_optional_u64(pr, 22u16) is .Some(ek) {
+            if save.SaveReader.get_optional_i64(pr, 23u16) is .Some(ea) {
+                let rk: resource.ResourceKey = resource.key_from_bits(ek)
+                if resource.key_is_valid(rk)
+                    && resource.key_kind_raw(rk) == 0u8
+                    && ea > 0i64
+                    && ea <= DEFAULT_ITEM_STACK_LIMIT
+                {
+                    pool.extra_slot[idx] = resource.stack_new(rk, ea)
+                }
             }
         }
     }
@@ -2686,6 +2711,13 @@ pub fn configurator_dump_machine_inventory(
             }
         }
         s += 1u64
+    }
+    if pu < st.machines.extra_slot.len() {
+        let es: resource.ResourceStack = st.machines.extra_slot[pu]
+        if !resource.stack_is_empty(es) {
+            st.machines.extra_slot[pu] = resource.stack_empty()
+            out.push(es)
+        }
     }
     if out.len() > 0u64 {
         cfg.energy -= CONFIGURATOR_CONFIG_COST

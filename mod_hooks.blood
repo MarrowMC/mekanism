@@ -900,8 +900,8 @@ pub struct MekModState {
     pub cardboard_boxes: Vec<MekCardboardEntry>,
     /// Reusable empty dropped-item scratch slice passed to `robit_step_live` during `mek_on_server_tick`.
     pub dropped_scratch: Vec<DroppedItem>,
-    /// Most recent non-zero `tick` on which active Robits were stepped (prevents double-ticking when
-    /// both `on_server_tick` and `on_entity_tick` fire on the same server tick).
+    /// Most recent `tick` on which active Robits were stepped (`std.u64.MAX` before any step;
+    /// prevents double-ticking when both `on_server_tick` and `on_entity_tick` fire on one tick).
     pub last_robit_tick: u64,
     /// Equipped `MekaSuitRig` for the local player.
     pub player_suit: MekaSuitRig,
@@ -1756,7 +1756,7 @@ pub fn MekModState.new() -> MekModState {
         standalone_tanks: Vec.new<MekStandaloneTank>(),
         cardboard_boxes: Vec.new<MekCardboardEntry>(),
         dropped_scratch: Vec.new<DroppedItem>(),
-        last_robit_tick: 0u64,
+        last_robit_tick: std.u64.MAX,
         player_suit: MekaSuitRig.empty(),
         player_tool: MekaToolState.new(),
         player_configurator: ConfiguratorState.new(),
@@ -9062,7 +9062,7 @@ pub fn mek_dock_robit(mut st: MekModState, robit_idx: u64, dim: i32, x: i32, y: 
 /// Steps all active Robits (`robit_step_live` + `robit_step_furnace`) with explicit `owner_pos`
 /// and nearby `dropped` item slices.
 pub fn mek_step_robits(mut st: MekModState, owner_pos: RobitPos, mut dropped: [DroppedItem]) {
-    if st.tick != 0u64 && st.last_robit_tick == st.tick {
+    if st.last_robit_tick == st.tick {
         return
     }
     mmh_ensure_robit_aux(mut st, 0i32)
@@ -9083,9 +9083,7 @@ pub fn mek_step_robits(mut st: MekModState, owner_pos: RobitPos, mut dropped: [D
         }
         ri += 1u64
     }
-    if st.tick != 0u64 {
-        st.last_robit_tick = st.tick
-    }
+    st.last_robit_tick = st.tick
 }
 
 /// Steps `st.player_suit` via `step_mekasuit_rig`, caching `st.last_suit_result` and enabling

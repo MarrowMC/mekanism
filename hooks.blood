@@ -3715,6 +3715,10 @@ pub fn mek_sync_player_inv_snapshot(mut st: MekModState, player_id: u32) -> u32 
     let changed: u32 = 0u32
     let i: u64 = 0u64
     while i < MHK_PLAYER_INV_SLOTS {
+        if (st.ui.player_inv_dirty_mask & (1u64 << i)) != 0u64 {
+            i += 1u64
+            continue
+        }
         let inv_slot: u16 = mhk_ui_inv_to_player_slot(i)
         let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, inv_slot)
         let ss: storage.SlotStack = mhk_stack_handle_to_slot(sh)
@@ -3736,7 +3740,6 @@ pub fn mek_sync_player_inv_snapshot(mut st: MekModState, player_id: u32) -> u32 
             st.ui.player_inv_metas[i] = nm
             changed += 1u32
         }
-        st.ui.player_inv_dirty_mask = st.ui.player_inv_dirty_mask & (std.u64.MAX ^ (1u64 << i))
         if base_opt is .Some(base) {
             let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, base + i.to_u16(), ss)
         }
@@ -3745,13 +3748,12 @@ pub fn mek_sync_player_inv_snapshot(mut st: MekModState, player_id: u32) -> u32 
     changed
 }
 
-/// Writes only changed Mekanism player inventory slots (from `st.ui.active_session` when open,
-/// else `st.ui.player_inv_keys` / `player_inv_amounts` / `player_inv_metas` filtered by
-/// `player_inv_dirty_mask`) and the active cursor stack back to the host via
-/// `marrow.WorldWrite.set_player_slot` and `set_carried`, preserving `meta_id`. Returns the
-/// number of accepted `set_player_slot` writes (`0..=36`).
-pub fn mek_apply_player_slot_write(mut st: MekModState, player_id: u32) -> u32 needs { marrow.WorldWrite } {
+priv fn mhk_apply_player_slot_write_ex(
+    mut st: MekModState,
+    player_id: u32,
+) -> (u32, bool) needs { marrow.WorldWrite } {
     let written: u32 = 0u32
+    let carried_ok: bool = false
     if mhk_active_player_inv_base(st.ui) is .Some(base) {
         let i: u64 = 0u64
         while i < MHK_PLAYER_INV_SLOTS {
@@ -3782,7 +3784,7 @@ pub fn mek_apply_player_slot_write(mut st: MekModState, player_id: u32) -> u32 n
         }
         let carried_ss: storage.SlotStack = st.ui.active_session.carried
         let carried_sh: marrow.StackHandle = mhk_slot_stack_to_handle(mut st, carried_ss)
-        let _: bool = marrow.WorldWrite.set_carried(player_id, carried_sh)
+        carried_ok = marrow.WorldWrite.set_carried(player_id, carried_sh)
     } else {
         let i: u64 = 0u64
         while i < MHK_PLAYER_INV_SLOTS {
@@ -3799,8 +3801,23 @@ pub fn mek_apply_player_slot_write(mut st: MekModState, player_id: u32) -> u32 n
             }
             i += 1u64
         }
-        let _: bool = marrow.WorldWrite.set_carried(player_id, marrow.stack_handle_empty())
+        // Clear cursor once all dirty slots committed, or on partial commit (written > 0) so
+        // vanilla cannot drop the full cursor on disconnect and dupe already-written slots;
+        // any remaining failed slots stay pinned in player_inv_dirty_mask for retry.
+        if st.ui.player_inv_dirty_mask == 0u64 || written > 0u32 {
+            carried_ok = marrow.WorldWrite.set_carried(player_id, marrow.stack_handle_empty())
+        }
     }
+    (written, carried_ok)
+}
+
+/// Writes only changed Mekanism player inventory slots (from `st.ui.active_session` when open,
+/// else `st.ui.player_inv_keys` / `player_inv_amounts` / `player_inv_metas` filtered by
+/// `player_inv_dirty_mask`) and the active cursor stack back to the host via
+/// `marrow.WorldWrite.set_player_slot` and `set_carried`, preserving `meta_id`. Returns the
+/// number of accepted `set_player_slot` writes (`0..=36`).
+pub fn mek_apply_player_slot_write(mut st: MekModState, player_id: u32) -> u32 needs { marrow.WorldWrite } {
+    let (written, _): (u32, bool) = mhk_apply_player_slot_write_ex(mut st, player_id)
     written
 }
 
@@ -3818,7 +3835,11 @@ pub fn MekLiveState.apply_slot_click(
     if res is .Some(cr) {
         if cr.changed {
             mhk_flush_active_machine_slots(mut live.state)
-            let _: u32 = mek_apply_player_slot_write(mut live.state, player_id)
+            let (_, carried_ok): (u32, bool) = mhk_apply_player_slot_write_ex(mut live.state, player_id)
+            if live.state.ui.player_inv_dirty_mask != 0u64 || !carried_ok {
+                live.pending_player_inv_flush = true
+                live.pending_player_inv_pid = player_id
+            }
             live.dirty = true
         }
     }
@@ -6653,28 +6674,29 @@ pub fn MekLiveState.net_c2s(mut live: MekLiveState) -> u32 needs { marrow.Net } 
             }
         }
     }
-    let ch_ghost: u64 = marrow.channel_hash(MEK_JEI_GHOST_SET_CHANNEL)
-    loop {
-        match marrow.Net.recv(ch_ghost, mut buf) {
-            .None => break,
-            .Some((sender_id, n)) => {
-                let nu: u64 = n.to_u64()
-                if nu > 0u64 && nu <= MHK_JEI_MAX_PKT_BYTES
-                    && live.state.active_screen != .None
-                    && mhk_sender_matches_active(live.state, sender_id)
-                {
-                    let r: net.BitReader = net.BitReader.new(buf[0u64..nu])
-                    let dec: Result<net.GhostSetC2s, net.NetError> = try net.decode_ghost_set_c2s(mut r)
-                    if dec is .Ok(pkt) && net.BitReader.is_eof(r) {
-                        if pkt.player_entity_id == sender_id.to_u64() && mhk_apply_ghost_set(mut live, pkt) {
-                            applied += 1u32
-                            live.net_c2s_applied = live.net_c2s_applied + 1u64
-                            live.last_jei_ghost_sets += 1u32
-                            live.dirty = true
+    if live.state.active_screen != .None {
+        let ch_ghost: u64 = marrow.channel_hash(MEK_JEI_GHOST_SET_CHANNEL)
+        loop {
+            match marrow.Net.recv(ch_ghost, mut buf) {
+                .None => break,
+                .Some((sender_id, n)) => {
+                    let nu: u64 = n.to_u64()
+                    if nu > 0u64 && nu <= MHK_JEI_MAX_PKT_BYTES
+                        && mhk_sender_matches_active(live.state, sender_id)
+                    {
+                        let r: net.BitReader = net.BitReader.new(buf[0u64..nu])
+                        let dec: Result<net.GhostSetC2s, net.NetError> = try net.decode_ghost_set_c2s(mut r)
+                        if dec is .Ok(pkt) && net.BitReader.is_eof(r) {
+                            if pkt.player_entity_id == sender_id.to_u64() && mhk_apply_ghost_set(mut live, pkt) {
+                                applied += 1u32
+                                live.net_c2s_applied = live.net_c2s_applied + 1u64
+                                live.last_jei_ghost_sets += 1u32
+                                live.dirty = true
+                            }
                         }
                     }
-                }
-            },
+                },
+            }
         }
     }
     applied
@@ -7201,11 +7223,18 @@ priv fn mhk_drop_pending_carried_overflow(mut st: MekModState, pid: u32) needs {
                 }
                 mhk_port_to_res_key(ss.item_hash, ss.meta_id)
             } else {
-                let (wire_bits, _): (u64, u32) = mhk_canonical_item_hash_for(mut st, ss.item_hash, 0u32)
-                resource.key_from_bits(wire_bits)
+                let (wire_bits, eff_meta): (u64, u32) = mhk_canonical_item_hash_for(mut st, ss.item_hash, 0u32)
+                if eff_meta != 0u32 {
+                    mhk_port_to_res_key(wire_bits, eff_meta)
+                } else {
+                    resource.key_from_bits(wire_bits)
+                }
             }
             if rk.bits != 0u64 {
-                let _: ai.EntityId = marrow.WorldWrite.drop_item(pdim, ppos, resource.stack_new(rk, ss.count.to_i64()))
+                let eid: ai.EntityId = marrow.WorldWrite.drop_item(pdim, ppos, resource.stack_new(rk, ss.count.to_i64()))
+                if ai.EntityId.is_null(eid) {
+                    st.ui.pending_carried_overflow.push(ss)
+                }
             }
         }
         i += 1u64
@@ -7213,7 +7242,8 @@ priv fn mhk_drop_pending_carried_overflow(mut st: MekModState, pid: u32) needs {
 }
 
 priv fn mhk_flush_pending_player_inv(mut live: MekLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
-    if !live.pending_player_inv_flush && live.state.ui.pending_carried_overflow.len() == 0u64 {
+    let need_write: bool = live.pending_player_inv_flush || live.state.ui.player_inv_dirty_mask != 0u64
+    if !need_write && live.state.ui.pending_carried_overflow.len() == 0u64 {
         return
     }
     let pid: u32 = if live.pending_player_inv_pid != 0u32 {
@@ -7221,13 +7251,19 @@ priv fn mhk_flush_pending_player_inv(mut live: MekLiveState) needs { marrow.Worl
     } else {
         mhk_active_player_id_u32(live)
     }
-    let do_write: bool = live.pending_player_inv_flush
-    live.pending_player_inv_flush = false
-    live.pending_player_inv_pid = 0u32
-    if do_write {
-        let _: u32 = mek_apply_player_slot_write(mut live.state, pid)
+    let carried_ok: bool = true
+    if need_write {
+        let (_, cok): (u32, bool) = mhk_apply_player_slot_write_ex(mut live.state, pid)
+        carried_ok = cok
     }
     mhk_drop_pending_carried_overflow(mut live.state, pid)
+    if live.state.ui.player_inv_dirty_mask != 0u64 || !carried_ok {
+        live.pending_player_inv_flush = true
+        live.pending_player_inv_pid = pid
+    } else {
+        live.pending_player_inv_flush = false
+        live.pending_player_inv_pid = if live.state.ui.pending_carried_overflow.len() > 0u64 { pid } else { 0u32 }
+    }
 }
 
 priv fn mhk_find_robit_at(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
@@ -8686,23 +8722,48 @@ priv fn mhk_restore_cardboard_block_state(
     }
 }
 
-priv fn mhk_consume_held_cardboard_box(player_id: u32, hand: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
-    let slot: u16 = if hand == 1u8 {
+priv fn mhk_is_player_creative(flags: u32, player_id: u32) -> bool needs { marrow.WorldRead } {
+    if (flags & MHK_EV_FLAG_CREATIVE) != 0u32 {
+        return true
+    }
+    match marrow.WorldRead.player_vitals(player_id) {
+        .Some(v) => v.game_mode == marrow.GAME_MODE_CREATIVE,
+        .None => false,
+    }
+}
+
+priv fn mhk_held_slot_index(player_id: u32, hand: u8) -> u16 needs { marrow.WorldRead } {
+    if hand == 1u8 {
         40u16
     } else {
         marrow.WorldRead.player_selected_slot(player_id.to_u64()).to_u16()
     }
-    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+}
+
+// Returns 0 when `sh` is not a cardboard box, 1 when empty (meta == 0), 2 when filled (meta != 0).
+priv fn mhk_held_cardboard_box_kind(sh: marrow.StackHandle) -> u8 {
     if marrow.stack_handle_is_empty(sh) || sh.amount <= 0i64 {
-        return
+        return 0u8
     }
     let cb_raw: u64 = content.id_hash(MEK_NS, "cardboard_box")
     let cb_key: u64 = recipe_item_key(MEK_NS, "cardboard_box").bits
-    let matches_cb: bool = sh.key.bits == cb_raw
-        || sh.key.bits == cb_key
+    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if sh.key.bits == cb_raw {
+        return if aux_meta == 0u32 { 1u8 } else { 2u8 }
+    }
+    if sh.key.bits == cb_key
         || (resource.key_kind_raw(sh.key) == 0u8
             && resource.key_id(sh.key) == content.canonical_fold_id28(cb_raw))
-    if !matches_cb {
+    {
+        return if aux_meta == 0u32 && resource.key_meta_hash(sh.key) == 0u32 { 1u8 } else { 2u8 }
+    }
+    0u8
+}
+
+priv fn mhk_consume_held_cardboard_box(player_id: u32, hand: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot: u16 = mhk_held_slot_index(player_id, hand)
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    if mhk_held_cardboard_box_kind(sh) != 1u8 {
         return
     }
     let next: marrow.StackHandle = if sh.amount > 1i64 {
@@ -8723,6 +8784,10 @@ priv fn mhk_wrap_cardboard_box_world(
     hand: u8,
     is_creative: bool,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let held_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, mhk_held_slot_index(player_id, hand))
+    if mhk_held_cardboard_box_kind(held_sh) == 2u8 {
+        return false
+    }
     let pre_state: u32 = marrow.WorldRead.get_block(dim, x, y, z)
     if !mek_wrap_cardboard_box(mut live.state, dim, x, y, z) {
         return false
@@ -9037,10 +9102,19 @@ priv fn mhk_close_active_screen_client(mut live: MekLiveState) needs { marrow.Ui
 priv fn mhk_close_active_screen(mut live: MekLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
     let had_carried: bool = mhk_has_pending_carried(live)
     close_screen(mut live.state)
-    if had_carried || live.state.ui.pending_carried_overflow.len() > 0u64 {
+    if had_carried
+        || live.state.ui.player_inv_dirty_mask != 0u64
+        || live.state.ui.pending_carried_overflow.len() > 0u64
+    {
         let pid: u32 = mhk_active_player_id_u32(live)
-        let _: u32 = mek_apply_player_slot_write(mut live.state, pid)
+        let (_, carried_ok): (u32, bool) = mhk_apply_player_slot_write_ex(mut live.state, pid)
         mhk_drop_pending_carried_overflow(mut live.state, pid)
+        if live.state.ui.player_inv_dirty_mask != 0u64 || !carried_ok {
+            live.pending_player_inv_flush = true
+            live.pending_player_inv_pid = pid
+        } else if live.state.ui.pending_carried_overflow.len() > 0u64 {
+            live.pending_player_inv_pid = pid
+        }
     }
     live.pending_gui_actions.clear()
     live.gui_sdk.variant_override = .Auto
@@ -9765,6 +9839,26 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Data } {
 }
 
 priv fn mhk_on_shutdown_body(mut live: MekLiveState) -> (u32, bool) needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if live.state.active_screen != .None || live.state.ui.has_active_session {
+        let had_carried: bool = mhk_has_pending_carried(live)
+        close_screen(mut live.state)
+        if had_carried
+            || live.state.ui.player_inv_dirty_mask != 0u64
+            || live.state.ui.pending_carried_overflow.len() > 0u64
+        {
+            live.pending_player_inv_flush = true
+            if live.pending_player_inv_pid == 0u32 {
+                live.pending_player_inv_pid = mhk_active_player_id_u32(live)
+            }
+        }
+        live.pending_gui_actions.clear()
+        live.gui_sdk.variant_override = .Auto
+        live.gui_sdk.module_tweaker_mode = false
+        live.gui_sdk.text_input_focused = false
+        live.last_gui_handle = world_pool.WORLD_HANDLE_INVALID
+        live.pending_host_open_screen = false
+        live.pending_host_close_screen = false
+    }
     mhk_flush_pending_player_inv(mut live)
     let reclaimed: bool = mhk_reclaim_all_ports_in_place(mut live)
     let saved: bool = false
@@ -10044,7 +10138,7 @@ priv fn mhk_on_hud_2d_body(mut live: MekLiveState) needs { marrow.Core, marrow.U
         return
     }
     if live.state.active_screen != .None {
-        if !live.pending_player_inv_flush {
+        if !live.pending_player_inv_flush && live.state.ui.player_inv_dirty_mask == 0u64 {
             let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid_u32)
         }
         mmh_refresh_open_session_machine_slots(mut live.state)
@@ -10516,7 +10610,7 @@ priv fn mhk_on_block_interact_body(mut live: MekLiveState, ctx_ev: marrow.EventC
     } else {
         mhk_active_player_id_u32(live)
     }
-    let is_creative: bool = use_live && (ctx_ev.flags & MHK_EV_FLAG_CREATIVE) != 0u32
+    let is_creative: bool = use_live && mhk_is_player_creative(ctx_ev.flags, host_pid)
     let hand: u8 = if use_live { ctx_ev.hand } else { 0u8 }
     if use_live && ev.held == .CardboardBox && ev.sneaking && ctx_ev.meta_id != 0u32
         && find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_none()
@@ -10585,7 +10679,9 @@ priv fn mhk_on_block_interact_body(mut live: MekLiveState, ctx_ev: marrow.EventC
     } else if can_use_tool_here && ev.held == .CardboardBox
         && find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_some()
     {
-        let ok: bool = mhk_wrap_cardboard_box_world(mut live, ev.dim, ev.x, ev.y, ev.z, host_pid, hand, is_creative)
+        let ev_meta: u32 = if use_live { ctx_ev.meta_id } else { 0u32 }
+        let ok: bool = ev_meta == 0u32
+            && mhk_wrap_cardboard_box_world(mut live, ev.dim, ev.x, ev.y, ev.z, host_pid, hand, is_creative)
         if use_live && ok {
             marrow.Core.cancel_event()
         }
@@ -10613,7 +10709,9 @@ priv fn mhk_on_block_interact_body(mut live: MekLiveState, ctx_ev: marrow.EventC
             live.gui_sdk.text_input_focused = false
             live.pending_host_open_screen = false
             live.pending_host_close_screen = false
-            let _: u32 = mek_sync_player_inv_snapshot(mut live.state, host_pid)
+            if !live.pending_player_inv_flush && live.state.ui.player_inv_dirty_mask == 0u64 {
+                let _: u32 = mek_sync_player_inv_snapshot(mut live.state, host_pid)
+            }
             let _: Option<MekGuiSdkVariant> = mhk_sync_gui_variant(mut live)
         }
         let _: bool = marrow.WorldWrite.open_screen(host_pid, screen_id, ev.dim, ev.x, ev.y, ev.z)
@@ -11088,7 +11186,7 @@ priv fn mhk_on_item_action_body(mut live: MekLiveState, ev: marrow.EventContext)
             mutated = true
         }
     } else if h == content.id_hash(MEK_NS, "cardboard_box") {
-        let is_creative: bool = (ev.flags & MHK_EV_FLAG_CREATIVE) != 0u32
+        let is_creative: bool = mhk_is_player_creative(ev.flags, pid_u32)
         if find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z) is .Some((.CardboardBox, _)) && sneaking {
             if mhk_unwrap_cardboard_box_world(mut live, ev.dim, ev.x, ev.y, ev.z, is_creative) {
                 let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
@@ -11108,7 +11206,7 @@ priv fn mhk_on_item_action_body(mut live: MekLiveState, ev: marrow.EventContext)
                 let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
                 mutated = true
             }
-        } else if find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_some() {
+        } else if ev.meta_id == 0u32 && find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_some() {
             let wpos: world_pool.DimPos = world_pool.DimPos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
             let _: bool = mhk_drain_block_ports(mut live, wpos, true)
             if mhk_wrap_cardboard_box_world(mut live, ev.dim, ev.x, ev.y, ev.z, pid_u32, ev.hand, is_creative) {
