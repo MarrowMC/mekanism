@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "C": "#c:circuits/ultimate",
+    "I": "#c:ingots/refined_obsidian",
+    "T": "mekanism:basic_chemical_tank",
+    "X": "mekanism:steel_casing"
+  },
+  "pattern": [
+    "ITI",
+    "CXC",
+    "ITI"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:chemical_dissolution_chamber"
+  }
+}

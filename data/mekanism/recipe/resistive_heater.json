@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "E": "mekanism:energy_tablet",
+    "I": "#c:ingots/tin",
+    "R": "#c:dusts/redstone",
+    "X": "mekanism:steel_casing"
+  },
+  "pattern": [
+    "IRI",
+    "RXR",
+    "IEI"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:resistive_heater"
+  }
+}

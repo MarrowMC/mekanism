@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "A": "#mekanism:alloys/reinforced",
+    "O": "#c:ingots/osmium",
+    "P": "mekanism:advanced_chemical_tank"
+  },
+  "pattern": [
+    "AOA",
+    "OPO",
+    "AOA"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:elite_chemical_tank"
+  }
+}

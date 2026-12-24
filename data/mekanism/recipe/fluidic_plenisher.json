@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "C": "#c:circuits/basic",
+    "I": "#c:ingots/tin",
+    "P": "mekanism:electric_pump"
+  },
+  "pattern": [
+    "III",
+    "CPC",
+    "III"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:fluidic_plenisher"
+  }
+}

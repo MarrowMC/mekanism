@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "C": "#c:circuits/basic",
+    "I": "#c:ingots/tin",
+    "S": "#c:ingots/steel",
+    "T": "mekanism:basic_chemical_tank"
+  },
+  "pattern": [
+    "SCS",
+    "ITI",
+    " I "
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:jetpack"
+  }
+}

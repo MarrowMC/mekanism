@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "#": "#c:gems/diamond",
+    "A": "#mekanism:alloys/reinforced",
+    "E": "mekanism:energy_tablet",
+    "X": "mekanism:steel_casing"
+  },
+  "pattern": [
+    "AE ",
+    "AX#",
+    "AE "
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:laser"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "#": "#c:gems/diamond",
+    "E": "mekanism:basic_energy_cube",
+    "S": "#c:ingots/steel"
+  },
+  "pattern": [
+    "SSS",
+    "SE#",
+    "SSS"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:laser_amplifier"
+  }
+}

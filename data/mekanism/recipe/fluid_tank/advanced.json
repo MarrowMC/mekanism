@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "A": "#mekanism:alloys/infused",
+    "I": "#c:ingots/iron",
+    "P": "mekanism:basic_fluid_tank"
+  },
+  "pattern": [
+    "AIA",
+    "IPI",
+    "AIA"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:advanced_fluid_tank"
+  }
+}

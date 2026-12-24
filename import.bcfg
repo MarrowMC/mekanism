@@ -13,6 +13,13 @@
 # `importer.UpstreamKind.Mekanism` (`packages/agent/importer/bcfg_policy_tests.blood`);
 # third-party compat namespaces (`create`, `emi`, `framedblocks`, `neoforge`, `projecte`,
 # `per-viam-invenire`) are excluded by the allowlist, and `data/minecraft/` is scoped to tags only.
+# Repo-owned overrides (repack `mekanism-assets-*.zip` with repo `assets/` and `data/` overlaid on release):
+#   - 27 blockstates (22 transmitters + 5 energy cubes) are excluded below so upstream static models
+#     never shadow `assets/mekanism/blockstates/*.json` (`mekanism:block/nothing`), avoiding z-fighting
+#     with `render_live.blood` while keeping `models/` and `items/` intact for item icons.
+#   - 86 `mekanism:mek_data` recipes are converted to `minecraft:crafting_shaped` under `data/<ns>/recipe/`
+#     (overriding `marrow_recipe/` during `marrow fuse`); `data/mekanism/advancement/root.json` overrides
+#     the upstream root advancement.
 mod_id = mekanism
 display_name = Mekanism
 license = MIT
@@ -22,7 +29,7 @@ upstream_mc = 26.4
 authors = Copyright (c) 2017-2025 Aidan C. Brady
 allowed_asset_ns = mekanism, mekanismgenerators, mekanismtools, mekanismadditions
 allowed_data_ns = mekanism, mekanismgenerators, mekanismtools, mekanismadditions, c, minecraft
-denied_prefixes = shaders/core/, banner.png, icon.png, pride_icon.png, *logo*.png, computer_help, pe_custom_conversions, docs/, buildSrc/, data/minecraft/, !data/minecraft/tags/
+denied_prefixes = shaders/core/, banner.png, icon.png, pride_icon.png, *logo*.png, computer_help, pe_custom_conversions, docs/, buildSrc/, data/minecraft/, !data/minecraft/tags/, assets/mekanism/blockstates/*_universal_cable.json, assets/mekanism/blockstates/*_mechanical_pipe.json, assets/mekanism/blockstates/*_pressurized_tube.json, assets/mekanism/blockstates/*_logistical_transporter.json, assets/mekanism/blockstates/*_thermodynamic_conductor.json, assets/mekanism/blockstates/restrictive_transporter.json, assets/mekanism/blockstates/diversion_transporter.json, assets/mekanism/blockstates/*_energy_cube.json
 denied_exts = .java
 include_c_tags = true
 normalize_recipes_26 = true

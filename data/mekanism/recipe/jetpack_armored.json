@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "#": "#c:dusts/diamond",
+    "I": "#c:ingots/bronze",
+    "P": "mekanism:jetpack",
+    "S": "#c:storage_blocks/steel"
+  },
+  "pattern": [
+    "# #",
+    "ISI",
+    " P "
+  ],
+  "result": {
+    "count": 1,
+    "id": "mekanism:jetpack_armored"
+  }
+}
