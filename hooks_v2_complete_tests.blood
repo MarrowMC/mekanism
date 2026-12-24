@@ -299,8 +299,9 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
 
     let seed: u64 = 0x6D61_7272_6F77u64
     mhvt_set_seed(sim, seed)
-    mhvt_register_block_def(sim, "minecraft", "stone", MHVT_STONE_ID)
-    mhvt_register_block_def(sim, "minecraft", "deepslate", MHVT_DEEP_ID)
+    let no_boxes: [f32; 0] = []
+    marrow.sim_register_block_state(sim, MHVT_STONE_ID, "minecraft:stone", true, 0u32, 1.5f32, no_boxes)
+    marrow.sim_register_block_state(sim, MHVT_DEEP_ID, "minecraft:deepslate[axis=y]", true, 0u32, 3.0f32, no_boxes)
     mhvt_register_block_def(sim, MEK_NS, "block_salt", MHVT_SALT_ID)
 
     // Pick a deterministic vein block in chunk (3, -2) to verify on_chunk_gen uses (ev.dim, ev.cx, ev.cz).
@@ -627,6 +628,10 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
         assert mhvt_surface_count(sim) > 0u64
 
         // 10. on_combat_damage: Physical (MekaSuit), Fall (FreeRunners), Radiation (Hazmat)
+        let dmg_ci: marrow.CombatEventInfo = marrow.combat_event_info_empty()
+        dmg_ci.target_id = (1u64 << 32u64) | 1u64
+        dmg_ci.damage_in = 12.0f32
+        marrow.sim_set_combat_info(sim, dmg_ci)
         let dmg_ev: marrow.EventContext = marrow.event_context_empty()
         dmg_ev.hook_id = 34u16
         dmg_ev.player_id = 1u32
@@ -902,8 +907,13 @@ test "mek_v2_gui_actions_mcp1_tanks_and_ghost_set_coverage" {
             suit_before = MekSuitState.total_energy(MekaSuitRig.to_suit_state(live.state.player_suit))
             let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
         }
+        let dci: marrow.CombatEventInfo = marrow.combat_event_info_empty()
+        dci.target_id = (1u64 << 32u64) | 1u64
+        dci.damage_in = 12.0f32
+        marrow.sim_set_combat_info(sim, dci)
         let dev: marrow.EventContext = marrow.event_context_empty()
         dev.hook_id = 34u16
+        dev.player_id = 1u32
         dev.damage = 12.0f32
         mhvt_set_event(sim, dev)
         on_combat_damage()
@@ -1234,7 +1244,8 @@ test "mek_f5_net_c2s_recipe_transfer_guard_and_passive_lava_heat" {
     defer marrow.sim_close(move sim)
     let pid: u32 = 1u32
     let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
-    marrow.sim_register_def(sim, content.TBL_BLOCK.to_u8(), content.id_hash("minecraft", "lava"), 500u32)
+    let no_boxes: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 500u32, "minecraft:lava[level=0]", true, marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_FLUID_SOURCE, 100.0f32, no_boxes)
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
     marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
 

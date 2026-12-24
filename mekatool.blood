@@ -1490,6 +1490,19 @@ priv fn mt_spec_block_kind(spec: MekBlockSpec) -> MekBlockKind {
     }
 }
 
+/// Reads the wrapped canonical `"ns:path"` block ID stored in a `CardboardBox` `MTLV` snapshot
+/// without mutating world state, returning `.None` if the snapshot is malformed or empty.
+pub fn cardboard_peek_block_id(mtlv_bytes: [u8]) -> Option<str> {
+    let .Some(r) = save.SaveReader.open(mtlv_bytes) else {
+        return .None
+    }
+    if save.SaveReader.schema_ver(r) != CARDBOARD_MTLV_SCHEMA_VER {
+        return .None
+    }
+    let block_id: str = (save.SaveReader.get_optional_str(r, CB_TAG_BLOCK_ID) ?? "").clone()
+    if block_id.len() == 0u64 { .None } else { .Some(move block_id) }
+}
+
 /// Restores a block from `mtlv_bytes` (produced by `cardboard_capture_tile_mtlv`, `cardboard_wrap`,
 /// or `Configurator` wrench) onto `(dim, x, y, z)`. If a `CardboardBox` currently occupies that
 /// position it is removed first; returns `false` if occupied by another block or snapshot invalid.

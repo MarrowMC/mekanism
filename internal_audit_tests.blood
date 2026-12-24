@@ -1618,8 +1618,9 @@ test "miat_chunk_gen_canonical_hash_and_resolved_ore_ids" {
         assert marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z) == 999u32
     }
 
-    // With canonical_hash only (find_def_id returns None for minecraft:granite/stone), granite is
-    // replaced with the resolved Data ore ID (777u32) instead of hardcoded BLK_ID_*.
+    // Data.canonical_hash indexes MCNT mod blocks only on 26.4.1 and must NOT classify vanilla
+    // host blocks; once registered via WorldRead block-state registry, granite is replaced with
+    // the resolved Data ore ID (777u32) tagged with mod_block_state.
     provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z, 102u32)
         marrow.WorldWrite.set_block(0i32, vt.x + 1i32, vt.y, vt.z, 101u32)
@@ -1628,6 +1629,14 @@ test "miat_chunk_gen_canonical_hash_and_resolved_ore_ids" {
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y - 1i32, vt.z, 101u32)
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z + 1i32, 101u32)
         marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z - 1i32, 101u32)
+        provide { marrow.Data = MiatCanonOnlyData(101u32, 102u32, 104u32, 888u32, 777u32, want_hash) } {
+            assert on_chunk_gen() == 0u32
+        }
+        assert marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z) == 102u32
+        let no_boxes: [f32; 0] = []
+        marrow.sim_register_block_state(sim, 101u32, "minecraft:stone", true, 0u32, 1.5f32, no_boxes)
+        marrow.sim_register_block_state(sim, 102u32, "minecraft:granite", true, 0u32, 1.5f32, no_boxes)
+        marrow.sim_register_block_state(sim, 104u32, "minecraft:sand", true, 0u32, 0.5f32, no_boxes)
         provide { marrow.Data = MiatCanonOnlyData(101u32, 102u32, 104u32, 888u32, 777u32, want_hash) } {
             assert on_chunk_gen() >= 1u32
         }

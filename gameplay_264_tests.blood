@@ -1,0 +1,591 @@
+namespace mekanism
+
+// Targeted regression tests for Minecraft 26.4.1 gameplay, GUI slot alignment,
+// carried-item refund, Configurator/CardboardBox world sync, WorldRead ore-gen,
+// Robit single-ticking, MekaSuit victim filtering, KEY_E dismissal, and MRC2 init.
+//
+// All private items use the `mgp264_` prefix to avoid collisions in `namespace mekanism`.
+
+priv fn mgp264_click_slot_screen(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    scr: MekScreenRef,
+    widget_id: str,
+    mut st: MekModState,
+    mut sdk: MekGuiSdkState,
+) -> MekGuiSdkAction {
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, widget_id, .PickupAll)
+    provide { marrow.SimHost(sim) } {
+        mek_gui_sdk_render_screen(scr, mut st, mut sdk)
+    }
+}
+
+priv fn mgp264_click_slot_variant(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    v: MekGuiSdkVariant,
+    widget_id: str,
+    mut st: MekModState,
+    mut sdk: MekGuiSdkState,
+) -> MekGuiSdkAction {
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, widget_id, .PickupAll)
+    provide { marrow.SimHost(sim) } {
+        mek_gui_sdk_render_variant(v, mut st, mut sdk)
+    }
+}
+
+priv fn mgp264_set_viewport(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, w: i32, h: i32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = w
+        s.viewport_h = h
+    })
+}
+
+priv fn mgp264_item_draw_for(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    id: str,
+) -> (u64, u32) {
+    let want: str = id.clone()
+    std.sync.Shared.with_mutex<marrow.SimState, (u64, u32)>(sim, |mut s: marrow.SimState| -> (u64, u32) {
+        let i: u64 = 0u64
+        while i < s.item_draws.len() {
+            if s.item_draws[i].id == want {
+                return (s.item_draws[i].stack.key, s.item_draws[i].stack.count)
+            }
+            i += 1u64
+        }
+        (0u64, 0u32)
+    })
+}
+
+priv fn mgp264_player_carried(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+) -> marrow.StackHandle {
+    std.sync.Shared.with_mutex<marrow.SimState, marrow.StackHandle>(sim, |mut s: marrow.SimState| -> marrow.StackHandle {
+        let i: u64 = 0u64
+        while i < s.players.len() {
+            if s.players[i].id == pid {
+                return s.players[i].cursor
+            }
+            i += 1u64
+        }
+        marrow.stack_handle_empty()
+    })
+}
+
+priv fn mgp264_drops_len(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.dropped_items.len()
+    })
+}
+
+test "gameplay_264_slot_index_alignment_and_infusing_factory" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mgp264_set_viewport(sim, 800i32, 480i32)
+
+    let st: MekModState = MekModState.new()
+    let sdk: MekGuiSdkState = MekGuiSdkState.new()
+
+    // ElectricMachine: 0=in, 1=out, 2=power.
+    let em_in = mgp264_click_slot_screen(sim, .Core(.ElectricMachine), "mgs.mach.in", mut st, mut sdk)
+    let em_out = mgp264_click_slot_screen(sim, .Core(.ElectricMachine), "mgs.mach.out", mut st, mut sdk)
+    let em_pwr = mgp264_click_slot_screen(sim, .Core(.ElectricMachine), "mgs.mach.power", mut st, mut sdk)
+    assert em_in.kind == .SlotClick && em_in.slot_index == 0u16
+    assert em_out.kind == .SlotClick && em_out.slot_index == 1u16
+    assert em_pwr.kind == .SlotClick && em_pwr.slot_index == 2u16
+
+    // MetallurgicInfuser: 0=extra, 1=in, 2=out, 3=power.
+    let mi_ex = mgp264_click_slot_screen(sim, .Core(.MetallurgicInfuser), "mgs.mach.extra", mut st, mut sdk)
+    let mi_in = mgp264_click_slot_screen(sim, .Core(.MetallurgicInfuser), "mgs.mach.in", mut st, mut sdk)
+    let mi_out = mgp264_click_slot_screen(sim, .Core(.MetallurgicInfuser), "mgs.mach.out", mut st, mut sdk)
+    let mi_pwr = mgp264_click_slot_screen(sim, .Core(.MetallurgicInfuser), "mgs.mach.power", mut st, mut sdk)
+    assert mi_ex.slot_index == 0u16 && mi_in.slot_index == 1u16 && mi_out.slot_index == 2u16 && mi_pwr.slot_index == 3u16
+
+    // ElectrolyticSeparator: 0=in, 1=out_l, 2=out_r, 3=power.
+    let es_in = mgp264_click_slot_screen(sim, .Core(.ElectrolyticSeparator), "mgs.sep.in", mut st, mut sdk)
+    let es_ol = mgp264_click_slot_screen(sim, .Core(.ElectrolyticSeparator), "mgs.sep.out_l", mut st, mut sdk)
+    let es_or = mgp264_click_slot_screen(sim, .Core(.ElectrolyticSeparator), "mgs.sep.out_r", mut st, mut sdk)
+    let es_pw = mgp264_click_slot_screen(sim, .Core(.ElectrolyticSeparator), "mgs.mach.power", mut st, mut sdk)
+    assert es_in.slot_index == 0u16 && es_ol.slot_index == 1u16 && es_or.slot_index == 2u16 && es_pw.slot_index == 3u16
+
+    // EnergyCube: 0=discharge, 1=charge.
+    let ec_ch = mgp264_click_slot_screen(sim, .Core(.EnergyCube), "mgs.ec.charge", mut st, mut sdk)
+    let ec_di = mgp264_click_slot_screen(sim, .Core(.EnergyCube), "mgs.ec.discharge", mut st, mut sdk)
+    assert ec_di.slot_index == 0u16 && ec_ch.slot_index == 1u16
+
+    // Additional audited core screens against mek_screen_slots.
+    assert mgp264_click_slot_screen(sim, .Core(.PressurizedReaction), "mgs.mach.out", mut st, mut sdk).slot_index == 1u16
+    assert mgp264_click_slot_screen(sim, .Core(.PressurizedReaction), "mgs.mach.power", mut st, mut sdk).slot_index == 2u16
+    assert mgp264_click_slot_screen(sim, .Core(.ChemicalDissolution), "mgs.mach.extra", mut st, mut sdk).slot_index == 0u16
+    assert mgp264_click_slot_screen(sim, .Core(.ChemicalDissolution), "mgs.mach.in", mut st, mut sdk).slot_index == 1u16
+    assert mgp264_click_slot_screen(sim, .Core(.ChemicalWasher), "mgs.mach.power", mut st, mut sdk).slot_index == 2u16
+    assert mgp264_click_slot_screen(sim, .Core(.ChemicalCrystallizer), "mgs.mach.out", mut st, mut sdk).slot_index == 1u16
+    assert mgp264_click_slot_screen(sim, .Core(.ChemicalCrystallizer), "mgs.mach.power", mut st, mut sdk).slot_index == 2u16
+    assert mgp264_click_slot_screen(sim, .Core(.SolarNeutronActivator), "mgs.sna.out_s", mut st, mut sdk).slot_index == 1u16
+    assert mgp264_click_slot_screen(sim, .Core(.IsotopicCentrifuge), "mgs.iso.out_s", mut st, mut sdk).slot_index == 1u16
+    assert mgp264_click_slot_screen(sim, .Core(.IsotopicCentrifuge), "mgs.mach.power", mut st, mut sdk).slot_index == 2u16
+    assert mgp264_click_slot_screen(sim, .Core(.PaintingMachine), "mgs.mach.extra", mut st, mut sdk).slot_index == 0u16
+    assert mgp264_click_slot_screen(sim, .Core(.PaintingMachine), "mgs.mach.in", mut st, mut sdk).slot_index == 1u16
+    assert mgp264_click_slot_screen(sim, .Core(.AntiprotonicNucleosynthesizer), "mgs.mach.in", mut st, mut sdk).slot_index == 1u16
+    assert mgp264_click_slot_screen(sim, .Core(.QioDriveArray), "mgs.qio_arr.drive.5", mut st, mut sdk).slot_index == 5u16
+    // PrecisionSawmill shares .ElectricMachine (no output2 slot); must not hit upgrade slot 1 (index 4).
+    assert mgp264_click_slot_variant(sim, .PrecisionSawmill, "mgs.mach.out", mut st, mut sdk).slot_index == 1u16
+    assert mgp264_click_slot_variant(sim, .PrecisionSawmill, "mgs.mach.out2", mut st, mut sdk).slot_index == MEK_GUI_SDK_NO_SLOT
+
+    // Power slot renders actual item from active_session instead of hardcoded empty.
+    let bat_raw: u64 = content.id_hash(MEK_NS, "energy_tablet")
+    assert mek_on_block_place(mut st, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+    assert on_block_interact_ex(mut st, 1u64, 0i32, 0.5f64, 64.5f64, 0.5f64, 0i32, 0i32, 64i32, 0i32) == .Some(.Core(.ElectricMachine))
+    assert storage.ContainerSession.set_slot(mut st.ui.active_session, 2u16, storage.SlotStack.new(bat_raw, 1i32, 1i32, 0u32))
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.ElectricMachine), mut st, mut sdk)
+    }
+    let (pk, pc): (u64, u32) = mgp264_item_draw_for(sim, "mgs.mach.power")
+    assert pk == bat_raw && pc == 1u32
+
+    // Ultimate Infusing Factory (9 lanes): 0..9=in, 9..18=out, 18=extra, renders & consumes extra slot.
+    assert mek_on_block_place(mut st, "mekanism:ultimate_infusing_factory", 0i32, 4i32, 64i32, 0i32)
+    assert on_block_interact_ex(mut st, 1u64, 0i32, 4.5f64, 64.5f64, 0.5f64, 0i32, 4i32, 64i32, 0i32) == .Some(.Core(.Factory))
+    assert mgp264_click_slot_screen(sim, .Core(.Factory), "mgs.factory.in.0", mut st, mut sdk).slot_index == 0u16
+    assert mgp264_click_slot_screen(sim, .Core(.Factory), "mgs.factory.out.0", mut st, mut sdk).slot_index == 9u16
+    assert mgp264_click_slot_screen(sim, .Core(.Factory), "mgs.factory.out.8", mut st, mut sdk).slot_index == 17u16
+    assert mgp264_click_slot_screen(sim, .Core(.Factory), "mgs.factory.extra", mut st, mut sdk).slot_index == 18u16
+
+    let rs_raw: u64 = content.id_hash(MC_NS, "redstone")
+    assert storage.ContainerSession.set_slot(mut st.ui.active_session, 18u16, storage.SlotStack.new(rs_raw, 2i32, 64i32, 0u32))
+    mhk_flush_active_machine_slots(mut st)
+    let .Some(fidx) = find_machine_at(st, 4i32, 64i32, 0i32) else { assert false; return }
+    assert st.machines.extra_slot[fidx].amount == 2i64
+
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.Factory), mut st, mut sdk)
+    }
+    let (ek, ec): (u64, u32) = mgp264_item_draw_for(sim, "mgs.factory.extra")
+    assert ek == rs_raw && ec == 2u32
+
+    // Infusing Factory consumes 1 redstone from extra_slot into chem_in without touching lane 1.
+    let _: u32 = mek_ensure_recipes(mut st)
+    mek_on_server_tick(mut st)
+    assert st.machines.extra_slot[fidx].amount == 1i64
+    assert st.machines.chem_in_mb[fidx] > 0i64
+    assert storage.ContainerSession.get_slot(st.ui.active_session, 18u16).count == 1i32
+
+    // Extra slot survives MTLV world save/load roundtrip.
+    let saved: Vec<u8> = mek_on_world_save(mut st)
+    let loaded: MekModState = MekModState.new()
+    assert mek_on_world_load(mut loaded, saved.view_of()).is_ok()
+    let .Some(lfidx) = find_machine_at(loaded, 4i32, 64i32, 0i32) else { assert false; return }
+    assert loaded.machines.extra_slot[lfidx].amount == 1i64
+
+    // Robit screen slots use MSE_ROBIT_SLOT_* constants.
+    let rob: RobitState = RobitState.new(ai.EntityId { bits: 91u64 }, robit_pos(0.0f64, 64.0f64, 0.0f64))
+    st.robits.push(move rob)
+    st.selected_id = 0u32
+    sdk.robit_tab = MEK_GUI_SDK_ROBIT_INVENTORY
+    assert mgp264_click_slot_screen(sim, .Ext(.Robit), "mgs.robit.inv.3", mut st, mut sdk).slot_index == MSE_ROBIT_SLOT_INV_START + 3u16
+    sdk.robit_tab = MEK_GUI_SDK_ROBIT_SMELTING
+    assert mgp264_click_slot_screen(sim, .Ext(.Robit), "mgs.robit.sm_in", mut st, mut sdk).slot_index == MSE_ROBIT_SLOT_SMELT_IN
+    assert mgp264_click_slot_screen(sim, .Ext(.Robit), "mgs.robit.sm_out", mut st, mut sdk).slot_index == MSE_ROBIT_SLOT_SMELT_OUT
+}
+
+test "gameplay_264_escape_carried_preserves_meta_and_drops_overflow" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.0f64, z: 3.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    mgp264_set_viewport(sim, 800i32, 480i32)
+
+    let sword_raw: u64 = content.id_hash(MC_NS, "diamond_sword")
+    let tablet_raw: u64 = content.id_hash(MEK_NS, "energy_tablet")
+    let cobble_raw: u64 = content.id_hash(MC_NS, "cobblestone")
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        // Slot 9 (UI 0): tablet with meta 11; Slot 10 (UI 1): enchanted sword with meta 77; rest empty.
+        assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle { key: resource.key_from_bits(tablet_raw), amount: 1i64, aux_val: 11u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 10u16, marrow.StackHandle { key: resource.key_from_bits(sword_raw), amount: 1i64, aux_val: 77u64 })
+
+        let pev: marrow.EventContext = marrow.event_context_empty()
+        pev.hook_id = 20u16
+        pev.player_id = pid
+        pev.x = 2i32; pev.y = 64i32; pev.z = 3i32
+        pev.block_hash = content.id_hash(MEK_NS, "enrichment_chamber")
+        marrow.sim_set_event_context(sim, pev)
+        on_block_place()
+
+        let iev: marrow.EventContext = marrow.event_context_empty()
+        iev.hook_id = 22u16
+        iev.player_id = pid
+        iev.x = 2i32; iev.y = 64i32; iev.z = 3i32
+        marrow.sim_set_event_context(sim, iev)
+        on_block_interact()
+
+        // Put a tablet with DIFFERENT meta_id (22) on the cursor.
+        let h_box: u64 = mhk_load_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            live.state.ui.active_session.carried = storage.SlotStack.new(tablet_raw, 1i32, 64i32, 22u32)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else { assert false; return }
+        assert marrow.WorldWrite.set_carried(pid, marrow.StackHandle { key: resource.key_from_bits(tablet_raw), amount: 1i64, aux_val: 22u64 })
+
+        // Mutate untouched host slot 10 to meta 88 after sync to verify unchanged slots are NOT overwritten!
+        assert marrow.WorldWrite.set_player_slot(pid, 10u16, marrow.StackHandle { key: resource.key_from_bits(sword_raw), amount: 1i64, aux_val: 88u64 })
+
+        // Escape closes screen and queues deferred flush.
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        on_input()
+        assert mek_live_active_screen() == .None
+
+        // Flush on server tick: slot 9 keeps meta 11 (not merged!), slot 10 keeps meta 88 (not rewritten!),
+        // slot 11 (UI 2) receives tablet with meta 22, and carried is cleared.
+        let _: u64 = on_server_tick()
+        let s9: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+        let s10: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 10u16)
+        let s11: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 11u16)
+        assert s9.amount == 1i64 && s9.aux_val == 11u64
+        assert s10.amount == 1i64 && s10.aux_val == 88u64
+        assert s11.key.bits == tablet_raw && s11.amount == 1i64 && s11.aux_val == 22u64
+        assert marrow.stack_handle_is_empty(mgp264_player_carried(sim, pid))
+
+        // Fill all 36 slots with 64 cobblestone, carry 5 extra cobblestone, press Escape -> overflow dropped!
+        let si: u16 = 0u16
+        while si < 36u16 {
+            assert marrow.WorldWrite.set_player_slot(pid, si, marrow.StackHandle { key: resource.key_from_bits(cobble_raw), amount: 64i64, aux_val: 0u64 })
+            si += 1u16
+        }
+        marrow.sim_advance_frame(sim)
+        marrow.sim_set_event_context(sim, iev)
+        on_block_interact()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            live.state.ui.active_session.carried = storage.SlotStack.new(cobble_raw, 5i32, 64i32, 0u32)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else { assert false; return }
+        assert marrow.WorldWrite.set_carried(pid, marrow.StackHandle { key: resource.key_from_bits(cobble_raw), amount: 5i64, aux_val: 0u64 })
+        let drops_before: u64 = mgp264_drops_len(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        on_input()
+        let _: u64 = on_server_tick()
+        assert mgp264_drops_len(sim) == drops_before + 1u64
+        let (dk, da): (u64, i64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, i64)>(sim, |mut s: marrow.SimState| -> (u64, i64) {
+            let d = s.dropped_items[drops_before]
+            (d.stack.key.bits, d.stack.amount)
+        })
+        assert dk == cobble_raw && da == 5i64
+        assert marrow.stack_handle_is_empty(mgp264_player_carried(sim, pid))
+        on_shutdown()
+    }
+}
+
+test "gameplay_264_configurator_dismantle_and_cardboard_box_world_sync" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let cb_def_id: u32 = 42u32
+    let crusher_state: u32 = 1234u32
+    marrow.sim_register_def(sim, content.TBL_BLOCK.to_u8(), content.id_hash(MEK_NS, "cardboard_box"), cb_def_id)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        // 1. Configurator wrench dismantle sets world block to 0 and cancels event (no double-fire).
+        let pev: marrow.EventContext = marrow.event_context_empty()
+        pev.hook_id = 20u16; pev.player_id = pid
+        pev.x = 1i32; pev.y = 64i32; pev.z = 0i32
+        pev.block_hash = content.id_hash(MEK_NS, "crusher")
+        marrow.sim_set_event_context(sim, pev)
+        on_block_place()
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 0i32, crusher_state)
+
+        let h_box: u64 = mhk_load_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            live.state.player_configurator.mode = .Wrench
+            live.state.player_configurator.energy = 100_000i64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else { assert false; return }
+
+        marrow.sim_set_event_cancelled(sim, false)
+        let cev: marrow.EventContext = marrow.event_context_empty()
+        cev.hook_id = 22u16; cev.player_id = pid
+        cev.x = 1i32; cev.y = 64i32; cev.z = 0i32
+        cev.face = world_pool.FACE_NORTH
+        cev.flags = MHK_EV_FLAG_SNEAK
+        cev.item_hash = content.id_hash(MEK_NS, "configurator")
+        marrow.sim_set_event_context(sim, cev)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 1i32, 64i32, 0i32) == 0u32
+        assert marrow.sim_event_cancelled(sim)
+
+        // 2. Cardboard Box wrap/unwrap in Survival: sets mod_block_state, consumes 1 box, restores state, drops 1 box.
+        pev.x = 2i32
+        marrow.sim_set_event_context(sim, pev)
+        on_block_place()
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, crusher_state)
+        let cb_raw: u64 = content.id_hash(MEK_NS, "cardboard_box")
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(cb_raw), amount: 2i64, aux_val: 0u64 })
+
+        let wev: marrow.EventContext = marrow.event_context_empty()
+        wev.hook_id = 35u16; wev.player_id = pid
+        wev.x = 2i32; wev.y = 64i32; wev.z = 0i32
+        wev.face = world_pool.FACE_NORTH
+        wev.item_hash = cb_raw
+        marrow.sim_set_event_context(sim, wev)
+        on_item_action()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == marrow.mod_block_state(cb_def_id)
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 1i64
+
+        let drops_s: u64 = mgp264_drops_len(sim)
+        wev.flags = MHK_EV_FLAG_SNEAK
+        marrow.sim_set_event_context(sim, wev)
+        on_item_action()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == crusher_state
+        assert mgp264_drops_len(sim) == drops_s + 1u64
+
+        // 3. Cardboard Box wrap/unwrap in Creative: does NOT consume held box, does NOT drop duplicate box.
+        wev.flags = MHK_EV_FLAG_CREATIVE
+        marrow.sim_set_event_context(sim, wev)
+        on_item_action()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == marrow.mod_block_state(cb_def_id)
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 1i64
+
+        let drops_c: u64 = mgp264_drops_len(sim)
+        wev.flags = MHK_EV_FLAG_CREATIVE | MHK_EV_FLAG_SNEAK
+        marrow.sim_set_event_context(sim, wev)
+        on_item_action()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == crusher_state
+        assert mgp264_drops_len(sim) == drops_c
+        on_shutdown()
+    }
+}
+
+test "gameplay_264_robit_single_tick_and_creative_cube_ports" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:chargepad", 0i32, 0i32, 64i32, 0i32)
+            let .Some(pidx) = find_chargepad_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+            let cp: ChargepadState = live.state.chargepads[pidx]
+            let _: i64 = ChargepadState.insert_energy(mut cp, 100_000i64)
+            live.state.chargepads[pidx] = cp
+            let .Some((ridx, _)) = MekLiveState.spawn_robit(mut live, 0i32, 0i32, 64i32, 0i32, 1_000i64) else { assert false; return }
+            assert ridx == 0u64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else { assert false; return }
+
+        let _: u64 = on_server_tick()
+        let e_after_srv: i64 = if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let e: i64 = value.state.robits[0u64].energy
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            e
+        } else { -1i64 }
+        assert e_after_srv > 1_000i64
+
+        // on_entity_tick on the same server tick must NOT charge/step the Robit a second time.
+        on_entity_tick()
+        let e_after_ent: i64 = if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let e: i64 = value.state.robits[0u64].energy
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            e
+        } else { -1i64 }
+        assert e_after_ent == e_after_srv
+
+        // Creative Energy Cube defaults all 6 faces to Output; Basic outputs only South.
+        let st: MekModState = MekModState.new()
+        assert mek_on_block_place(mut st, "mekanism:creative_energy_cube", 0i32, 0i32, 64i32, 0i32)
+        assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 2i32, 64i32, 0i32)
+        let .Some(cc) = find_energy_cube_at(st, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        let .Some(bc) = find_energy_cube_at(st, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+        let f: u8 = 0u8
+        while f < world_pool.FACE_COUNT {
+            assert get_side_mode(st.energy_cubes.side_cfg[cc], f) == .Output
+            let want_b: SideMode = if f == world_pool.FACE_SOUTH { .Output } else { .Input }
+            assert get_side_mode(st.energy_cubes.side_cfg[bc], f) == want_b
+            f += 1u8
+        }
+        on_shutdown()
+    }
+}
+
+test "gameplay_264_chunk_gen_worldread_and_border_air_guard" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let seed: u64 = 0x6D61_7272_6F77u64
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.rng_seed = seed })
+    let no_boxes: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 1u32, "minecraft:stone", true, 0u32, 1.5f32, no_boxes)
+    marrow.sim_register_block_state(sim, 200u32, "minecraft:deepslate[axis=y]", true, 0u32, 3.0f32, no_boxes)
+    marrow.sim_register_block_state(sim, 201u32, "minecraft:deepslate[axis=x]", false, 0u32, 3.0f32, no_boxes)
+
+    let veins: Vec<MekOrePlacementBlock> = Vec.new<MekOrePlacementBlock>()
+    let _: u32 = mek_chunk_gen_veins(seed, 0i32, 0i32, 0i32, mut veins)
+    assert veins.len() > 0u64
+    let vt: MekOrePlacementBlock = veins[0u64]
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        // Oriented deepslate[axis=x] is classified as DEEPSLATE and replaced with a mod_block_state-tagged ore.
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z, 201u32)
+        marrow.WorldWrite.set_block(0i32, vt.x + 1i32, vt.y, vt.z, 200u32)
+        marrow.WorldWrite.set_block(0i32, vt.x - 1i32, vt.y, vt.z, 200u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y + 1i32, vt.z, 200u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y - 1i32, vt.z, 200u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z + 1i32, 200u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z - 1i32, 200u32)
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.hook_id = 7u16; ev.dim = 0i32; ev.cx = 0i32; ev.cz = 0i32
+        marrow.sim_set_event_context(sim, ev)
+        assert on_chunk_gen() >= 1u32
+        let got: u32 = marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z)
+        let want_deep: u16 = mek_ore_replace_host(vt.ore_id, true)
+        assert got == marrow.mod_block_state(mek_ore_block_state_id(want_deep))
+
+        // on_chunk_gen_ores and mhk_resolve_gen_ore_state fallback both tag with MOD_BLOCK_STATE_BIT.
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z, 1u32)
+        assert on_chunk_gen_ores(seed, 0i32, 0i32, 0i32, 1u32, 200u32) >= 1u32
+        let got2: u32 = marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z)
+        assert (got2 & marrow.MOD_BLOCK_STATE_BIT) != 0u32
+        let ocache: [u32; 10] = [0u32; 10]
+        let salt_fb: u32 = mhk_resolve_gen_ore_state(content.TBL_BLOCK.to_u8(), MEK_ORE_SALT, mut ocache)
+        assert salt_fb == marrow.mod_block_state(BLK_ID_BLOCK_SALT)
+
+        // Chunk-border air guard: (0, 20, 5) has neighbor (-1, 20, 5) in unloaded chunk (-1, 0).
+        marrow.WorldWrite.set_block(0i32, 0i32, 20i32, 5i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 1i32, 20i32, 5i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 21i32, 5i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 19i32, 5i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 20i32, 6i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 20i32, 4i32, 1u32)
+        marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, false)
+        assert !mek_ore_discarded_by_air(seed, 0i32, 0i32, 20i32, 5i32, 10_000u16)
+        marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
+        assert mek_ore_discarded_by_air(seed, 0i32, 0i32, 20i32, 5i32, 10_000u16)
+        on_shutdown()
+    }
+}
+
+test "gameplay_264_combat_victim_key_e_local_pid_and_mrc2_init" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    mgp264_set_viewport(sim, 800i32, 480i32)
+
+    // Unbound MekLiveState falls back to marrow.LOCAL_PLAYER_ID (0), never hardcoded 1.
+    let unbound: MekLiveState = MekLiveState.new()
+    assert mhk_active_player_id_u32(unbound) == marrow.LOCAL_PLAYER_ID
+
+    // Seed compact MRC2 + MTAG in .clot sections so on_init loads them on top of 463 built-ins.
+    let (mrcp, mtag): (Vec<u8>, Vec<u8>) = mp0t_build_compact_datapack()
+    marrow.sim_set_clot_section(sim, pack.SECT_RECIPE_GRAPH.to_u8(), move mrcp)
+    marrow.sim_set_clot_section(sim, pack.SECT_BIN_TABLES.to_u8(), move mtag)
+
+    let pid: u32 = 18u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let _: u64 = on_server_tick()
+
+        let h_box: u64 = mhk_load_handle()
+        let suit_full: i64 = 0i64
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert live.state.recipe_index_has_clot
+            assert MekRecipeIndex.recipe_count(live.state.recipe_index) == 467u32
+            assert live.local_entity_id == 18u64
+            live.state.player_suit = MekaSuitRig.full_charged()
+            suit_full = MekaSuitRig.to_suit_state(live.state.player_suit).total_energy()
+            assert MekLiveState.place_block(mut live, "mekanism:qio_dashboard", 0i32, 0i32, 64i32, 0i32)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else { assert false; return }
+
+        // Zombie (77) burning in daylight: attacker=0, ev.player_id=18, target_id=(1<<32)|77 -> NO drain!
+        let zci: marrow.CombatEventInfo = marrow.combat_event_info_empty()
+        zci.target_id = (1u64 << 32u64) | 77u64
+        zci.damage_in = 10.0f32
+        marrow.sim_set_combat_info(sim, zci)
+        let dev: marrow.EventContext = marrow.event_context_empty()
+        dev.hook_id = 34u16; dev.player_id = 18u32; dev.damage = 10.0f32
+        marrow.sim_set_event_context(sim, dev)
+        on_combat_damage()
+
+        // Missing target_id=0 -> NO drain!
+        marrow.sim_set_combat_info(sim, marrow.combat_event_info_empty())
+        on_combat_damage()
+
+        let suit_mid: i64 = if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let e: i64 = MekaSuitRig.to_suit_state(value.state.player_suit).total_energy()
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            e
+        } else { -1i64 }
+        assert suit_mid == suit_full
+
+        // Zombie (77) hits player (18): ev.player_id=77 (attacker), target_id=(1<<32)|18 -> DRAINS!
+        let pci: marrow.CombatEventInfo = marrow.combat_event_info_empty()
+        pci.attacker_id = (1u64 << 32u64) | 77u64
+        pci.target_id = (1u64 << 32u64) | 18u64
+        pci.damage_in = 10.0f32
+        marrow.sim_set_combat_info(sim, pci)
+        dev.player_id = 77u32
+        marrow.sim_set_event_context(sim, dev)
+        on_combat_damage()
+        let suit_after: i64 = if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let e: i64 = MekaSuitRig.to_suit_state(value.state.player_suit).total_energy()
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+            e
+        } else { -1i64 }
+        assert suit_after < suit_full
+
+        // KEY_E does NOT close QIO Dashboard while search box is focused; DOES close when unfocused.
+        let iev: marrow.EventContext = marrow.event_context_empty()
+        iev.hook_id = 22u16; iev.player_id = 0u32
+        iev.x = 0i32; iev.y = 64i32; iev.z = 0i32
+        marrow.sim_set_event_context(sim, iev)
+        on_block_interact()
+        assert mek_live_active_screen_ref() == .Some(.Core(.QioDashboard))
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.focused_id = "mgs.qio.search"
+        })
+        marrow.sim_advance_frame(sim)
+        on_hud_2d()
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_tap_key(sim, marrow.KEY_E)
+        on_input()
+        assert mek_live_active_screen() != .None
+        assert !marrow.sim_event_cancelled(sim)
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.focused_id = ""
+        })
+        marrow.sim_advance_frame(sim)
+        on_hud_2d()
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_tap_key(sim, marrow.KEY_E)
+        on_input()
+        assert mek_live_active_screen() == .None
+        assert marrow.sim_event_cancelled(sim)
+        on_shutdown()
+    }
+}

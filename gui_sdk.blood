@@ -499,6 +499,8 @@ pub struct MekGuiSdkState {
     pub variant_override: MekGuiSdkVariant,
     /// `true` when rendering the portable Module Tweaker opened via the keybind.
     pub module_tweaker_mode: bool,
+    /// `true` when any Mekanism `Ui.text_edit` box reported focus during the most recent render.
+    pub text_input_focused: bool,
     /// Reusable scratch buffer for QIO Dashboard filtered/sorted entries.
     pub qio_scratch: Vec<MekQioEntry>,
 }
@@ -537,6 +539,7 @@ pub fn MekGuiSdkState.new() -> MekGuiSdkState {
         qio_craft_out: 0u64,
         variant_override: .Auto,
         module_tweaker_mode: false,
+        text_input_focused: false,
         qio_scratch: Vec.new<MekQioEntry>(),
     }
 }
@@ -2977,6 +2980,39 @@ priv fn mgs_kind_to_variant(kind: MekMachineKind) -> MekGuiSdkVariant {
     }
 }
 
+priv fn mgs_variant_screen_id(fallback: MekScreenId, v: MekGuiSdkVariant) -> MekScreenId {
+    match v {
+        .MetallurgicInfuser => .MetallurgicInfuser,
+        .ChemicalInfuser => .ChemicalInfuser,
+        .ElectrolyticSeparator => .ElectrolyticSeparator,
+        .PressurizedReaction => .PressurizedReaction,
+        .RotaryCondensentrator => .RotaryCondensentrator,
+        .ChemicalDissolution => .ChemicalDissolution,
+        .ChemicalWasher => .ChemicalWasher,
+        .ChemicalCrystallizer => .ChemicalCrystallizer,
+        .IsotopicCentrifuge => .IsotopicCentrifuge,
+        .SolarNeutronActivator => .SolarNeutronActivator,
+        .AntiprotonicNucleosynthesizer => .AntiprotonicNucleosynthesizer,
+        .PaintingMachine => .PaintingMachine,
+        _ => fallback,
+    }
+}
+
+priv fn mgs_session_slot_display(st: MekModState, slot_idx: u16) -> (u64, i64) {
+    if !st.ui.has_active_session || slot_idx == MEK_GUI_SDK_NO_SLOT {
+        return (0u64, 0i64)
+    }
+    if slot_idx.to_u64() >= st.ui.active_session.slots.len() {
+        return (0u64, 0i64)
+    }
+    let ss: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, slot_idx)
+    if storage.SlotStack.is_empty(ss) {
+        (0u64, 0i64)
+    } else {
+        (mgs_display_item_key(st.canonical_item_hashes, ss.item_hash), ss.count.to_i64())
+    }
+}
+
 priv fn mgs_screen_to_variant(sid: MekScreenId, kind: MekMachineKind) -> MekGuiSdkVariant {
     match sid {
         .MetallurgicInfuser => .MetallurgicInfuser,
@@ -3253,6 +3289,21 @@ priv fn mgs_render_machine_core(
     mgs_panel(th, "mgs.mach.panel", mgs_variant_title(v), marrow.rect(ox, oy, w, h))
 
     let act: MekGuiSdkAction = MekGuiSdkAction.none()
+    let slot_sid: MekScreenId = if st.ui.has_active_session {
+        match st.ui.active_screen_ref {
+            .Some(.Core(asid)) => asid,
+            _ => mgs_variant_screen_id(sid, v),
+        }
+    } else {
+        mgs_variant_screen_id(sid, v)
+    }
+    let sem: MekSemanticSlots = mek_screen_semantic_slots(slot_sid)
+    let s_in: u16 = sem.input ?? MEK_GUI_SDK_NO_SLOT
+    let s_ex: u16 = sem.extra ?? MEK_GUI_SDK_NO_SLOT
+    let s_out: u16 = sem.output ?? MEK_GUI_SDK_NO_SLOT
+    let s_out2: u16 = sem.output2 ?? MEK_GUI_SDK_NO_SLOT
+    let s_pwr: u16 = sem.power ?? MEK_GUI_SDK_NO_SLOT
+    let (pwr_key, pwr_amt): (u64, i64) = mgs_session_slot_display(st, s_pwr)
     let rcat: u32 = mek_gui_sdk_recipe_category(sid, snap.kind, v)
     let show_energy: bool = v != .SolarNeutronActivator
         && v != .FuelwoodHeater
@@ -3280,11 +3331,11 @@ priv fn mgs_render_machine_core(
                 a.value_u8 = MEK_GUI_VENT_DUMPING
                 act = mgs_pick(act, a)
             }
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, 1u16, marrow.rect(ox + 18.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 51.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, s_ex, marrow.rect(ox + 18.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 51.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 75.0f32, oy + 36.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 109.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 109.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .ElectrolyticSeparator => {
             let fc: u32 = mgs_resource_color(snap.fl_in_key, mgs_fluid_color(FLUID_WATER, MGS_COL_WATER))
@@ -3294,9 +3345,9 @@ priv fn mgs_render_machine_core(
             let rc: u32 = mgs_resource_color(snap.ch_out2_key, mgs_chem_color(CHEM_OXYGEN, MGS_COL_AQUA))
             let rl: str = mgs_resource_label(snap.ch_out2_key, "Oxygen")
             mgs_tank_gauge(th, "mgs.sep.fluid", fl, snap.fl_in_mb, snap.fl_in_cap, fc, true, marrow.rect(ox + 7.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.sep.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 26.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.sep.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 26.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_tank_gauge(th, "mgs.sep.left", ll, snap.ch_out_mb, snap.ch_out_cap, lc, false, marrow.rect(ox + 56.0f32, oy + 17.0f32, 16.0f32, 38.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.sep.out_l", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 55.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.sep.out_l", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 55.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_icon_button(th, "mgs.sep.dump_left", mgs_dump_short(st.ui.machine_dump_left), mgs_vent_icon(st.ui.machine_dump_left), 10.0f32, 10.0f32, true, marrow.rect(ox + 75.0f32, oy + 58.0f32, 28.0f32, 12.0f32)) {
                 st.ui.machine_dump_left = mek_gui_next_vent_mode(st.ui.machine_dump_left)
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
@@ -3306,7 +3357,7 @@ priv fn mgs_render_machine_core(
             }
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 78.0f32, oy + 26.0f32))
             mgs_tank_gauge(th, "mgs.sep.right", rl, snap.ch_out2_mb, snap.ch_out2_cap, rc, false, marrow.rect(ox + 104.0f32, oy + 17.0f32, 16.0f32, 38.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.sep.out_r", snap.out2_key, snap.out2_amt, .Output2, 4u16, marrow.rect(ox + 103.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.sep.out_r", snap.out2_key, snap.out2_amt, .Output2, s_out2, marrow.rect(ox + 103.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_icon_button(th, "mgs.sep.dump_right", mgs_dump_short(st.ui.machine_dump_right), mgs_vent_icon(st.ui.machine_dump_right), 10.0f32, 10.0f32, true, marrow.rect(ox + 123.0f32, oy + 58.0f32, 28.0f32, 12.0f32)) {
                 st.ui.machine_dump_right = mek_gui_next_vent_mode(st.ui.machine_dump_right)
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
@@ -3314,7 +3365,7 @@ priv fn mgs_render_machine_core(
                 a.value_u8 = st.ui.machine_dump_right
                 act = mgs_pick(act, a)
             }
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 132.0f32, oy + 26.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 132.0f32, oy + 26.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .PressurizedReaction => {
             let fc: u32 = mgs_resource_color(snap.fl_in_key, mgs_fluid_color(FLUID_WATER, MGS_COL_WATER))
@@ -3322,9 +3373,9 @@ priv fn mgs_render_machine_core(
             let oc: u32 = mgs_resource_color(snap.ch_out_key, mgs_chem_color(CHEM_ETHENE, MGS_COL_AQUA))
             mgs_tank_gauge(th, "mgs.prc.fluid", mgs_resource_label(snap.fl_in_key, "Fluid"), snap.fl_in_mb, snap.fl_in_cap, fc, true, marrow.rect(ox + 6.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
             mgs_tank_gauge(th, "mgs.prc.gas_in", mgs_resource_label(snap.ch_in_key, "Gas In"), snap.ch_in_mb, snap.ch_in_cap, gc, false, marrow.rect(ox + 26.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 48.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 48.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 71.0f32, oy + 36.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 98.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 98.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_tank_gauge(th, "mgs.prc.gas_out", mgs_resource_label(snap.ch_out_key, "Gas Out"), snap.ch_out_mb, snap.ch_out_cap, oc, false, marrow.rect(ox + 120.0f32, oy + 17.0f32, 16.0f32, 42.0f32))
             if mgs_button(th, "mgs.prc.dump", "Dump", true, marrow.rect(ox + 120.0f32, oy + 61.0f32, 34.0f32, 12.0f32)) {
                 st.ui.machine_dump_left = mek_gui_next_vent_mode(st.ui.machine_dump_left)
@@ -3333,12 +3384,12 @@ priv fn mgs_render_machine_core(
                 a.value_u8 = st.ui.machine_dump_left
                 act = mgs_pick(act, a)
             }
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 139.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 139.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .RotaryCondensentrator => {
             let gc: u32 = mgs_resource_color(snap.ch_in_key, mgs_chem_color(CHEM_HYDROGEN, MGS_COL_STEAM))
             let fc: u32 = mgs_resource_color(snap.fl_out_key, mgs_fluid_color(FLUID_WATER, MGS_COL_WATER))
-            act = mgs_pick(act, mgs_slot(th, "mgs.rot.gas_slot", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 8.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.rot.gas_slot", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 8.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_tank_gauge(th, "mgs.rot.gas", mgs_resource_label(snap.ch_in_key, "Gas"), snap.ch_in_mb, snap.ch_in_cap, gc, false, marrow.rect(ox + 29.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
             let mode_lbl: str = if st.ui.rotary_decondensentrating { "Decondens." } else { "Condens." }
             mgs_label(th, "mgs.rot.mode_lbl", mode_lbl, ox + 52.0f32, oy + 20.0f32)
@@ -3350,21 +3401,21 @@ priv fn mgs_render_machine_core(
                 act = mgs_pick(act, a)
             }
             mgs_tank_gauge(th, "mgs.rot.fluid", mgs_resource_label(snap.fl_out_key, "Fluid"), snap.fl_out_mb, snap.fl_out_cap, fc, true, marrow.rect(ox + 109.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.rot.fl_slot", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 131.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.rot.fl_slot", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 131.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .ChemicalInfuser | .PigmentMixer => {
             let lc: u32 = mgs_resource_color(snap.ch_in_key, mgs_chem_color(CHEM_SULFUR_DIOXIDE, MGS_COL_YELLOW))
             let rc: u32 = mgs_resource_color(snap.ch_in2_key, mgs_chem_color(CHEM_OXYGEN, MGS_COL_AQUA))
             let oc: u32 = mgs_resource_color(snap.ch_out_key, mgs_chem_color(CHEM_SULFUR_TRIOXIDE, MGS_COL_PURPLE))
             mgs_tank_gauge(th, "mgs.cinf.left", mgs_resource_label(snap.ch_in_key, "Input L"), snap.ch_in_mb, snap.ch_in_cap, lc, false, marrow.rect(ox + 8.0f32, oy + 17.0f32, 16.0f32, 38.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.cinf.sl", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 7.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.cinf.sl", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 7.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 30.0f32, oy + 30.0f32))
             mgs_tank_gauge(th, "mgs.cinf.out", mgs_resource_label(snap.ch_out_key, "Output"), snap.ch_out_mb, snap.ch_out_cap, oc, false, marrow.rect(ox + 60.0f32, oy + 17.0f32, 18.0f32, 38.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.cinf.so", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 60.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.cinf.so", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 60.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_progress_bar(th, "mgs.cinf.arr_r", snap.progress01, MGS_COL_PROG_FILL, false, marrow.rect(ox + 84.0f32, oy + 34.0f32, 22.0f32, 8.0f32))
             mgs_tank_gauge(th, "mgs.cinf.right", mgs_resource_label(snap.ch_in2_key, "Input R"), snap.ch_in2_mb, snap.ch_in2_cap, rc, false, marrow.rect(ox + 112.0f32, oy + 17.0f32, 16.0f32, 38.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.cinf.sr", snap.extra_key, snap.extra_amt, .Input2, 1u16, marrow.rect(ox + 111.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.cinf.sr", snap.extra_key, snap.extra_amt, .Input2, s_ex, marrow.rect(ox + 111.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_button(th, "mgs.cinf.dump", "Dump", true, marrow.rect(ox + 81.0f32, oy + 58.0f32, 28.0f32, 12.0f32)) {
                 st.ui.machine_dump_left = mek_gui_next_vent_mode(st.ui.machine_dump_left)
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
@@ -3377,8 +3428,8 @@ priv fn mgs_render_machine_core(
             let ac: u32 = mgs_resource_color(snap.ch_in_key, mgs_chem_color(CHEM_SULFURIC_ACID, MGS_COL_YELLOW))
             let sc: u32 = mgs_resource_color(snap.ch_out_key, mgs_chem_color(35u16, MGS_COL_ORANGE))
             mgs_tank_gauge(th, "mgs.diss.acid", mgs_resource_label(snap.ch_in_key, "Sulfuric Acid"), snap.ch_in_mb, snap.ch_in_cap, ac, false, marrow.rect(ox + 7.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, 1u16, marrow.rect(ox + 26.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 28.0f32, oy + 28.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, s_ex, marrow.rect(ox + 26.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 28.0f32, oy + 28.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 56.0f32, oy + 32.0f32))
             mgs_tank_gauge(th, "mgs.diss.out", mgs_resource_label(snap.ch_out_key, "Dirty Slurry"), snap.ch_out_mb, snap.ch_out_cap, sc, false, marrow.rect(ox + 92.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
             if mgs_button(th, "mgs.diss.dump", "Dump", true, marrow.rect(ox + 112.0f32, oy + 58.0f32, 34.0f32, 12.0f32)) {
@@ -3391,7 +3442,7 @@ priv fn mgs_render_machine_core(
                 a.value_u8 = MEK_GUI_VENT_DUMPING
                 act = mgs_pick(act, a)
             }
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 132.0f32, oy + 26.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 132.0f32, oy + 26.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .ChemicalWasher => {
             let wc: u32 = mgs_resource_color(snap.fl_in_key, mgs_fluid_color(FLUID_WATER, MGS_COL_WATER))
@@ -3401,8 +3452,8 @@ priv fn mgs_render_machine_core(
             mgs_tank_gauge(th, "mgs.wash.dirty", mgs_resource_label(snap.ch_in_key, "Dirty Slurry"), snap.ch_in_mb, snap.ch_in_cap, dc, false, marrow.rect(ox + 28.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 56.0f32, oy + 35.0f32))
             mgs_tank_gauge(th, "mgs.wash.clean", mgs_resource_label(snap.ch_out_key, "Clean Slurry"), snap.ch_out_mb, snap.ch_out_cap, cc, false, marrow.rect(ox + 92.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.wash.bucket", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 114.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 135.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.wash.bucket", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 114.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 135.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_button(th, "mgs.wash.dump", "Dump", true, marrow.rect(ox + 114.0f32, oy + 56.0f32, 34.0f32, 12.0f32)) {
                 if idx != MGS_INDEX_NONE {
                     st.machines.chem_out_mb[idx] = 0i64
@@ -3420,8 +3471,8 @@ priv fn mgs_render_machine_core(
             mgs_digital_screen(marrow.rect(ox + 28.0f32, oy + 20.0f32, 54.0f32, 24.0f32))
             mgs_label_dark("mgs.cryst.ore", if snap.ch_in_mb > 0i64 { "Crystalizing" } else { "No Slurry" }, ox + 31.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 86.0f32, oy + 35.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_button(th, "mgs.cryst.dump", "Dump", true, marrow.rect(ox + 28.0f32, oy + 56.0f32, 34.0f32, 12.0f32)) {
                 if idx != MGS_INDEX_NONE {
                     st.machines.chem_in_mb[idx] = 0i64
@@ -3440,10 +3491,10 @@ priv fn mgs_render_machine_core(
             let om: i64 = if is_fl { snap.fl_out_mb } else { snap.ch_out_mb }
             let ocap: i64 = if is_fl { snap.fl_out_cap } else { snap.ch_out_cap }
             let olbl: str = if is_fl { mgs_resource_label(ok, "Nutri. Paste") } else { mgs_resource_label(ok, "Output") }
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 26.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 26.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 58.0f32, oy + 36.0f32))
             mgs_tank_gauge(th, "mgs.ox.out", olbl, om, ocap, mgs_resource_color(ok, fb), is_fl, marrow.rect(ox + 96.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 132.0f32, oy + 26.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 132.0f32, oy + 26.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_button(th, "mgs.ox.dump", "Dump", true, marrow.rect(ox + 118.0f32, oy + 58.0f32, 34.0f32, 12.0f32)) {
                 if idx != MGS_INDEX_NONE {
                     if is_fl {
@@ -3463,13 +3514,13 @@ priv fn mgs_render_machine_core(
         .SolarNeutronActivator => {
             let ic: u32 = mgs_resource_color(snap.ch_in_key, mgs_chem_color(CHEM_NUCLEAR_WASTE, 0x4F44_28FFu32))
             let oc: u32 = mgs_resource_color(snap.ch_out_key, mgs_chem_color(CHEM_POLONIUM, MGS_COL_GREEN))
-            act = mgs_pick(act, mgs_slot(th, "mgs.sna.in_s", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 8.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.sna.in_s", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 8.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_tank_gauge(th, "mgs.sna.in", mgs_resource_label(snap.ch_in_key, "Input"), snap.ch_in_mb, snap.ch_in_cap, ic, false, marrow.rect(ox + 29.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
             let sun: bool = st.env.is_day && st.env.sky_visible
             mgs_badge("mgs.sna.sun", if sun { "SUN" } else { "DARK" }, if sun { MGS_COL_AMBER } else { MGS_COL_NONE }, marrow.rect(ox + 60.0f32, oy + 20.0f32, 42.0f32, 13.0f32))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 70.0f32, oy + 38.0f32))
             mgs_tank_gauge(th, "mgs.sna.out", mgs_resource_label(snap.ch_out_key, "Polonium"), snap.ch_out_mb, snap.ch_out_cap, oc, false, marrow.rect(ox + 114.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.sna.out_s", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.sna.out_s", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_button(th, "mgs.sna.dump", "Dump", true, marrow.rect(ox + 62.0f32, oy + 58.0f32, 38.0f32, 12.0f32)) {
                 if idx != MGS_INDEX_NONE {
                     st.machines.chem_out_mb[idx] = 0i64
@@ -3484,12 +3535,12 @@ priv fn mgs_render_machine_core(
         .IsotopicCentrifuge => {
             let ic: u32 = mgs_resource_color(snap.ch_in_key, mgs_chem_color(CHEM_URANIUM_HEXAFLUORIDE, MGS_COL_GREEN))
             let oc: u32 = mgs_resource_color(snap.ch_out_key, mgs_chem_color(CHEM_FISSILE_FUEL, 0x2E5C_3AFFu32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.iso.in_s", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 8.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.iso.in_s", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 8.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_tank_gauge(th, "mgs.iso.in", mgs_resource_label(snap.ch_in_key, "Input"), snap.ch_in_mb, snap.ch_in_cap, ic, false, marrow.rect(ox + 29.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 64.0f32, oy + 36.0f32))
             mgs_tank_gauge(th, "mgs.iso.out", mgs_resource_label(snap.ch_out_key, "Output"), snap.ch_out_mb, snap.ch_out_cap, oc, false, marrow.rect(ox + 102.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.iso.out_s", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 124.0f32, oy + 24.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 124.0f32, oy + 48.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.iso.out_s", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 124.0f32, oy + 24.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 124.0f32, oy + 48.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_button(th, "mgs.iso.dump", "Dump", true, marrow.rect(ox + 58.0f32, oy + 58.0f32, 36.0f32, 12.0f32)) {
                 if idx != MGS_INDEX_NONE {
                     st.machines.chem_out_mb[idx] = 0i64
@@ -3504,38 +3555,38 @@ priv fn mgs_render_machine_core(
         .PaintingMachine => {
             let pc: u32 = mgs_resource_color(snap.ch_in_key, mgs_chem_color(55u16, 0xF472_B6FFu32))
             mgs_tank_gauge(th, "mgs.paint.pigment", mgs_resource_label(snap.ch_in_key, "Pigment"), snap.ch_in_mb, snap.ch_in_cap, pc, false, marrow.rect(ox + 7.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, 1u16, marrow.rect(ox + 26.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 48.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, s_ex, marrow.rect(ox + 26.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 48.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 76.0f32, oy + 36.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 108.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 132.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 108.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 132.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .AntiprotonicNucleosynthesizer => {
             let ac: u32 = mgs_resource_color(snap.ch_in_key, mgs_chem_color(CHEM_ANTIMATTER, 0xC864_FFFFu32))
             mgs_tank_gauge(th, "mgs.nuc.anti", "Antimatter", snap.ch_in_mb, snap.ch_in_cap, ac, false, marrow.rect(ox + 8.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 34.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 34.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_digital_screen(marrow.rect(ox + 58.0f32, oy + 20.0f32, 66.0f32, 20.0f32))
             mgs_label_dark("mgs.nuc.status", if snap.ch_in_mb > 0i64 { "Synthesizing" } else { "No Antimatter" }, ox + 61.0f32, oy + 26.0f32, MGS_COL_SCREEN_FG)
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 80.0f32, oy + 44.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 132.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 154.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 132.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 154.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .PrecisionSawmill => {
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 44.0f32, oy + 24.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 44.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 44.0f32, oy + 24.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 44.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 72.0f32, oy + 35.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 106.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out2", snap.out2_key, snap.out2_amt, .Output2, 4u16, marrow.rect(ox + 128.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 106.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out2", snap.out2_key, snap.out2_amt, .Output2, s_out2, marrow.rect(ox + 128.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .PurificationChamber | .ChemicalInjectionChamber => {
             let fb: u32 = if v == .PurificationChamber { mgs_chem_color(CHEM_OXYGEN, MGS_COL_AQUA) } else { mgs_chem_color(CHEM_HYDROGEN_CHLORIDE, MGS_COL_YELLOW) }
             let clbl: str = if v == .PurificationChamber { "Oxygen" } else { "HCl" }
             mgs_tank_gauge(th, "mgs.adv.chem", mgs_resource_label(snap.ch_in_key, clbl), snap.ch_in_mb, snap.ch_in_cap, mgs_resource_color(snap.ch_in_key, fb), false, marrow.rect(ox + 60.0f32, oy + 36.0f32, 8.0f32, 16.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 56.0f32, oy + 17.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, 1u16, marrow.rect(ox + 56.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 56.0f32, oy + 17.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, s_ex, marrow.rect(ox + 56.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 82.0f32, oy + 36.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_button(th, "mgs.adv.dump", "Dump", true, marrow.rect(ox + 12.0f32, oy + 54.0f32, 34.0f32, 14.0f32)) {
                 if idx != MGS_INDEX_NONE {
                     st.machines.chem_in_mb[idx] = 0i64
@@ -3548,16 +3599,17 @@ priv fn mgs_render_machine_core(
             }
         },
         .OsmiumCompressor | .Combiner => {
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 56.0f32, oy + 17.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, 1u16, marrow.rect(ox + 56.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 56.0f32, oy + 17.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.extra", snap.extra_key, snap.extra_amt, .Extra, s_ex, marrow.rect(ox + 56.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 82.0f32, oy + 36.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .ResistiveHeater => {
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 14.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 14.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_label(th, "mgs.heater.lbl", "Target FE/t:", ox + 40.0f32, oy + 20.0f32)
             let ir: marrow.InputResult = mgs_text_box(th, "mgs.heater.target_fe", sdk.heater_target_text, "100", 12u32, marrow.rect(ox + 40.0f32, oy + 32.0f32, 82.0f32, 14.0f32))
+            if ir.focused { sdk.text_input_focused = true }
             if ir.changed {
                 sdk.heater_target_text = ir.value.clone()
                 sdk.heater_target_fe = mgs_parse_i64(ir.value, sdk.heater_target_fe)
@@ -3576,7 +3628,7 @@ priv fn mgs_render_machine_core(
             mgs_progress_bar(th, "mgs.heater.bar", mgs_ratio01(est_mk, 2_000_000i64), MGS_COL_HEAT, false, marrow.rect(ox + 40.0f32, oy + 62.0f32, 108.0f32, 8.0f32))
         },
         .FuelwoodHeater => {
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 16.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 16.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_burn_flame("mgs.fuelwood.flame", snap.progress01, ox + 42.0f32, oy + 37.0f32)
             mgs_digital_screen(marrow.rect(ox + 64.0f32, oy + 22.0f32, 100.0f32, 34.0f32))
             mgs_label_dark("mgs.fuelwood.t", "Temp: 620 K", ox + 68.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
@@ -3585,11 +3637,11 @@ priv fn mgs_render_machine_core(
         },
         .HeatGenerator => {
             mgs_tank_gauge(th, "mgs.hgen.lava", "Lava", snap.fl_in_mb, snap.fl_in_cap, mgs_fluid_color(FLUID_LAVA, MGS_COL_LAVA), true, marrow.rect(ox + 8.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 34.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 34.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_digital_screen(marrow.rect(ox + 58.0f32, oy + 22.0f32, 74.0f32, 38.0f32))
             mgs_label_dark("mgs.hgen.out", "Out: 160 FE/t", ox + 61.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
             mgs_label_dark("mgs.hgen.t", mgs_fmt_temp(450_000i64, st.temp_celsius), ox + 61.0f32, oy + 42.0f32, MGS_COL_SCREEN_DIM)
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .SolarGenerator => {
             let sun: bool = st.env.is_day && st.env.sky_visible
@@ -3597,7 +3649,7 @@ priv fn mgs_render_machine_core(
             mgs_digital_screen(marrow.rect(ox + 12.0f32, oy + 22.0f32, 114.0f32, 42.0f32))
             mgs_badge("mgs.sgen.sun", if sun { "SEES SUN" } else { "NO SUN" }, if sun { MGS_COL_AMBER } else { MGS_COL_NONE }, marrow.rect(ox + 18.0f32, oy + 28.0f32, 62.0f32, 12.0f32))
             mgs_label_dark("mgs.sgen.rate", mgs_cat2("Out: ", mgs_fmt_fe_rate(rate)), ox + 18.0f32, oy + 46.0f32, MGS_COL_SCREEN_FG)
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 134.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 134.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .WindGenerator => {
             let alt_clamped: i32 = mgs_clamp_i32(snap.pos_y, 24i32, 256i32)
@@ -3606,28 +3658,28 @@ priv fn mgs_render_machine_core(
             mgs_label_dark("mgs.wgen.y", mgs_cat2("Altitude Y: ", mgs_fmt_i64(snap.pos_y.to_i64())), ox + 16.0f32, oy + 26.0f32, MGS_COL_SCREEN_FG)
             mgs_label_dark("mgs.wgen.rate", mgs_cat2("Out: ", mgs_fmt_fe_rate(wind_fe)), ox + 16.0f32, oy + 38.0f32, MGS_COL_SCREEN_FG)
             mgs_label_dark("mgs.wgen.max", "Peak: 192 FE/t", ox + 16.0f32, oy + 50.0f32, MGS_COL_SCREEN_DIM)
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 134.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 134.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .BioGenerator => {
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 12.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 12.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_tank_gauge(th, "mgs.bgen.fuel", "Bio Fuel", snap.ch_in_mb, 24_000i64, MGS_COL_GREEN, false, marrow.rect(ox + 36.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
             mgs_digital_screen(marrow.rect(ox + 58.0f32, oy + 24.0f32, 72.0f32, 34.0f32))
             mgs_label_dark("mgs.bgen.rate", "Out: 140 FE/t", ox + 61.0f32, oy + 34.0f32, MGS_COL_SCREEN_FG)
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .GasBurningGenerator => {
             let gc: u32 = mgs_resource_color(snap.ch_in_key, mgs_chem_color(CHEM_ETHENE, MGS_COL_AQUA))
             mgs_tank_gauge(th, "mgs.ggen.fuel", mgs_resource_label(snap.ch_in_key, "Ethene"), snap.ch_in_mb, snap.ch_in_cap, gc, false, marrow.rect(ox + 10.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 34.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 34.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_digital_screen(marrow.rect(ox + 58.0f32, oy + 22.0f32, 72.0f32, 40.0f32))
             mgs_label_dark("mgs.ggen.rate", "Out: 800 FE/t", ox + 61.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
             mgs_label_dark("mgs.ggen.burn", "Burn: 1.0 mB/t", ox + 61.0f32, oy + 42.0f32, MGS_COL_SCREEN_DIM)
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .Oredictionificator => {
-            act = mgs_pick(act, mgs_slot(th, "mgs.ored.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 10.0f32, oy + 22.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.ored.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 10.0f32, oy + 22.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", 1.0f32, MEK_RECIPE_MACHINE_CRAFTING, ox + 10.0f32, oy + 42.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.ored.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 10.0f32, oy + 58.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.ored.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 10.0f32, oy + 58.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             let pfx: str = mgs_oredict_prefix(sdk.oredict_prefix_idx)
             if mgs_button(th, "mgs.ored.prefix", pfx, true, marrow.rect(ox + 36.0f32, oy + 18.0f32, 84.0f32, 14.0f32)) {
                 sdk.oredict_prefix_idx = ((sdk.oredict_prefix_idx % MEK_GUI_SDK_OREDICT_PREFIX_COUNT) + 1u8) % MEK_GUI_SDK_OREDICT_PREFIX_COUNT
@@ -3714,10 +3766,10 @@ priv fn mgs_render_machine_core(
         },
         _ => {
             // EnrichmentChamber, Crusher, EnergizedSmelter, Auto.
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 56.0f32, oy + 17.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 56.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 56.0f32, oy + 17.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 56.0f32, oy + 53.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 82.0f32, oy + 35.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
     }
 
@@ -3813,7 +3865,7 @@ priv fn mgs_render_factory(
         }
         act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.factory.in.", li), ik, ia, .Input, li.to_u16(), marrow.rect(lx, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         mgs_progress_bar(th, mgs_fmt_id_idx("mgs.factory.prog.", li), p01, MGS_COL_PROG_FILL, true, marrow.rect(lx + 6.0f32, oy + 40.0f32, 6.0f32, 16.0f32))
-        act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.factory.out.", li), ok, oa, .Output, (16u64 + li).to_u16(), marrow.rect(lx, oy + 58.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.factory.out.", li), ok, oa, .Output, (n_u64 + li).to_u16(), marrow.rect(lx, oy + 58.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         li += 1u64
     }
 
@@ -3828,7 +3880,18 @@ priv fn mgs_render_factory(
         let cc: i64 = if idx != MGS_INDEX_NONE && st.machines.chem_in_cap[idx] > 0i64 { st.machines.chem_in_cap[idx] } else { 10_000i64 }
         let ccol: u32 = mgs_resource_color(ck, mgs_chem_color(CHEM_REDSTONE, MGS_COL_YELLOW))
         mgs_tank_gauge(th, "mgs.factory.sec_gauge", mgs_resource_label(ck, "Extra"), cm, cc, ccol, false, marrow.rect(ox + 7.0f32, oy + 20.0f32, 8.0f32, 56.0f32))
-        act = mgs_pick(act, mgs_slot(th, "mgs.factory.extra", 0u64, 0i64, .Extra, 30u16, marrow.rect(ox + 7.0f32, oy + 78.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let fac_ex_idx: u16 = (2u64 * n_u64).to_u16()
+        let (ex_k, ex_a): (u64, i64) = if idx != MGS_INDEX_NONE && idx < st.machines.extra_slot.len() {
+            let es: resource.ResourceStack = st.machines.extra_slot[idx]
+            if es.key.bits != 0u64 && es.amount > 0i64 {
+                (mgs_display_res_key(st.canonical_item_hashes, es.key), es.amount)
+            } else {
+                mgs_session_slot_display(st, fac_ex_idx)
+            }
+        } else {
+            mgs_session_slot_display(st, fac_ex_idx)
+        }
+        act = mgs_pick(act, mgs_slot(th, "mgs.factory.extra", ex_k, ex_a, .Extra, fac_ex_idx, marrow.rect(ox + 7.0f32, oy + 78.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         if mgs_button(th, "mgs.factory.dump", "D", true, marrow.rect(ox + 17.0f32, oy + 62.0f32, 10.0f32, 14.0f32)) {
             if idx != MGS_INDEX_NONE {
                 st.machines.chem_in_mb[idx] = 0i64
@@ -3905,13 +3968,16 @@ priv fn mgs_render_energy_cube(
     } else {
         (0u64, 0i64, 0u64, 0i64)
     }
+    let ec_sem: MekSemanticSlots = mek_screen_semantic_slots(.EnergyCube)
+    let ec_chg_idx: u16 = ec_sem.input ?? MEK_GUI_SDK_NO_SLOT
+    let ec_dis_idx: u16 = ec_sem.output ?? MEK_GUI_SDK_NO_SLOT
     let act: MekGuiSdkAction = MekGuiSdkAction.none()
-    act = mgs_pick(act, mgs_slot(th, "mgs.ec.charge", ec_ck, ec_ca, .Input, 0u16, marrow.rect(ox + 16.0f32, oy + 34.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.ec.charge", ec_ck, ec_ca, .Input, ec_chg_idx, marrow.rect(ox + 16.0f32, oy + 34.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     mgs_energy_bar(th, "mgs.ec.energy", cube.energy, cube.capacity, cube.max_rate, marrow.rect(ox + 44.0f32, oy + 20.0f32, 16.0f32, 50.0f32))
     mgs_digital_screen(marrow.rect(ox + 66.0f32, oy + 24.0f32, 70.0f32, 38.0f32))
     mgs_label_dark("mgs.ec.stored", text.format_energy_fe(mgs_nonneg(cube.energy)), ox + 69.0f32, oy + 30.0f32, MGS_COL_SCREEN_FG)
     mgs_label_dark("mgs.ec.rate", mgs_cat2("Max ", mgs_fmt_fe_rate(cube.max_rate)), ox + 69.0f32, oy + 44.0f32, MGS_COL_SCREEN_DIM)
-    act = mgs_pick(act, mgs_slot(th, "mgs.ec.discharge", ec_dk, ec_da, .Output, 1u16, marrow.rect(ox + 142.0f32, oy + 34.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.ec.discharge", ec_dk, ec_da, .Output, ec_dis_idx, marrow.rect(ox + 142.0f32, oy + 34.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     act = mgs_pick(act, mgs_player_inventory(th, st, ox + 8.0f32, oy + 73.0f32))
 
     let chrome: MgsChromeSpec = mgs_chrome_default(ox, oy, w, h)
@@ -3970,8 +4036,12 @@ priv fn mgs_render_dynamic_tank(
         a.value_u8 = st.ui.machine_fill_mode
         act = mgs_pick(act, a)
     }
-    act = mgs_pick(act, mgs_slot(th, "mgs.dtank.in", 0u64, 0i64, .Input, 0u16, marrow.rect(ox + 146.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-    act = mgs_pick(act, mgs_slot(th, "mgs.dtank.out", 0u64, 0i64, .Output, 1u16, marrow.rect(ox + 146.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    let dt_in_idx: u16 = mek_screen_slot_index_by_id(.DynamicTank, "input") ?? MEK_GUI_SDK_NO_SLOT
+    let dt_out_idx: u16 = mek_screen_slot_index_by_id(.DynamicTank, "output") ?? MEK_GUI_SDK_NO_SLOT
+    let (dt_ik, dt_ia): (u64, i64) = mgs_session_slot_display(st, dt_in_idx)
+    let (dt_ok, dt_oa): (u64, i64) = mgs_session_slot_display(st, dt_out_idx)
+    act = mgs_pick(act, mgs_slot(th, "mgs.dtank.in", dt_ik, dt_ia, .Input, dt_in_idx, marrow.rect(ox + 146.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.dtank.out", dt_ok, dt_oa, .Output, dt_out_idx, marrow.rect(ox + 146.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     act = mgs_pick(act, mgs_player_inventory(th, st, ox + 8.0f32, oy + 73.0f32))
 
     let chrome: MgsChromeSpec = mgs_chrome_default(ox, oy, w, h)
@@ -4009,8 +4079,20 @@ priv fn mgs_render_standalone_tank(
     let lbl: str = mgs_resource_label(key_b, "Empty")
     let act: MekGuiSdkAction = MekGuiSdkAction.none()
     mgs_tank_gauge(th, "mgs.tank.gauge", lbl, amt, cap, mgs_resource_color(key_b, fb), !is_chemical, marrow.rect(ox + 42.0f32, oy + 18.0f32, 34.0f32, 52.0f32))
-    act = mgs_pick(act, mgs_slot(th, "mgs.tank.in", 0u64, 0i64, .Input, 0u16, marrow.rect(ox + 14.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-    act = mgs_pick(act, mgs_slot(th, "mgs.tank.out", 0u64, 0i64, .Output, 1u16, marrow.rect(ox + 14.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    let tk_in_idx: u16 = if is_chemical {
+        mek_screen_slot_index_by_id(.ChemicalTank, "drain") ?? MEK_GUI_SDK_NO_SLOT
+    } else {
+        mek_screen_slot_index_by_id(.FluidTank, "input") ?? MEK_GUI_SDK_NO_SLOT
+    }
+    let tk_out_idx: u16 = if is_chemical {
+        mek_screen_slot_index_by_id(.ChemicalTank, "fill") ?? MEK_GUI_SDK_NO_SLOT
+    } else {
+        mek_screen_slot_index_by_id(.FluidTank, "output") ?? MEK_GUI_SDK_NO_SLOT
+    }
+    let (tk_ik, tk_ia): (u64, i64) = mgs_session_slot_display(st, tk_in_idx)
+    let (tk_ok, tk_oa): (u64, i64) = mgs_session_slot_display(st, tk_out_idx)
+    act = mgs_pick(act, mgs_slot(th, "mgs.tank.in", tk_ik, tk_ia, .Input, tk_in_idx, marrow.rect(ox + 14.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.tank.out", tk_ok, tk_oa, .Output, tk_out_idx, marrow.rect(ox + 14.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     mgs_label(th, "mgs.tank.vol", mgs_fmt_mb_ratio(amt, cap), ox + 82.0f32, oy + 22.0f32)
     if mgs_button(th, "mgs.tank.fill_mode", mek_gui_fill_mode_name(st.ui.machine_fill_mode), true, marrow.rect(ox + 82.0f32, oy + 36.0f32, 82.0f32, 14.0f32)) {
         st.ui.machine_fill_mode = mek_gui_next_fill_mode(st.ui.machine_fill_mode)
@@ -4611,6 +4693,7 @@ priv fn mgs_render_qio_dashboard(
     let act: MekGuiSdkAction = MekGuiSdkAction.none()
     // Search bar + clear + sort + direction.
     let ir: marrow.InputResult = mgs_text_box(th, "mgs.qio.search", st.ui.qio_search_query, "Search...", 64u32, marrow.rect(ox + 8.0f32, oy + 18.0f32, 84.0f32, 13.0f32))
+    if ir.focused { sdk.text_input_focused = true }
     if ir.changed {
         st.ui.qio_search_query = ir.value.clone()
         st.ui.qio_scroll_y = 0.0f32
@@ -4788,7 +4871,8 @@ priv fn mgs_render_qio_drive_array(
         let col: u64 = di % 6u64
         let row: u64 = di / 6u64
         let occ: bool = aidx != MGS_INDEX_NONE && st.qio_arrays[aidx].slot_occupied[di]
-        act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.qio_arr.drive.", di), if occ { item_key(700u32).bits } else { 0u64 }, if occ { 1i64 } else { 0i64 }, if occ { .Extra } else { .Normal }, (300u64 + di).to_u16(), marrow.rect(ox + 34.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 34.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let drv_idx: u16 = match mek_screen_slot(.QioDriveArray, di) { .Some(sc) => sc.index, .None => MEK_GUI_SDK_NO_SLOT }
+        act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.qio_arr.drive.", di), if occ { item_key(700u32).bits } else { 0u64 }, if occ { 1i64 } else { 0i64 }, if occ { .Extra } else { .Normal }, drv_idx, marrow.rect(ox + 34.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 34.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         di += 1u64
     }
     mgs_progress_bar(th, "mgs.qio_arr.items_bar", mgs_ratio01(icnt, icap), MGS_COL_ENERGY, false, marrow.rect(ox + 8.0f32, oy + 72.0f32, 76.0f32, 7.0f32))
@@ -5178,6 +5262,7 @@ priv fn mgs_render_teleporter(
         ei += 1u64
     }
     let ir: marrow.InputResult = mgs_text_box(th, "mgs.tp.name", st.ui.teleporter_draft_name, "Frequency", 24u32, marrow.rect(ox + 8.0f32, oy + 75.0f32, 68.0f32, 13.0f32))
+    if ir.focused { sdk.text_input_focused = true }
     if ir.changed { st.ui.teleporter_draft_name = ir.value.clone() }
     if mgs_button(th, "mgs.tp.set", "Set", true, marrow.rect(ox + 78.0f32, oy + 75.0f32, 24.0f32, 13.0f32)) {
         if st.ui.teleporter_draft_name.len() > 0u64 {
@@ -5257,6 +5342,7 @@ priv fn mgs_render_entangloporter(
         ei += 1u64
     }
     let ir: marrow.InputResult = mgs_text_box(th, "mgs.qe.name", st.ui.entangle_draft_name, "Freq", 24u32, marrow.rect(ox + 8.0f32, oy + 75.0f32, 64.0f32, 13.0f32))
+    if ir.focused { sdk.text_input_focused = true }
     if ir.changed { st.ui.entangle_draft_name = ir.value.clone() }
     if mgs_button(th, "mgs.qe.set", "Set", true, marrow.rect(ox + 74.0f32, oy + 75.0f32, 26.0f32, 13.0f32)) {
         if st.ui.entangle_draft_name.len() > 0u64 {
@@ -5593,11 +5679,14 @@ priv fn mgs_render_robit(
         while gi < 9u64 {
             let col: u64 = gi % 3u64
             let row: u64 = gi / 3u64
-            act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.robit.craft.", gi), 0u64, 0i64, .Normal, (400u64 + gi).to_u16(), marrow.rect(ox + 34.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 20.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            let rc_idx: u16 = MSE_ROBIT_SLOT_CRAFT_GRID + gi.to_u16()
+            let (rck, rca): (u64, i64) = mgs_session_slot_display(st, rc_idx)
+            act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.robit.craft.", gi), rck, rca, .Normal, rc_idx, marrow.rect(ox + 34.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 20.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             gi += 1u64
         }
         act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", 0.0f32, MEK_RECIPE_MACHINE_CRAFTING, ox + 96.0f32, oy + 39.0f32))
-        act = mgs_pick(act, mgs_slot(th, "mgs.robit.craft.out", 0u64, 0i64, .Output, 409u16, marrow.rect(ox + 128.0f32, oy + 38.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let (rcok, rcoa): (u64, i64) = mgs_session_slot_display(st, MSE_ROBIT_SLOT_CRAFT_OUT)
+        act = mgs_pick(act, mgs_slot(th, "mgs.robit.craft.out", rcok, rcoa, .Output, MSE_ROBIT_SLOT_CRAFT_OUT, marrow.rect(ox + 128.0f32, oy + 38.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     } else if cur_tab == .Inventory {
         let ii: u64 = 0u64
         while ii < 27u64 {
@@ -5609,20 +5698,26 @@ priv fn mgs_render_robit(
             } else {
                 (0u64, 0i64)
             }
-            act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.robit.inv.", ii), ik, ia, .Normal, (410u64 + ii).to_u16(), marrow.rect(ox + 17.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 20.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.robit.inv.", ii), ik, ia, .Normal, MSE_ROBIT_SLOT_INV_START + ii.to_u16(), marrow.rect(ox + 17.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 20.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             ii += 1u64
         }
     } else if cur_tab == .Smelting {
-        act = mgs_pick(act, mgs_slot(th, "mgs.robit.sm_in", 0u64, 0i64, .Input, 440u16, marrow.rect(ox + 56.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let (rsik, rsia): (u64, i64) = mgs_session_slot_display(st, MSE_ROBIT_SLOT_SMELT_IN)
+        act = mgs_pick(act, mgs_slot(th, "mgs.robit.sm_in", rsik, rsia, .Input, MSE_ROBIT_SLOT_SMELT_IN, marrow.rect(ox + 56.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         mgs_burn_flame("mgs.robit.flame", 0.5f32, ox + 58.0f32, oy + 40.0f32)
-        act = mgs_pick(act, mgs_slot(th, "mgs.robit.sm_fuel", 0u64, 0i64, .Extra, 441u16, marrow.rect(ox + 56.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let (rsfk, rsfa): (u64, i64) = mgs_session_slot_display(st, MSE_ROBIT_SLOT_SMELT_FUEL)
+        act = mgs_pick(act, mgs_slot(th, "mgs.robit.sm_fuel", rsfk, rsfa, .Extra, MSE_ROBIT_SLOT_SMELT_FUEL, marrow.rect(ox + 56.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", mgs_ratio01(r_smelt.to_i64(), ROBIT_SMELT_TICKS.to_i64()), machine_kind_to_u32(.EnergizedSmelter), ox + 84.0f32, oy + 38.0f32))
-        act = mgs_pick(act, mgs_slot(th, "mgs.robit.sm_out", 0u64, 0i64, .Output, 442u16, marrow.rect(ox + 118.0f32, oy + 38.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let (rsok, rsoa): (u64, i64) = mgs_session_slot_display(st, MSE_ROBIT_SLOT_SMELT_OUT)
+        act = mgs_pick(act, mgs_slot(th, "mgs.robit.sm_out", rsok, rsoa, .Output, MSE_ROBIT_SLOT_SMELT_OUT, marrow.rect(ox + 118.0f32, oy + 38.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     } else if cur_tab == .Repair {
-        act = mgs_pick(act, mgs_slot(th, "mgs.robit.rp_l", 0u64, 0i64, .Input, 450u16, marrow.rect(ox + 34.0f32, oy + 36.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-        act = mgs_pick(act, mgs_slot(th, "mgs.robit.rp_r", 0u64, 0i64, .Input2, 451u16, marrow.rect(ox + 72.0f32, oy + 36.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let (rrlk, rrla): (u64, i64) = mgs_session_slot_display(st, MSE_ROBIT_SLOT_REPAIR_LEFT)
+        act = mgs_pick(act, mgs_slot(th, "mgs.robit.rp_l", rrlk, rrla, .Input, MSE_ROBIT_SLOT_REPAIR_LEFT, marrow.rect(ox + 34.0f32, oy + 36.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let (rrrk, rrra): (u64, i64) = mgs_session_slot_display(st, MSE_ROBIT_SLOT_REPAIR_RIGHT)
+        act = mgs_pick(act, mgs_slot(th, "mgs.robit.rp_r", rrrk, rrra, .Input2, MSE_ROBIT_SLOT_REPAIR_RIGHT, marrow.rect(ox + 72.0f32, oy + 36.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         mgs_progress_arrow_ex(th, "mgs.robit.rp_arr", 0.0f32, ox + 98.0f32, oy + 37.0f32, false)
-        act = mgs_pick(act, mgs_slot(th, "mgs.robit.rp_out", 0u64, 0i64, .Output, 452u16, marrow.rect(ox + 130.0f32, oy + 36.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let (rrok, rroa): (u64, i64) = mgs_session_slot_display(st, MSE_ROBIT_SLOT_REPAIR_OUT)
+        act = mgs_pick(act, mgs_slot(th, "mgs.robit.rp_out", rrok, rroa, .Output, MSE_ROBIT_SLOT_REPAIR_OUT, marrow.rect(ox + 130.0f32, oy + 36.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         mgs_label(th, "mgs.robit.rp_xp", mgs_cat2("XP Cost: ", mgs_fmt_i64(r_xp.to_i64())), ox + 34.0f32, oy + 62.0f32)
     } else if cur_tab == .Security {
         let cur_sec: u8 = st.ui.machine_security_mode % MEK_SECURITY_MODE_COUNT
@@ -5640,6 +5735,7 @@ priv fn mgs_render_robit(
     } else if cur_tab == .Rename {
         mgs_label(th, "mgs.robit.name_hdr", "Rename Robit:", ox + 16.0f32, oy + 22.0f32)
         let ir: marrow.InputResult = mgs_text_box(th, "mgs.robit.name_input", sdk.robit_name_draft, "Robit", ROBIT_NAME_MAX_BYTES.to_u32(), marrow.rect(ox + 16.0f32, oy + 36.0f32, 164.0f32, 15.0f32))
+        if ir.focused { sdk.text_input_focused = true }
         if ir.changed { sdk.robit_name_draft = ir.value.clone() }
         if mgs_button(th, "mgs.robit.name_apply", "Apply Name", sdk.robit_name_draft.len() > 0u64, marrow.rect(ox + 16.0f32, oy + 56.0f32, 164.0f32, 16.0f32)) {
             if has_a { robit_rename(mut st.robit_aux[ridx], sdk.robit_name_draft) }
@@ -5684,6 +5780,7 @@ pub fn mek_gui_sdk_render_screen(
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
 ) -> MekGuiSdkAction needs { marrow.Ui } {
+    sdk.text_input_focused = false
     mmh_seed_canonical_item_hashes(mut st)
     mgs_draw_backdrop()
     let th: kit_vanilla.VanillaTheme = mgs_theme(st.dark)
@@ -5726,6 +5823,7 @@ pub fn mek_gui_sdk_render_variant(
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
 ) -> MekGuiSdkAction needs { marrow.Ui } {
+    sdk.text_input_focused = false
     mmh_seed_canonical_item_hashes(mut st)
     mgs_draw_backdrop()
     let th: kit_vanilla.VanillaTheme = mgs_theme(st.dark)
