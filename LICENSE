@@ -1,20 +1,6 @@
-This package (`mods/mekanism`) is an unofficial, clean-room Marrow port
-inspired by Mekanism (`mekanism/Mekanism`, including Mekanism: Generators). It
-is not affiliated with, sponsored by, or endorsed by Aidan C. Brady or the
-Mekanism development team.
-
-1. Marrow Clean-Room Code
-All `.blood` source files authored for Marrow in this directory are licensed
-under the MIT License in the repository root `LICENSE` file:
-Copyright (c) 2026 Bloodstream contributors.
-
-2. Upstream Mekanism License (`LICENSE`)
-Preserved verbatim for attribution and any imported upstream runtime assets
-(see `THIRD_PARTY_NOTICES.md` and `ATTRIBUTION.md` for scope and exclusions):
-
 MIT License
 
-Copyright (c) 2017-2025 Aidan C. Brady
+Copyright (c) 2026 MarrowMC contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
