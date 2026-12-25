@@ -1172,6 +1172,36 @@ priv fn mhk_desired_endpoint(
         }
     }
 
+    if bk == .QuantumEntangloporter {
+        if face >= world_pool.FACE_COUNT || mmh_entangle_bound_freq(st, payload).is_none() {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let .Some(ed) = mmh_port_domain_to_entangle(domain) else {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let mode: u8 = st.entangle_nodes[pu].face_modes[ed.to_u64()][face.to_u64()]
+        let acc: u8 = marrow.PORT_ACCESS_NONE
+        if mmh_entangle_mode_can_in(ed, mode) {
+            acc = acc | marrow.PORT_ACCESS_INSERT
+        }
+        if mmh_entangle_mode_can_out(mode) {
+            acc = acc | marrow.PORT_ACCESS_EXTRACT
+        }
+        if acc == marrow.PORT_ACCESS_NONE {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let cap: i64 = if domain == marrow.PORT_DOMAIN_ITEM {
+            ENTANGLE_ITEM_CAP
+        } else if domain == marrow.PORT_DOMAIN_FLUID {
+            mhk_mb_to_units_sat(ENTANGLE_FLUID_CAP_MB)
+        } else if domain == marrow.PORT_DOMAIN_ENERGY {
+            ENTANGLE_ENERGY_CAP_FE
+        } else {
+            ENTANGLE_CHEM_CAP_MB
+        }
+        return (acc, cap)
+    }
+
     if domain == marrow.PORT_DOMAIN_ENERGY {
         let sink_cap: i64 = mmh_standalone_energy_sink_cap(st, bk, payload)
         if sink_cap > 0i64 {
@@ -1180,9 +1210,41 @@ priv fn mhk_desired_endpoint(
             }
             return (mhk_port_mode_to_access(pm) & marrow.PORT_ACCESS_INSERT, sink_cap)
         }
+        let src_cap: i64 = mmh_standalone_energy_source_cap(st, bk, payload)
+        if src_cap > 0i64 {
+            if pm == .Disabled || (kmask & MEK_PORT_MASK_ENERGY) == 0u8 {
+                return (marrow.PORT_ACCESS_NONE, 0i64)
+            }
+            return (mhk_port_mode_to_access(pm) & marrow.PORT_ACCESS_EXTRACT, src_cap)
+        }
     }
 
     (marrow.PORT_ACCESS_NONE, 0i64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mhk_entangle_auto_eject(st: MekModState, payload: u32, domain: u64) -> bool {
+    let pu: u64 = payload.to_u64()
+    if pu >= st.entangle_nodes.len() {
+        return false
+    }
+    let .Some(ed) = mmh_port_domain_to_entangle(domain) else {
+        return false
+    }
+    st.entangle_nodes[pu].auto_eject[ed.to_u64()]
+}
+
+priv fn mhk_entangle_rs_allows(st: MekModState, payload: u32, pos: world_pool.DimPos) -> bool needs { marrow.WorldRead } {
+    let pu: u64 = payload.to_u64()
+    if pu >= st.entangle_nodes.len() {
+        return false
+    }
+    let brm: u8 = st.entangle_nodes[pu].redstone_mode
+    if brm == world_pool.REDSTONE_IGNORE {
+        true
+    } else {
+        world_pool.redstone_allows(brm, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8)
+    }
 }
 
 priv const MHK_ITEM_DROP_CHUNK_MAX: i64 = 256i64
@@ -1581,6 +1643,11 @@ priv fn mhk_push_nb_energy(
     } else if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
         let cube_sim: EnergyCube = st.energy_cubes.cubes[pu]
         EnergyCube.extract(mut cube_sim, cube_sim.max_rate, true)
+    } else if bk == .AdvancedSolarGenerator {
+        let (cur, _): (i64, i64) = mmh_standalone_energy_source_state(st, bk, payload)
+        if cur > 0i64 { mhk_min_i64(cur, MHK_PORT_MAX_ENERGY_FE) } else { 0i64 }
+    } else if bk == .QuantumEntangloporter {
+        mhk_min_i64(mmh_entangle_probe_energy(st, payload), MHK_PORT_MAX_ENERGY_FE)
     } else if bk == .Transmitter {
         if mhk_tx_kind_of(st.transmitters, payload) == .Some(.UniversalCable) {
             if TransmitterGrid.cluster_of(st.transmitters, payload) is .Some(cb) {
@@ -1623,6 +1690,10 @@ priv fn mhk_push_nb_energy(
         let t: i64 = EnergyCube.extract(mut cube, sim, false)
         st.energy_cubes.cubes[pu] = cube
         t
+    } else if bk == .AdvancedSolarGenerator {
+        mmh_standalone_energy_source_extract(mut st, bk, payload, sim, false)
+    } else if bk == .QuantumEntangloporter {
+        mmh_entangle_extract_energy(mut st, payload, sim)
     } else if bk == .Transmitter {
         TransmitterGrid.extract(mut st.transmitters, payload, tx_energy_key(), sim, false)
     } else if mek_block_is_mb_port(bk) {
@@ -1666,6 +1737,10 @@ priv fn mhk_push_nb_energy(
                 cube.energy = mhk_min_i64(resource.sat_add_i64(cube.energy, ret), cube.capacity)
                 st.energy_cubes.cubes[pu] = cube
             }
+        } else if bk == .AdvancedSolarGenerator {
+            mmh_standalone_energy_source_refund(mut st, bk, payload, ret)
+        } else if bk == .QuantumEntangloporter {
+            let _: i64 = mmh_entangle_insert_energy(mut st, payload, ret, false)
         } else if bk == .Transmitter {
             let _: i64 = TransmitterGrid.insert(mut st.transmitters, payload, tx_energy_key(), ret, false)
         } else if mek_block_is_mb_port(bk) {
@@ -1789,6 +1864,10 @@ priv fn mhk_insert_block_energy(
             }
         }
     }
+    if bk == .QuantumEntangloporter {
+        let cap_amt: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ENERGY_FE) }
+        return mmh_entangle_insert_energy(mut st, payload, cap_amt, simulate)
+    }
     if mmh_standalone_energy_sink_cap(st, bk, payload) > 0i64 {
         let cap_amt: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ENERGY_FE) }
         return mmh_standalone_energy_sink_insert(mut st, bk, payload, cap_amt, simulate)
@@ -1853,6 +1932,9 @@ priv fn mhk_push_nb_fluid(
             let cap_r: i64 = if t.tier == MHK_CREATIVE_TIER_U8 { MHK_PORT_MAX_CREATIVE_MB } else { MHK_PORT_MAX_FLUID_MB }
             (t.content_key, mhk_mb_to_units_sat(mhk_min_i64(t.amount_mb, cap_r)), true)
         } else { (0u64, 0i64, true) }
+    } else if bk == .QuantumEntangloporter {
+        let (efk, efv): (u64, i64) = mmh_entangle_probe_fluid(live.state, payload)
+        (efk, mhk_mb_to_units_sat(mhk_min_i64(efv, MHK_PORT_MAX_FLUID_MB)), true)
     } else if bk == .Transmitter {
         if mhk_tx_kind_of(live.state.transmitters, payload) == .Some(.MechanicalPipe) {
             if TransmitterGrid.cluster_of(live.state.transmitters, payload) is .Some(cb) {
@@ -1916,6 +1998,14 @@ priv fn mhk_push_nb_fluid(
             take
         }
         mhk_mb_to_units_sat(took_mb)
+    } else if bk == .QuantumEntangloporter {
+        let req_mb: i64 = mhk_units_to_mb(req_u)
+        let (_, took_mb): (u64, i64) = if req_mb > 0i64 {
+            mmh_entangle_extract_fluid(mut live.state, payload, req_mb)
+        } else {
+            (0u64, 0i64)
+        }
+        mhk_mb_to_units_sat(took_mb)
     } else if bk == .Transmitter {
         TransmitterGrid.extract(mut live.state.transmitters, payload, rk, req_u, false)
     } else if mek_block_is_mb_port(bk) {
@@ -1971,6 +2061,18 @@ priv fn mhk_push_nb_fluid(
                 live.state.standalone_tanks[pu] = t
             }
             let rem_u: i64 = ret_u - mhk_mb_to_units_sat(ret_mb)
+            if rem_u > 0i64 {
+                let skey: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_FLUID)
+                mhk_buf_list_push(mut live.port_saved_bufs, skey, rh, mid, rem_u)
+            }
+        } else if bk == .QuantumEntangloporter {
+            let ret_mb: i64 = mhk_units_to_mb(ret_u)
+            let put_mb: i64 = if ret_mb > 0i64 {
+                mmh_entangle_insert_fluid(mut live.state, payload, fk, ret_mb, false)
+            } else {
+                0i64
+            }
+            let rem_u: i64 = ret_u - mhk_mb_to_units_sat(put_mb)
             if rem_u > 0i64 {
                 let skey: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_FLUID)
                 mhk_buf_list_push(mut live.port_saved_bufs, skey, rh, mid, rem_u)
@@ -2060,6 +2162,12 @@ priv fn mhk_insert_block_fluid(
             st.standalone_tanks[pu] = t
         }
         return mhk_mb_to_units_sat(want_mb)
+    }
+    if bk == .QuantumEntangloporter {
+        let src_mb: i64 = mhk_units_to_mb(amount_u)
+        let cap_mb: i64 = if uncapped { src_mb } else { mhk_min_i64(src_mb, MHK_PORT_MAX_FLUID_MB) }
+        let put_mb: i64 = mmh_entangle_insert_fluid(mut st, payload, rk.bits, cap_mb, simulate)
+        return mhk_mb_to_units_sat(put_mb)
     }
     if bk == .Transmitter {
         if mhk_tx_kind_of(st.transmitters, payload) == .Some(.MechanicalPipe) {
@@ -2265,6 +2373,22 @@ priv fn mhk_push_nb_chem(
             t.content_key = ck
             t.amount_mb = mhk_min_i64(resource.sat_add_i64(t.amount_mb, take - acc), t.capacity_mb)
             st.standalone_tanks[pu] = t
+        }
+        return acc > 0i64
+    }
+    if bk == .QuantumEntangloporter {
+        let (ck, cv): (u64, i64) = mmh_entangle_probe_chem(st, payload)
+        let (rh, mid, sim): (u64, u32, i64) = mhk_sim_push_chem_key(nb_pos, nb, ck, mhk_min_i64(cv, MHK_PORT_MAX_CHEM_MB))
+        if sim <= 0i64 {
+            return false
+        }
+        let (_, took): (u64, i64) = mmh_entangle_extract_chem(mut st, payload, sim)
+        if took <= 0i64 {
+            return false
+        }
+        let acc: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_CHEMICAL, rh, mid, took, false)
+        if acc < took {
+            let _: i64 = mmh_entangle_insert_chem(mut st, payload, ck, took - acc, false)
         }
         return acc > 0i64
     }
@@ -2497,6 +2621,10 @@ priv fn mhk_insert_block_chem(
             st.standalone_tanks[pu] = t
         }
         return take
+    }
+    if bk == .QuantumEntangloporter {
+        let cap_mb: i64 = if uncapped { amount_mb } else { mhk_min_i64(amount_mb, MHK_PORT_MAX_CHEM_MB) }
+        return mmh_entangle_insert_chem(mut st, payload, rk.bits, cap_mb, simulate)
     }
     if bk == .Transmitter {
         if mhk_tx_kind_of(st.transmitters, payload) == .Some(.PressurizedTube) {
@@ -2758,6 +2886,30 @@ priv fn mhk_push_nb_item(
         }
         return acc > 0i64
     }
+    if bk == .QuantumEntangloporter {
+        let stk: resource.ResourceStack = mmh_entangle_probe_item(st, payload)
+        if resource.stack_is_empty(stk) {
+            return false
+        }
+        let want: i64 = mhk_min_i64(stk.amount, MHK_PORT_MAX_ITEMS)
+        let (rh, mid): (u64, u32) = mhk_item_key_to_port(mut st, stk.key)
+        if rh == 0u64 {
+            return false
+        }
+        let sim: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, want, true)
+        if sim <= 0i64 {
+            return false
+        }
+        let ex: resource.ResourceStack = mmh_entangle_extract_item(mut st, payload, sim)
+        if ex.amount <= 0i64 {
+            return false
+        }
+        let acc: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, ex.amount, false)
+        if acc < ex.amount {
+            let _: i64 = mmh_entangle_insert_item(mut st, payload, stk.key, ex.amount - acc, false)
+        }
+        return acc > 0i64
+    }
     false
 }
 
@@ -2799,6 +2951,10 @@ priv fn mhk_insert_block_item(
         }
         let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, mhk_qio_rate_of(st.qio_nodes, pu)) }
         return QioManager.insert(mut st.qio, fk, rk, want, simulate)
+    }
+    if bk == .QuantumEntangloporter {
+        let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ITEMS) }
+        return mmh_entangle_insert_item(mut st, payload, rk, want, simulate)
     }
     0i64
 }
@@ -2916,6 +3072,54 @@ priv fn mhk_reclaim_into_block_at(
     mhk_insert_block_any(mut st, bk, payload, pos, pm, domain, resource_hash, meta_id, amount, false, uncapped)
 }
 
+priv fn mhk_tx_relay_mek_sink(
+    st: MekModState,
+    d2: u32,
+    opp2: u8,
+    dst_node: u32,
+    f2: u8,
+    nb2_pos: world_pool.DimPos,
+) -> Option<(MekBlockKind, u32)> needs { marrow.WorldRead } {
+    let d2u: u64 = d2.to_u64()
+    if d2u >= st.world_payload.len()
+        || d2u >= st.world_pool.dense_kind.len()
+        || world_pool.SidePortTable.is_wrench_disabled(st.ports, d2, opp2)
+    {
+        return .None
+    }
+    let .Some(bk2) = mek_block_kind_from_u16(st.world_pool.dense_kind[d2u]) else {
+        return .None
+    }
+    let pay2: u32 = st.world_payload[d2u]
+    if bk2 == .Machine {
+        let pm2: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, d2, opp2)
+        if (world_pool.SidePortTable.get_kind_mask(st.ports, d2, opp2) & MEK_PORT_MASK_ITEM) != 0u8
+            && world_pool.PortMode.can_input(pm2)
+        {
+            return .Some((.Machine, pay2))
+        }
+        return .None
+    }
+    if bk2 == .QuantumEntangloporter {
+        let pu: u64 = pay2.to_u64()
+        if mmh_entangle_bound_freq(st, pay2).is_none() || !mhk_entangle_rs_allows(st, pay2, nb2_pos) {
+            return .None
+        }
+        let mode: u8 = st.entangle_nodes[pu].face_modes[ENTANGLE_DOMAIN_ITEM.to_u64()][opp2.to_u64()]
+        if !mmh_entangle_mode_can_in(ENTANGLE_DOMAIN_ITEM, mode) {
+            return .None
+        }
+        let tx_fm: u8 = TransmitterGrid.face_mode(st.transmitters, dst_node, f2)
+        let ejects_back: bool = mmh_entangle_mode_can_out(mode)
+            && st.entangle_nodes[pu].auto_eject[ENTANGLE_DOMAIN_ITEM.to_u64()]
+        if tx_fm == TX_FACE_NONE || tx_fm == TX_FACE_PULL || (tx_fm == TX_FACE_NORMAL && ejects_back) {
+            return .None
+        }
+        return .Some((.QuantumEntangloporter, pay2))
+    }
+    .None
+}
+
 priv fn mhk_relay_transporter_item(
     mut st: MekModState,
     src_node: u32,
@@ -2948,27 +3152,20 @@ priv fn mhk_relay_transporter_item(
                                 if world_pool.WorldPool.get_at(st.world_pool, nb2_pos) is .Some(h2) {
                                     if resource.key_kind(rk) == .Some(.Item) {
                                         if world_pool.WorldPool.dense_of(st.world_pool, h2) is .Some(d2) {
-                                            let d2u: u64 = d2.to_u64()
                                             let opp2: u8 = graph.dir_opposite(f2)
                                             let pm2: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, d2, opp2)
-                                            if d2u < st.world_payload.len()
-                                                && mek_block_kind_from_u16(st.world_pool.dense_kind[d2u]) == .Some(.Machine)
-                                                && !world_pool.SidePortTable.is_wrench_disabled(st.ports, d2, opp2)
-                                                && (world_pool.SidePortTable.get_kind_mask(st.ports, d2, opp2) & MEK_PORT_MASK_ITEM) != 0u8
-                                                && world_pool.PortMode.can_input(pm2)
-                                            {
-                                                let m_pay: u32 = st.world_payload[d2u]
+                                            if mhk_tx_relay_mek_sink(st, d2, opp2, dst_node, f2, nb2_pos) is .Some((sink_bk, m_pay)) {
                                                 let can_fold: bool = src_view.meta_id != MHK_DROP_META_ID_INVALID
                                                     && mmh_state_can_fold_item(mut st, src_view.resource_hash, src_view.meta_id)
                                                 let can_fit: i64 = if can_fold {
-                                                    mhk_insert_block_item(mut st, .Machine, m_pay, pm2, rk, want, true, true)
+                                                    mhk_insert_block_item(mut st, sink_bk, m_pay, pm2, rk, want, true, true)
                                                 } else {
                                                     0i64
                                                 }
                                                 if can_fit > 0i64 {
                                                     let got: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src_view.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, can_fit, false)
                                                     if got > 0i64 {
-                                                        let put: i64 = mhk_insert_block_item(mut st, .Machine, m_pay, pm2, rk, got, false, true)
+                                                        let put: i64 = mhk_insert_block_item(mut st, sink_bk, m_pay, pm2, rk, got, false, true)
                                                         if put > 0i64 {
                                                             let _: bool = mmh_state_try_bind_item(mut st, src_view.resource_hash, src_view.meta_id)
                                                         }
@@ -3085,20 +3282,13 @@ priv fn mhk_relay_self_transporter_item(
                             if world_pool.WorldPool.get_at(st.world_pool, nb2_pos) is .Some(h2) {
                                 if resource.key_kind(rk) == .Some(.Item) {
                                     if world_pool.WorldPool.dense_of(st.world_pool, h2) is .Some(d2) {
-                                        let d2u: u64 = d2.to_u64()
                                         let opp2: u8 = graph.dir_opposite(f2)
                                         let pm2: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, d2, opp2)
-                                        if d2u < st.world_payload.len()
-                                            && mek_block_kind_from_u16(st.world_pool.dense_kind[d2u]) == .Some(.Machine)
-                                            && !world_pool.SidePortTable.is_wrench_disabled(st.ports, d2, opp2)
-                                            && (world_pool.SidePortTable.get_kind_mask(st.ports, d2, opp2) & MEK_PORT_MASK_ITEM) != 0u8
-                                            && world_pool.PortMode.can_input(pm2)
-                                        {
-                                            let m_pay: u32 = st.world_payload[d2u]
+                                        if mhk_tx_relay_mek_sink(st, d2, opp2, dst_node, f2, nb2_pos) is .Some((sink_bk, m_pay)) {
                                             let can_fold: bool = src_view.meta_id != MHK_DROP_META_ID_INVALID
                                                 && mmh_state_can_fold_item(mut st, src_view.resource_hash, src_view.meta_id)
                                             let can_fit: i64 = if can_fold {
-                                                mhk_insert_block_item(mut st, .Machine, m_pay, pm2, rk, want, true, true)
+                                                mhk_insert_block_item(mut st, sink_bk, m_pay, pm2, rk, want, true, true)
                                             } else {
                                                 0i64
                                             }
@@ -3106,7 +3296,7 @@ priv fn mhk_relay_self_transporter_item(
                                                 if !mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - can_fit) {
                                                     return false
                                                 }
-                                                let put: i64 = mhk_insert_block_item(mut st, .Machine, m_pay, pm2, rk, can_fit, false, true)
+                                                let put: i64 = mhk_insert_block_item(mut st, sink_bk, m_pay, pm2, rk, can_fit, false, true)
                                                 if put > 0i64 {
                                                     let _: bool = mmh_state_try_bind_item(mut st, src_view.resource_hash, src_view.meta_id)
                                                 }
@@ -3233,28 +3423,45 @@ priv fn mhk_relay_machine_out_via_transporter(
         return false
     }
     let mdu: u64 = m_d.to_u64()
-    if mdu >= st.world_pool.dense_kind.len()
-        || mdu >= st.world_payload.len()
-        || mek_block_kind_from_u16(st.world_pool.dense_kind[mdu]) != .Some(.Machine)
-    {
+    if mdu >= st.world_pool.dense_kind.len() || mdu >= st.world_payload.len() {
         return false
     }
-    let m_idx: u64 = st.world_payload[mdu].to_u64()
-    if m_idx >= st.machines.output_inv.len() || !mhk_inv_has_any_item(st.machines.output_inv[m_idx]) {
+    let .Some(src_bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[mdu]) else {
         return false
     }
+    let is_qe: bool = src_bk == .QuantumEntangloporter
+    if src_bk != .Machine && !is_qe {
+        return false
+    }
+    let m_pay: u32 = st.world_payload[mdu]
+    let m_idx: u64 = m_pay.to_u64()
     let opp: u8 = graph.dir_opposite(tx_face)
-    if world_pool.SidePortTable.is_wrench_disabled(st.ports, m_d, opp)
-        || (world_pool.SidePortTable.get_kind_mask(st.ports, m_d, opp) & MEK_PORT_MASK_ITEM) == 0u8
-    {
+    if world_pool.SidePortTable.is_wrench_disabled(st.ports, m_d, opp) {
         return false
     }
-    let m_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, m_d, opp)
     let t_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, tx_dense, tx_face)
-    let can_pull: bool = (fmode == TX_FACE_PULL && m_pm != .Disabled)
-        || (world_pool.PortMode.can_output(m_pm) && world_pool.PortMode.can_input(t_pm))
-    if !can_pull {
-        return false
+    if is_qe {
+        if resource.stack_is_empty(mmh_entangle_probe_item(st, m_pay)) {
+            return false
+        }
+        let qm: u8 = st.entangle_nodes[m_idx].face_modes[ENTANGLE_DOMAIN_ITEM.to_u64()][opp.to_u64()]
+        let qe_ae: bool = st.entangle_nodes[m_idx].auto_eject[ENTANGLE_DOMAIN_ITEM.to_u64()]
+        if !mmh_entangle_mode_can_out(qm) || !world_pool.PortMode.can_input(t_pm) || (!qe_ae && fmode != TX_FACE_PULL) {
+            return false
+        }
+    } else {
+        if m_idx >= st.machines.output_inv.len() || !mhk_inv_has_any_item(st.machines.output_inv[m_idx]) {
+            return false
+        }
+        if (world_pool.SidePortTable.get_kind_mask(st.ports, m_d, opp) & MEK_PORT_MASK_ITEM) == 0u8 {
+            return false
+        }
+        let m_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, m_d, opp)
+        let can_pull: bool = (fmode == TX_FACE_PULL && m_pm != .Disabled)
+            || (world_pool.PortMode.can_output(m_pm) && world_pool.PortMode.can_input(t_pm))
+        if !can_pull {
+            return false
+        }
     }
     let tx_rs: u8 = world_pool.SidePortTable.get_redstone_mode(st.ports, tx_dense, tx_face)
     if tx_rs != world_pool.REDSTONE_IGNORE
@@ -3268,7 +3475,11 @@ priv fn mhk_relay_machine_out_via_transporter(
     {
         return false
     }
-    if m_idx < st.machines.redstone_mode.len() {
+    if is_qe {
+        if !mhk_entangle_rs_allows(st, m_pay, nb_pos) {
+            return false
+        }
+    } else if m_idx < st.machines.redstone_mode.len() {
         let brm: u8 = st.machines.redstone_mode[m_idx]
         if brm != world_pool.REDSTONE_IGNORE
             && !world_pool.redstone_allows(brm, marrow.WorldRead.redstone_get(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z) > 0u8)
@@ -3280,10 +3491,14 @@ priv fn mhk_relay_machine_out_via_transporter(
     if rate <= 0i64 {
         return false
     }
-    let slots: u64 = resource.Inventory.slot_count(st.machines.output_inv[m_idx])
+    let slots: u64 = if is_qe { 1u64 } else { resource.Inventory.slot_count(st.machines.output_inv[m_idx]) }
     let s: u64 = 0u64
     while s < slots {
-        let stk: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[m_idx], s)
+        let stk: resource.ResourceStack = if is_qe {
+            mmh_entangle_probe_item(st, m_pay)
+        } else {
+            resource.Inventory.get(st.machines.output_inv[m_idx], s)
+        }
         if !resource.stack_is_empty(stk) {
             let want: i64 = mhk_min_i64(stk.amount, rate)
             let (out_hash, out_mid): (u64, u32) = mhk_item_key_to_port(mut st, stk.key)
@@ -3310,11 +3525,19 @@ priv fn mhk_relay_machine_out_via_transporter(
                                         if mhk_nb_allows_insert(nb2) {
                                             let sim: i64 = mhk_min_i64(marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, out_hash, out_mid, want, true), want)
                                             if sim > 0i64 {
-                                                let ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.output_inv[m_idx], s, sim, false)
+                                                let ex: resource.ResourceStack = if is_qe {
+                                                    mmh_entangle_extract_item(mut st, m_pay, sim)
+                                                } else {
+                                                    resource.Inventory.extract_at(mut st.machines.output_inv[m_idx], s, sim, false)
+                                                }
                                                 if ex.amount > 0i64 {
                                                     let acc: i64 = marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, out_hash, out_mid, ex.amount, false)
                                                     if acc < ex.amount {
-                                                        let _: i64 = resource.Inventory.insert_at(mut st.machines.output_inv[m_idx], s, stk.key, ex.amount - acc, false)
+                                                        if is_qe {
+                                                            let _: i64 = mmh_entangle_insert_item(mut st, m_pay, stk.key, ex.amount - acc, false)
+                                                        } else {
+                                                            let _: i64 = resource.Inventory.insert_at(mut st.machines.output_inv[m_idx], s, stk.key, ex.amount - acc, false)
+                                                        }
                                                     }
                                                     if acc > 0i64 {
                                                         return true
@@ -3327,12 +3550,20 @@ priv fn mhk_relay_machine_out_via_transporter(
                                             let sim_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, opp2, dst_rk, want, true)
                                             let can_put: i64 = mhk_min_i64(if sim_tr.moved > 0i64 { sim_tr.moved } else { 0i64 }, want)
                                             if can_put > 0i64 {
-                                                let ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.output_inv[m_idx], s, can_put, false)
+                                                let ex: resource.ResourceStack = if is_qe {
+                                                    mmh_entangle_extract_item(mut st, m_pay, can_put)
+                                                } else {
+                                                    resource.Inventory.extract_at(mut st.machines.output_inv[m_idx], s, can_put, false)
+                                                }
                                                 if ex.amount > 0i64 {
                                                     let put_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, opp2, dst_rk, ex.amount, false)
                                                     let put: i64 = mhk_min_i64(if put_tr.moved > 0i64 { put_tr.moved } else { 0i64 }, ex.amount)
                                                     if put < ex.amount {
-                                                        let _: i64 = resource.Inventory.insert_at(mut st.machines.output_inv[m_idx], s, stk.key, ex.amount - put, false)
+                                                        if is_qe {
+                                                            let _: i64 = mmh_entangle_insert_item(mut st, m_pay, stk.key, ex.amount - put, false)
+                                                        } else {
+                                                            let _: i64 = resource.Inventory.insert_at(mut st.machines.output_inv[m_idx], s, stk.key, ex.amount - put, false)
+                                                        }
                                                     }
                                                     if put > 0i64 {
                                                         return true
@@ -3677,6 +3908,8 @@ pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.
                                 } else if bk == .EnergyCube && payload.to_u64() < live.state.energy_cubes.redstone_mode.len() {
                                     let brm: u8 = live.state.energy_cubes.redstone_mode[payload.to_u64()]
                                     if brm == world_pool.REDSTONE_IGNORE { true } else { world_pool.redstone_allows(brm, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8) }
+                                } else if bk == .QuantumEntangloporter {
+                                    mhk_entangle_rs_allows(live.state, payload, pos)
                                 } else {
                                     true
                                 }
@@ -3688,7 +3921,9 @@ pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.
                                             let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, face, dom)
                                             if nb.present {
                                                 let pushed: bool = false
-                                                if (acc & marrow.PORT_ACCESS_EXTRACT) != 0u8 {
+                                                let can_push: bool = (acc & marrow.PORT_ACCESS_EXTRACT) != 0u8
+                                                    && (bk != .QuantumEntangloporter || mhk_entangle_auto_eject(live.state, payload, dom))
+                                                if can_push {
                                                     pushed = if dom == marrow.PORT_DOMAIN_ENERGY {
                                                         mhk_push_nb_energy(mut live.state, bk, payload, pos, nb_pos, nb)
                                                     } else if dom == marrow.PORT_DOMAIN_FLUID {
@@ -3702,7 +3937,12 @@ pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.
                                                         moved_ops += 1u32
                                                     }
                                                 }
-                                                if !pushed && (acc & marrow.PORT_ACCESS_INSERT) != 0u8 {
+                                                // Avoid 2-tick ping-pong when an auto-ejecting SIDE_BOTH QE faces a BOTH neighbor;
+                                                // explicit external port_insert pushes still drain via mhk_drain_self_port above.
+                                                let qe_no_bounce: bool = bk == .QuantumEntangloporter
+                                                    && can_push
+                                                    && (nb.access & marrow.PORT_ACCESS_INSERT) != 0u8
+                                                if !pushed && !qe_no_bounce && (acc & marrow.PORT_ACCESS_INSERT) != 0u8 {
                                                     let pulled: bool = if dom == marrow.PORT_DOMAIN_ENERGY {
                                                         mhk_pull_nb_energy(mut live, bk, payload, pos, face, nb_pos, nb)
                                                     } else if dom == marrow.PORT_DOMAIN_FLUID {
@@ -10262,6 +10502,9 @@ pub fn mek_apply_gui_sdk_action(
                         live.state.qio_arrays[pu].freq = .Some(fk)
                     }
                 }
+            }
+            if mhk_selected_block_info(live.state) is .Some((.QuantumEntangloporter, _)) {
+                let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
             }
             changed = true
         },

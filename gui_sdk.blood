@@ -2361,6 +2361,7 @@ priv fn mgs_write_side_mode(mut st: MekModState, mut sdk: MekGuiSdkState, target
         let node: EntangloporterNode = st.entangle_nodes[idx]
         let _: bool = EntangloporterNode.set_face_mode(mut node, d, f, m % 5u8)
         st.entangle_nodes[idx] = node
+        mmh_sync_entangloporter_ports_by_idx(mut st, idx)
     }
 }
 
@@ -5405,6 +5406,9 @@ priv fn mgs_render_entangloporter(
     let node_rs: u8 = node.redstone_mode
     if has {
         st.entangle_nodes[nidx] = move node
+        if cf >= 0i32 && cf < 6i32 {
+            mmh_sync_entangloporter_ports_by_idx(mut st, nidx)
+        }
     }
 
     act = mgs_pick(act, mgs_slot(th, "mgs.qe.item", mgs_display_res_key(st.canonical_item_hashes, ch.item.key), ch.item.amount, .Normal, 0u16, marrow.rect(ox + 178.0f32, oy + 18.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
