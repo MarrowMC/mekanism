@@ -2709,6 +2709,18 @@ priv fn mmh_apply_default_tx_ports(mut st: MekModState, dense: u32, tx_kind: TxK
     }
 }
 
+priv fn mmh_apply_default_energy_sink_ports(mut st: MekModState, dense: u32, kind: MekBlockKind) {
+    // Keep the block's full native domain mask so non-energy transmitters (such as
+    // Mechanical Pipes on Electric Pumps and Thermodynamic Conductors on Resistive
+    // Heaters) keep rendering endpoint arms in `render_live.blood`.
+    let mask: u8 = mrl_block_default_port_mask(kind) | MEK_PORT_MASK_ENERGY
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, .Input)
+        f += 1u8
+    }
+}
+
 /// Sets the `SideMode` on `face` (`0..=5`) of the machine or Energy Cube at `(dim, x, y, z)`,
 /// updating both `side_cfg` and `st.ports`. Returns `false` if absent or out of range.
 pub fn set_block_side_mode(
@@ -4009,7 +4021,7 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
             } else {
                 MEK_WORLD_PAYLOAD_NONE
             }
-            if mmh_insert_world_block(mut st, dim, x, y, z, kind, flags, payload).is_none() {
+            let .Some((_, dense)) = mmh_insert_world_block(mut st, dim, x, y, z, kind, flags, payload) else {
                 if kind == .DigitalMiner {
                     let _: Option<MinerState> = try { .Some(st.miners.pop()?) } catch { std.NotFound { .. } => .None }
                     let _: Option<resource.Inventory> = try { .Some(st.miner_out_invs.pop()?) } catch { std.NotFound { .. } => .None }
@@ -4055,6 +4067,9 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                     let _: Option<MekUtilityBlockState> = try { .Some(st.utilities.pop()?) } catch { std.NotFound { .. } => .None }
                 }
                 return false
+            }
+            if mmh_standalone_energy_sink_cap(st, kind, payload) > 0i64 {
+                mmh_apply_default_energy_sink_ports(mut st, dense, kind)
             }
             if kind == .TeleporterFrame {
                 mmh_refresh_nearby_teleporter_frames(mut st, dim, x, y, z)
@@ -5167,8 +5182,94 @@ pub fn extract_machine_output(mut st: MekModState, x: i32, y: i32, z: i32, max_a
     extract_machine_output_dim(mut st, 0i32, x, y, z, max_amount)
 }
 
-/// Inserts up to `amount` FE into the machine, Energy Cube, Universal Cable, or formed
-/// multiblock (`InductionMatrix` / `Sps`) at `(dim, x, y, z)`. Returns accepted FE.
+@budget(max_heap_allocs: 0)
+priv fn mmh_is_powered_utility_kind(kind: MekBlockKind) -> bool {
+    kind == .ModificationStation
+        || kind == .DimensionalStabilizer
+        || kind == .SeismicVibrator
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_standalone_energy_sink_state(st: MekModState, bk: MekBlockKind, payload: u32) -> (i64, i64) {
+    let idx: u64 = payload.to_u64()
+    if bk == .DigitalMiner && idx < st.miners.len() {
+        (st.miners[idx].energy, st.miners[idx].energy_cap)
+    } else if bk == .FormulaicAssemblicator && idx < st.assemblicators.len() {
+        (st.assemblicators[idx].energy, st.assemblicators[idx].energy_cap)
+    } else if bk == .Chargepad && idx < st.chargepads.len() {
+        (st.chargepads[idx].energy, st.chargepads[idx].energy_cap)
+    } else if bk == .Teleporter && idx < st.tp_blocks.len() {
+        (st.tp_blocks[idx].energy, st.tp_blocks[idx].energy_cap)
+    } else if bk == .Laser && idx < st.lasers.len() {
+        (st.lasers[idx].energy, st.lasers[idx].energy_cap)
+    } else if bk == .ResistiveHeater && idx < st.heaters.len() && st.heaters[idx].is_resistive {
+        (st.heaters[idx].energy, st.heaters[idx].energy_cap)
+    } else if (bk == .ElectricPump || bk == .FluidicPlenisher) && idx < st.pumps.len() {
+        (st.pumps[idx].energy, st.pumps[idx].energy_cap)
+    } else if mmh_is_aux_machine_kind(bk) && idx < st.aux_machines.len() {
+        (st.aux_machines[idx].energy, st.aux_machines[idx].energy_cap)
+    } else if mmh_is_powered_utility_kind(bk) && idx < st.utilities.len() {
+        (st.utilities[idx].energy, st.utilities[idx].energy_cap)
+    } else {
+        (0i64, 0i64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_standalone_energy_sink_cap(st: MekModState, bk: MekBlockKind, payload: u32) -> i64 {
+    let (_, cap): (i64, i64) = mmh_standalone_energy_sink_state(st, bk, payload)
+    if cap > 0i64 { cap } else { 0i64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_standalone_energy_sink_insert(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let (cur, cap): (i64, i64) = mmh_standalone_energy_sink_state(st, bk, payload)
+    if cap <= 0i64 || cur < 0i64 || cur >= cap {
+        return 0i64
+    }
+    let space: i64 = cap - cur
+    let take: i64 = if amount < space { amount } else { space }
+    if take <= 0i64 || simulate {
+        return take
+    }
+    let next: i64 = cur + take
+    let idx: u64 = payload.to_u64()
+    if bk == .DigitalMiner {
+        st.miners[idx].energy = next
+    } else if bk == .FormulaicAssemblicator {
+        st.assemblicators[idx].energy = next
+    } else if bk == .Chargepad {
+        st.chargepads[idx].energy = next
+    } else if bk == .Teleporter {
+        st.tp_blocks[idx].energy = next
+    } else if bk == .Laser {
+        st.lasers[idx].energy = next
+    } else if bk == .ResistiveHeater {
+        st.heaters[idx].energy = next
+    } else if bk == .ElectricPump || bk == .FluidicPlenisher {
+        st.pumps[idx].energy = next
+    } else if mmh_is_aux_machine_kind(bk) {
+        st.aux_machines[idx].energy = next
+    } else if mmh_is_powered_utility_kind(bk) {
+        st.utilities[idx].energy = next
+    } else {
+        return 0i64
+    }
+    take
+}
+
+/// Inserts up to `amount` FE into the machine, Energy Cube, standalone energy sink,
+/// Universal Cable, or formed multiblock (`InductionMatrix` / `Sps`) at `(dim, x, y, z)`.
+/// Returns accepted FE.
 pub fn insert_block_energy(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32, amount: i64) -> i64 {
     if amount <= 0i64 {
         return 0i64
@@ -5186,53 +5287,8 @@ pub fn insert_block_energy(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32
     if bk == .Machine && idx < st.machines.energy.len() {
         return MekMachinePool.insert_energy(mut st.machines, idx, amount)
     }
-    if bk == .DigitalMiner && idx < st.miners.len() {
-        let cur: i64 = st.miners[idx].energy
-        let cap: i64 = st.miners[idx].energy_cap
-        let space: i64 = if cap > cur { cap - cur } else { 0i64 }
-        let take: i64 = if amount < space { amount } else { space }
-        st.miners[idx].energy = cur + take
-        return take
-    }
-    if bk == .Laser && idx < st.lasers.len() {
-        let cur: i64 = st.lasers[idx].energy
-        let cap: i64 = st.lasers[idx].energy_cap
-        let space: i64 = if cap > cur { cap - cur } else { 0i64 }
-        let take: i64 = if amount < space { amount } else { space }
-        st.lasers[idx].energy = cur + take
-        return take
-    }
-    if bk == .ResistiveHeater && idx < st.heaters.len() {
-        let cur: i64 = st.heaters[idx].energy
-        let cap: i64 = st.heaters[idx].energy_cap
-        let space: i64 = if cap > cur { cap - cur } else { 0i64 }
-        let take: i64 = if amount < space { amount } else { space }
-        st.heaters[idx].energy = cur + take
-        return take
-    }
-    if (bk == .ElectricPump || bk == .FluidicPlenisher) && idx < st.pumps.len() {
-        let cur: i64 = st.pumps[idx].energy
-        let cap: i64 = st.pumps[idx].energy_cap
-        let space: i64 = if cap > cur { cap - cur } else { 0i64 }
-        let take: i64 = if amount < space { amount } else { space }
-        st.pumps[idx].energy = cur + take
-        return take
-    }
-    if mmh_is_aux_machine_kind(bk) && idx < st.aux_machines.len() {
-        let cur: i64 = st.aux_machines[idx].energy
-        let cap: i64 = st.aux_machines[idx].energy_cap
-        let space: i64 = if cap > cur { cap - cur } else { 0i64 }
-        let take: i64 = if amount < space { amount } else { space }
-        st.aux_machines[idx].energy = cur + take
-        return take
-    }
-    if mmh_is_utility_kind(bk) && idx < st.utilities.len() {
-        let cur: i64 = st.utilities[idx].energy
-        let cap: i64 = st.utilities[idx].energy_cap
-        let space: i64 = if cap > cur { cap - cur } else { 0i64 }
-        let take: i64 = if amount < space { amount } else { space }
-        st.utilities[idx].energy = cur + take
-        return take
+    if mmh_standalone_energy_sink_cap(st, bk, payload) > 0i64 {
+        return mmh_standalone_energy_sink_insert(mut st, bk, payload, amount, false)
     }
     if bk == .Transmitter && idx < st.transmitters.node_kind.len() {
         if st.transmitters.node_kind[idx] == tx_kind_to_u8(.UniversalCable) {
@@ -9534,6 +9590,13 @@ priv fn mmh_resync_companion_pools_after_load(mut st: MekModState, from_mtlv: bo
                     st.world_payload[i] = st.utilities.len().to_u32()
                     st.utilities.push(mmh_new_utility(bk))
                 }
+            }
+            // Backfill default input ports for standalone energy sinks loaded from
+            // older saves that left all 6 faces unconfigured (modes and masks zero).
+            if mmh_standalone_energy_sink_cap(st, bk, st.world_payload[i]) > 0i64
+                && !mhk_block_has_explicit_port_cfg(st.ports, i)
+            {
+                mmh_apply_default_energy_sink_ports(mut st, i.to_u32(), bk)
             }
         }
         i += 1u64

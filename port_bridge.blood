@@ -1,8 +1,8 @@
 namespace mekanism
 
 // Zero-allocation `world_pool.SidePortTable.auto_eject_pairs` bridge connecting
-// `TransmitterGrid` and `TransitRing` to adjacent machines, Energy Cubes, and
-// formed multiblock valves/ports during `on_server_tick`.
+// `TransmitterGrid` and `TransitRing` to adjacent machines, Energy Cubes,
+// standalone energy sinks, and formed multiblock valves/ports during `on_server_tick`.
 //
 // All private items use the `mpbr_` / `MPBR_` prefix.
 
@@ -184,7 +184,7 @@ priv fn mpbr_insert_energy_in(mut st: MekModState, bk: MekBlockKind, payload: u3
             0i64
         }
     } else {
-        0i64
+        mmh_standalone_energy_sink_insert(mut st, bk, payload, amount, false)
     }
 }
 
@@ -1324,8 +1324,8 @@ priv fn mpbr_step_item_into_transporter(
 }
 
 /// Bridges `world_pool.SidePortTable.auto_eject_pairs` between placed machines, Energy Cubes,
-/// formed multiblock valves/ports, and `TransmitterGrid` / `TransitRing` with zero heap
-/// allocations once `st.eject_pairs` is warmed up.
+/// standalone energy sinks, formed multiblock valves/ports, and `TransmitterGrid` / `TransitRing`
+/// with zero heap allocations once `st.eject_pairs` is warmed up.
 pub fn mek_step_port_transfers(mut st: MekModState) {
     let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
     if st.transit_arrivals.len() > 0u64 {
