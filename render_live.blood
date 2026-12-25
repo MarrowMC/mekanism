@@ -124,6 +124,7 @@ pub const MEK_PART_DIGITAL_MINER: u16 = 19u16
 
 priv const MRL_NONE_U32: u32 = 0xFFFF_FFFFu32
 priv const MRL_MESH_FLAG_UNSHADED: u16 = 1u16 << 4u16
+priv const MRL_MESH_FLAG_TRANSLUCENT: u16 = 1u16 << 5u16
 priv const MRL_BEAM_PIXEL_WIDTH: u16 = 1u16 << 0u16
 priv const MRL_SQRT_HALF: f32 = 0.70710678f32
 priv const MRL_VB_INIT_VERTS: u64 = 1_024u64
@@ -364,6 +365,12 @@ pub struct MekRenderCache {
     priv white_tex_tried: bool,
     /// `true` after `palette_tex_id` upload was attempted (avoids retrying on mock `0` refusal).
     priv palette_tex_tried: bool,
+    /// Lazy-uploaded stitched RGBA8 atlas built from bundled Mekanism PNGs (`0` when unavailable).
+    priv atlas_tex_id: u32,
+    /// `true` after `atlas_tex_id` build/upload was attempted for the current cache epoch.
+    priv atlas_tried: bool,
+    /// Cached sprite-slot UV metadata for `atlas_tex_id` (CPU RGBA8 pixels are dropped after upload).
+    priv atlas: MekRenderAtlas,
     /// Deferred non-zero `Gpu` custom texture handles queued by `invalidate` for deletion.
     priv pending_tex_deletes: Vec<u32>,
 }
@@ -422,6 +429,9 @@ pub fn MekRenderCache.with_capacity(inst_cap: u64, line_cap: u64) -> MekRenderCa
         palette_tex_id: 0u32,
         white_tex_tried: false,
         palette_tex_tried: false,
+        atlas_tex_id: 0u32,
+        atlas_tried: false,
+        atlas: MekRenderAtlas.new(),
         pending_tex_deletes: Vec.new<u32>(),
     }
 }
@@ -484,6 +494,9 @@ priv fn mrl_zero_handle_slots(mut cache: MekRenderCache) {
     cache.palette_tex_id = 0u32
     cache.white_tex_tried = false
     cache.palette_tex_tried = false
+    cache.atlas_tex_id = 0u32
+    cache.atlas_tried = false
+    MekRenderAtlas.clear(mut cache.atlas)
 }
 
 priv fn mrl_unregister_if_nonzero(mesh_id: u32) needs { marrow.Gpu } {
@@ -581,8 +594,10 @@ pub fn MekRenderCache.invalidate(mut cache: MekRenderCache) {
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s15)
     let wt: u32 = cache.white_tex_id
     let pt: u32 = cache.palette_tex_id
+    let at: u32 = cache.atlas_tex_id
     mrl_queue_unregister_if_nonzero(mut cache.pending_tex_deletes, wt)
     mrl_queue_unregister_if_nonzero(mut cache.pending_tex_deletes, pt)
+    mrl_queue_unregister_if_nonzero(mut cache.pending_tex_deletes, at)
     mrl_zero_handle_slots(mut cache)
 }
 
@@ -624,7 +639,26 @@ pub fn MekRenderCache.release_gpu_handles(mut cache: MekRenderCache) needs { mar
     mrl_unregister_if_nonzero(cache.digital_miner_id)
     mrl_delete_tex_if_nonzero(cache.white_tex_id)
     mrl_delete_tex_if_nonzero(cache.palette_tex_id)
+    mrl_delete_tex_if_nonzero(cache.atlas_tex_id)
     mrl_zero_handle_slots(mut cache)
+}
+
+/// Returns the live GPU handle of the stitched Mekanism PNG atlas, or `0` when using fallback textures.
+@budget(max_heap_allocs: 0)
+pub fn MekRenderCache.atlas_tex_handle(cache: MekRenderCache) -> u32 {
+    cache.atlas_tex_id
+}
+
+/// Returns the number of populated sprite slots (`0..=64`) in the active stitched atlas.
+@budget(max_heap_allocs: 0)
+pub fn MekRenderCache.atlas_loaded_count(cache: MekRenderCache) -> u32 {
+    cache.atlas.loaded_count
+}
+
+/// Returns `(width, height)` in texels of the active stitched atlas, or `(0, 0)` when inactive.
+@budget(max_heap_allocs: 0)
+pub fn MekRenderCache.atlas_dims(cache: MekRenderCache) -> (u32, u32) {
+    (cache.atlas.width, cache.atlas.height)
 }
 
 /// Returns the cached `Gpu` handle for transmitter `(kind, tier, flags, conn_mask_6)`, or `0` if unregistered.
@@ -986,43 +1020,131 @@ pub fn mek_emit_wind_gen_rotor_v32(mut vb: mesh.Vertex32Builder, uv: mesh.Sprite
     mrl_emit_wind_gen_rotor_colored_v32(mut vb, uv, uv, uv)
 }
 
-priv fn mrl_emit_solar_gen_colored_v32(
+priv fn mrl_emit_energy_cube_plate_faces_v32(
     mut vb: mesh.Vertex32Builder,
-    uv_base: mesh.SpriteUv,
-    uv_stalk: mesh.SpriteUv,
-    uv_cell: mesh.SpriteUv,
+    is_out: bool,
+    f_bridge: mesh.FaceUvs,
+    f_port: mesh.FaceUvs,
+    f_bezel: mesh.FaceUvs,
+    f_led: mesh.FaceUvs,
+    tier_u8: u8,
 ) -> u32 {
     let q: u32 = 0u32
-    q += vb.emit_box_px(0.0f32, 0.0f32, 0.0f32, 16.0f32, 6.0f32, 16.0f32, mesh.FaceUvs.uniform(uv_base), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(6.0f32, 6.0f32, 6.0f32, 10.0f32, 11.0f32, 10.0f32, mesh.FaceUvs.uniform(uv_stalk), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(1.0f32, 11.0f32, 1.0f32, 15.0f32, 13.0f32, 15.0f32, mesh.FaceUvs.uniform(uv_cell), mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
+    let led_mat: u8 = if is_out { MEK_MAT_PORT_OUTPUT } else { MEK_MAT_PORT_INPUT }
+    q += vb.emit_box_px(
+        -4.75f32, -2.75f32, 6.0f32,
+        4.75f32, 2.75f32, 7.0f32,
+        f_bridge, mesh.FACE_MASK_ALL & ~mesh.FACE_MASK_SOUTH, MEK_MAT_FRAME, tier_u8,
+    )
+    q += vb.emit_box_px(
+        -4.0f32, -4.0f32, 7.0f32,
+        4.0f32, 4.0f32, 7.75f32,
+        f_port, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, tier_u8,
+    )
+    q += vb.emit_box_px(
+        -2.0f32, -2.0f32, 7.75f32,
+        2.0f32, 2.0f32, 8.0f32,
+        f_bezel, mesh.FACE_MASK_ALL & ~mesh.FACE_MASK_NORTH, led_mat, tier_u8,
+    )
+    if is_out {
+        q += vb.emit_box_px(
+            -4.75f32, -0.5f32, 7.1f32,
+            -4.25f32, 0.5f32, 7.9f32,
+            f_led, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, tier_u8,
+        )
+        q += vb.emit_box_px(
+            4.25f32, -0.5f32, 7.1f32,
+            4.75f32, 0.5f32, 7.9f32,
+            f_led, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, tier_u8,
+        )
+    }
+    q
+}
+
+priv fn mrl_emit_wind_gen_base_atlas_v32(mut cache: MekRenderCache) -> u32 {
+    let s: u32 = MEK_ATLAS_SPR_WIND_GEN
+    let base_top = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 26.0f32, 64.0f32, 42.0f32, 80.0f32, 84.0f32, 84.0f32, MRL_PAL_TURBINE_CASING)
+    let base_port = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 42.0f32, 64.0f32, 58.0f32, 80.0f32, 84.0f32, 84.0f32, MRL_PAL_DARK_STEEL)
+    let base_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 26.0f32, 64.0f32, 42.0f32, 68.0f32, 84.0f32, 84.0f32, MRL_PAL_TURBINE_CASING)
+    let ped = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 42.0f32, 50.0f32, 58.0f32, 62.0f32, 84.0f32, 84.0f32, MRL_PAL_GUNMETAL)
+    let dark = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 42.0f32, 44.0f32, 62.0f32, 50.0f32, 84.0f32, 84.0f32, MRL_PAL_DARK_STEEL)
+    let collar = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 0.0f32, 76.0f32, 12.0f32, 79.0f32, 84.0f32, 84.0f32, MRL_PAL_GUNMETAL)
+    let rear_port = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 43.0f32, 26.0f32, 51.0f32, 34.0f32, 84.0f32, 84.0f32, MRL_PAL_PORT_CYAN)
+    let mast_a = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 0.0f32, 6.0f32, 5.0f32, 74.0f32, 84.0f32, 84.0f32, MRL_PAL_STEEL)
+    let mast_b = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 5.0f32, 6.0f32, 10.0f32, 74.0f32, 84.0f32, 84.0f32, MRL_PAL_OSMIUM)
+    let conduit = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 74.0f32, 2.0f32, 82.0f32, 70.0f32, 84.0f32, 84.0f32, MRL_PAL_GUNMETAL)
+    let nac_top = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 29.0f32, 0.0f32, 43.0f32, 10.0f32, 84.0f32, 84.0f32, MRL_PAL_TIN_BLADE)
+    let nac_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 20.0f32, 10.0f32, 29.0f32, 16.0f32, 84.0f32, 84.0f32, MRL_PAL_TURBINE_CASING)
+    let nac_vent = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 29.0f32, 10.0f32, 35.0f32, 16.0f32, 84.0f32, 84.0f32, MRL_PAL_GUNMETAL)
+
+    let f_base = mesh.FaceUvs.top_bottom_side(base_top, base_port, base_side)
+    let f_ped = mesh.FaceUvs.uniform(ped)
+    let f_dark = mesh.FaceUvs.uniform(dark)
+    let f_col = mesh.FaceUvs.uniform(collar)
+    let f_port = mesh.FaceUvs.with_face(mesh.FaceUvs.uniform(dark), prim.FACE_SOUTH, rear_port)
+    let f_mast_lo = mesh.FaceUvs { faces: [dark, dark, conduit, mast_a, mast_a, mast_a] }
+    let f_mast_hi = mesh.FaceUvs { faces: [dark, dark, conduit, mast_b, mast_b, mast_b] }
+    let f_nac = mesh.FaceUvs { faces: [nac_top, nac_top, nac_vent, nac_vent, nac_side, nac_side] }
+    let f_vent = mesh.FaceUvs.uniform(nac_vent)
+    let f_fin = mesh.FaceUvs.uniform(nac_top)
+
+    let q: u32 = 0u32
+    q += cache.scratch_vb.emit_box_px(0.5f32, 0.02f32, 0.5f32, 15.5f32, 3.8f32, 15.5f32, f_base, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += cache.scratch_vb.emit_box_px(3.0f32, 3.8f32, 3.0f32, 13.0f32, 6.2f32, 13.0f32, f_ped, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += cache.scratch_vb.emit_box_px(4.25f32, 6.2f32, 4.25f32, 11.75f32, 10.5f32, 11.75f32, f_dark, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += cache.scratch_vb.emit_box_px(4.8f32, 3.8f32, 11.75f32, 11.2f32, 9.8f32, 14.7f32, f_dark, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, 0u8)
+    q += cache.scratch_vb.emit_box_px(6.0f32, 4.8f32, 14.7f32, 10.0f32, 8.8f32, 15.1f32, f_port, mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
+    q += cache.scratch_vb.emit_box_px(5.25f32, 10.5f32, 5.25f32, 10.75f32, 38.0f32, 10.75f32, f_mast_lo, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += cache.scratch_vb.emit_box_px(4.85f32, 37.5f32, 4.85f32, 11.15f32, 40.0f32, 11.15f32, f_col, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += cache.scratch_vb.emit_box_px(6.25f32, 40.0f32, 6.25f32, 9.75f32, 67.0f32, 9.75f32, f_mast_hi, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += cache.scratch_vb.emit_box_px(5.25f32, 66.5f32, 5.25f32, 10.75f32, 68.5f32, 10.75f32, f_col, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += cache.scratch_vb.emit_box_px(5.0f32, 68.0f32, 3.0f32, 11.0f32, 76.0f32, 13.0f32, f_nac, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += cache.scratch_vb.emit_box_px(5.75f32, 76.0f32, 4.0f32, 10.25f32, 76.75f32, 12.0f32, f_dark, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += cache.scratch_vb.emit_box_px(5.5f32, 69.0f32, 1.25f32, 10.5f32, 75.0f32, 3.0f32, f_vent, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, 0u8)
+    q += cache.scratch_vb.emit_box_px(7.25f32, 69.0f32, -1.5f32, 8.75f32, 75.0f32, 1.25f32, f_fin, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
+    q += cache.scratch_vb.emit_box_px(6.25f32, 70.25f32, 13.0f32, 9.75f32, 73.75f32, 13.8f32, f_col, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
+    q
+}
+
+priv fn mrl_emit_solar_gen_faces_v32(
+    mut vb: mesh.Vertex32Builder,
+    f_base: mesh.FaceUvs,
+    f_stalk: mesh.FaceUvs,
+    f_panel: mesh.FaceUvs,
+) -> u32 {
+    let q: u32 = 0u32
+    q += vb.emit_box_px(0.0f32, 0.0f32, 0.0f32, 16.0f32, 6.0f32, 16.0f32, f_base, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(6.0f32, 6.0f32, 6.0f32, 10.0f32, 11.0f32, 10.0f32, f_stalk, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(1.0f32, 11.0f32, 1.0f32, 15.0f32, 13.0f32, 15.0f32, f_panel, mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
     q
 }
 
 /// Appends the single-block Solar Generator base, stalk, and photovoltaic panel into `vb`.
 pub fn mek_emit_solar_gen_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
-    mrl_emit_solar_gen_colored_v32(mut vb, uv, uv, uv)
+    let f = mesh.FaceUvs.uniform(uv)
+    mrl_emit_solar_gen_faces_v32(mut vb, f, f, f)
 }
 
-priv fn mrl_emit_adv_solar_gen_colored_v32(
+priv fn mrl_emit_adv_solar_gen_faces_v32(
     mut vb: mesh.Vertex32Builder,
-    uv_base: mesh.SpriteUv,
-    uv_col: mesh.SpriteUv,
-    uv_arm: mesh.SpriteUv,
-    uv_cell: mesh.SpriteUv,
+    f_base: mesh.FaceUvs,
+    f_col: mesh.FaceUvs,
+    f_arm: mesh.FaceUvs,
+    f_panel: mesh.FaceUvs,
 ) -> u32 {
     let q: u32 = 0u32
-    q += vb.emit_box_px(1.0f32, 0.0f32, 1.0f32, 15.0f32, 6.0f32, 15.0f32, mesh.FaceUvs.uniform(uv_base), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(5.0f32, 6.0f32, 5.0f32, 11.0f32, 34.0f32, 11.0f32, mesh.FaceUvs.uniform(uv_col), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(1.0f32, 0.0f32, 1.0f32, 15.0f32, 6.0f32, 15.0f32, f_base, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(5.0f32, 6.0f32, 5.0f32, 11.0f32, 34.0f32, 11.0f32, f_col, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
     // Cross-arm and 3 photovoltaic panel segments spanning 3x3 blocks (`[-14..30]` px).
-    q += vb.emit_box_px(-14.0f32, 32.0f32, 5.0f32, 30.0f32, 35.0f32, 11.0f32, mesh.FaceUvs.uniform(uv_arm), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(-15.0f32, 35.0f32, -15.0f32, 31.0f32, 37.5f32, 31.0f32, mesh.FaceUvs.uniform(uv_cell), mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
+    q += vb.emit_box_px(-14.0f32, 32.0f32, 5.0f32, 30.0f32, 35.0f32, 11.0f32, f_arm, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(-15.0f32, 35.0f32, -15.0f32, 31.0f32, 37.5f32, 31.0f32, f_panel, mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
     q
 }
 
 /// Appends the 3-block-tall, 3x3-wide Advanced Solar Generator pedestal, column, and panel wing into `vb`.
 pub fn mek_emit_adv_solar_gen_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
-    mrl_emit_adv_solar_gen_colored_v32(mut vb, uv, uv, uv, uv)
+    let f = mesh.FaceUvs.uniform(uv)
+    mrl_emit_adv_solar_gen_faces_v32(mut vb, f, f, f, f)
 }
 
 /// Appends a unit Dynamic Tank liquid volume (`[-8, 0, -8]..[8, 16, 8]` px) anchored at its bottom center.
@@ -1104,28 +1226,29 @@ pub fn mek_emit_fusion_plasma_torus_v32(mut vb: mesh.Vertex32Builder, uv: mesh.S
     q
 }
 
-/// Appends the 3x2x3 Digital Miner chassis, drill core, side support pods, and console monitor into `vb`.
-priv fn mrl_emit_digital_miner_colored_v32(
+priv fn mrl_emit_digital_miner_faces_v32(
     mut vb: mesh.Vertex32Builder,
-    uv_chassis: mesh.SpriteUv,
-    uv_drill: mesh.SpriteUv,
-    uv_hood: mesh.SpriteUv,
-    uv_screen: mesh.SpriteUv,
+    f_chassis: mesh.FaceUvs,
+    f_drill: mesh.FaceUvs,
+    f_hood: mesh.FaceUvs,
+    f_screen: mesh.FaceUvs,
 ) -> u32 {
     let q: u32 = 0u32
     // Central main chassis.
-    q += vb.emit_box_px(-14.0f32, 2.0f32, -14.0f32, 30.0f32, 26.0f32, 30.0f32, mesh.FaceUvs.uniform(uv_chassis), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(-14.0f32, 2.0f32, -14.0f32, 30.0f32, 26.0f32, 30.0f32, f_chassis, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
     // Lower teleporting drill head.
-    q += vb.emit_box_px(2.0f32, 0.0f32, 2.0f32, 14.0f32, 2.0f32, 14.0f32, mesh.FaceUvs.uniform(uv_drill), mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, 0u8)
+    q += vb.emit_box_px(2.0f32, 0.0f32, 2.0f32, 14.0f32, 2.0f32, 14.0f32, f_drill, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, 0u8)
     // Upper cooling hood.
-    q += vb.emit_box_px(-8.0f32, 26.0f32, -8.0f32, 24.0f32, 32.0f32, 24.0f32, mesh.FaceUvs.uniform(uv_hood), mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
+    q += vb.emit_box_px(-8.0f32, 26.0f32, -8.0f32, 24.0f32, 32.0f32, 24.0f32, f_hood, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
     // Front console screen panel.
-    q += vb.emit_box_px(1.0f32, 10.0f32, 30.0f32, 15.0f32, 22.0f32, 31.5f32, mesh.FaceUvs.uniform(uv_screen), mesh.FACE_MASK_ALL, MEK_MAT_PORT_OUTPUT, 0u8)
+    q += vb.emit_box_px(1.0f32, 10.0f32, 30.0f32, 15.0f32, 22.0f32, 31.5f32, f_screen, mesh.FACE_MASK_ALL, MEK_MAT_PORT_OUTPUT, 0u8)
     q
 }
 
+/// Appends the 3x2x3 Digital Miner chassis, drill core, upper hood, and console monitor into `vb`.
 pub fn mek_emit_digital_miner_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
-    mrl_emit_digital_miner_colored_v32(mut vb, uv, uv, uv, uv)
+    let f = mesh.FaceUvs.uniform(uv)
+    mrl_emit_digital_miner_faces_v32(mut vb, f, f, f, f)
 }
 
 // ---------------------------------------------------------------------------
@@ -1383,26 +1506,41 @@ priv fn mrl_ensure_palette_tex(mut cache: MekRenderCache) -> u32 needs { marrow.
     }
     cache.palette_tex_tried = true
     let px: [u8; 64] = [255u8; 64]
-    mrl_put_pal_swatch(mut px, MRL_PAL_WHITE.to_u64(), 0xFFFF_FFFFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_DARK_STEEL.to_u64(), 0x3A3E_45FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_TURBINE_CASING.to_u64(), 0x7A83_8EFFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_STEEL.to_u64(), 0x6E73_7AFFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_OSMIUM.to_u64(), 0x9AA9_B8FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_GUNMETAL.to_u64(), 0x2C30_38FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_TIN_BLADE.to_u64(), 0xEAEE_F4FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_SOLAR_CELL.to_u64(), 0x223B_6EFFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_BASIC.to_u64(), 0x32E0_64FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_ADV.to_u64(), 0xF044_44FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_ELITE.to_u64(), 0x3B82_F6FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_ULT.to_u64(), 0xA855_F7FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_CREATIVE.to_u64(), 0xE040_FBFFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_PORT_CYAN.to_u64(), 0x38BD_F8FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_ENERGY_GREEN.to_u64(), 0x4EFF_88FFu32)
-    mrl_put_pal_swatch(mut px, MRL_PAL_TX_WINDOW.to_u64(), 0x555E_6BFFu32)
+    let i: u32 = 0u32
+    while i < MRL_PAL_COUNT {
+        mrl_put_pal_swatch(mut px, i.to_u64(), mra_pal_swatch_rgba(i))
+        i += 1u32
+    }
     let tid: u32 = marrow.Gpu.texture_upload_rgba8(MRL_PAL_COUNT, 1u32, px, marrow.TEX_FLAG_NEAREST)
     cache.palette_tex_id = tid
     tid
 }
+
+priv fn mrl_ensure_atlas_tex(mut cache: MekRenderCache) -> u32 needs { marrow.Gpu, marrow.Assets } {
+    if cache.atlas_tex_id != 0u32 || cache.atlas_tried {
+        return cache.atlas_tex_id
+    }
+    cache.atlas_tried = true
+    let built: MekAtlasBuild = mek_build_render_atlas()
+    if built.meta.loaded_count == 0u32 || built.rgba.len() == 0u64 {
+        return 0u32
+    }
+    let tid: u32 = marrow.Gpu.texture_upload_rgba8(
+        built.meta.width,
+        built.meta.height,
+        built.rgba.view_of(),
+        marrow.TEX_FLAG_NEAREST,
+    )
+    if tid != 0u32 {
+        cache.atlas = move built.meta
+        cache.atlas_tex_id = tid
+    }
+    tid
+}
+
+priv const MRL_TEX_WHITE: u8 = 0u8
+priv const MRL_TEX_PALETTE: u8 = 1u8
+priv const MRL_TEX_ATLAS: u8 = 2u8
 
 priv fn mrl_finalize_register_textured(
     mut cache: MekRenderCache,
@@ -1410,7 +1548,7 @@ priv fn mrl_finalize_register_textured(
     asset_hash: u64,
     quads: u32,
     flags: u32,
-    use_palette: bool,
+    tex_mode: u8,
 ) -> u32 needs { marrow.Gpu } {
     if quads == 0u32
         || cache.scratch_vb.verts.len() == 0u64
@@ -1430,7 +1568,9 @@ priv fn mrl_finalize_register_textured(
     cache.last_built_indices = cache.scratch_vb.index_count()
     cache.last_built_hash = mrl_hash_vb(cache.scratch_vb)
     if id != 0u32 {
-        let tid: u32 = if use_palette {
+        let tid: u32 = if tex_mode == MRL_TEX_ATLAS && cache.atlas_tex_id != 0u32 {
+            cache.atlas_tex_id
+        } else if tex_mode == MRL_TEX_PALETTE || tex_mode == MRL_TEX_ATLAS {
             mrl_ensure_palette_tex(mut cache)
         } else {
             mrl_ensure_white_tex(mut cache)
@@ -1451,7 +1591,7 @@ priv fn mrl_finalize_register_with_flags(
     quads: u32,
     flags: u32,
 ) -> u32 needs { marrow.Gpu } {
-    mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, flags, false)
+    mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, flags, MRL_TEX_WHITE)
 }
 
 priv fn mrl_finalize_register(
@@ -1460,16 +1600,18 @@ priv fn mrl_finalize_register(
     asset_hash: u64,
     quads: u32,
 ) -> u32 needs { marrow.Gpu } {
-    mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, 0u32, false)
+    mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, 0u32, MRL_TEX_WHITE)
 }
 
-priv fn mrl_finalize_register_palette(
+priv fn mrl_finalize_register_atlas_or_palette(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
     asset_hash: u64,
     quads: u32,
+    use_atlas: bool,
 ) -> u32 needs { marrow.Gpu } {
-    mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, 0u32, true)
+    let mode: u8 = if use_atlas { MRL_TEX_ATLAS } else { MRL_TEX_PALETTE }
+    mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, 0u32, mode)
 }
 
 priv fn mrl_tx_face_mode_get(packed: u16, dir: u8) -> u8 {
@@ -1581,28 +1723,50 @@ priv fn mrl_push_box_lines(
 // 6. Lazy mesh-handle ensure helpers (reusing `pack_builder` `mek_emit_*_v32`)
 // ---------------------------------------------------------------------------
 
+priv fn mrl_tier_pal_idx(tu: u8) -> u32 {
+    if tu == 0u8 { MRL_PAL_TIER_BASIC }
+    else if tu == 1u8 { MRL_PAL_TIER_ADV }
+    else if tu == 2u8 { MRL_PAL_TIER_ELITE }
+    else if tu == 3u8 { MRL_PAL_TIER_ULT }
+    else { MRL_PAL_TIER_CREATIVE }
+}
+
 priv fn mrl_ensure_energy_cube_frame(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
     tier: Tier,
-) -> u32 needs { marrow.Gpu } {
+) -> u32 needs { marrow.Gpu, marrow.Assets } {
     let tu: u8 = tier_to_u8(tier)
     let ti: u64 = tu.to_u64()
     if cache.energy_cube_frame_ids[ti] != 0u32 {
         stats.cache_hits += 1u32
         return cache.energy_cube_frame_ids[ti]
     }
-    mesh.Vertex32Builder.clear(mut cache.scratch_vb)
+    let use_atlas: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
     let disabled: [world_pool.PortMode; 6] = [.Disabled; 6]
-    let corner_uv: mesh.SpriteUv = mrl_tier_pal_uv(tu)
-    let ec_uvs: MekEnergyCubeUvs = MekEnergyCubeUvs {
-        frame: mrl_pal_uv(MRL_PAL_DARK_STEEL),
-        corner: corner_uv,
-        port: mrl_pal_uv(MRL_PAL_GUNMETAL),
-        port_led: mrl_pal_uv(MRL_PAL_PORT_CYAN),
-        led: corner_uv,
-        core: mrl_pal_uv(MRL_PAL_ENERGY_GREEN),
+    let tier_pal: u32 = mrl_tier_pal_idx(tu)
+    let ec_uvs: MekEnergyCubeUvs = if use_atlas {
+        let core_slot: u32 = if tier == .Creative { MEK_ATLAS_SPR_EC_CORE_CREATIVE } else { MEK_ATLAS_SPR_EC_CORE }
+        MekEnergyCubeUvs {
+            frame: MekRenderAtlas.sprite_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_EC_FRAME, MRL_PAL_DARK_STEEL),
+            corner: MekRenderAtlas.sprite_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_EC_CORNER_BASE + tu.to_u32(), tier_pal),
+            port: MekRenderAtlas.sprite_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_PORT_OUT, MRL_PAL_GUNMETAL),
+            port_led: MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_PORTS, 2.0f32, 2.0f32, 6.0f32, 6.0f32, 16.0f32, 16.0f32, MRL_PAL_PORT_CYAN),
+            led: MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_LEDS, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 16.0f32, 16.0f32, tier_pal),
+            core: MekRenderAtlas.sprite_uv_or_pal(cache.atlas, core_slot, MRL_PAL_ENERGY_GREEN),
+        }
+    } else {
+        let corner_uv: mesh.SpriteUv = mrl_tier_pal_uv(tu)
+        MekEnergyCubeUvs {
+            frame: mrl_pal_uv(MRL_PAL_DARK_STEEL),
+            corner: corner_uv,
+            port: mrl_pal_uv(MRL_PAL_GUNMETAL),
+            port_led: mrl_pal_uv(MRL_PAL_PORT_CYAN),
+            led: corner_uv,
+            core: mrl_pal_uv(MRL_PAL_ENERGY_GREEN),
+        }
     }
+    mesh.Vertex32Builder.clear(mut cache.scratch_vb)
     let q: u32 = mek_emit_energy_cube_mesh_v32(
         mut cache.scratch_vb,
         tier,
@@ -1611,7 +1775,7 @@ priv fn mrl_ensure_energy_cube_frame(
         ec_uvs,
     )
     cache.last_energy_cube_quads[ti] = q
-    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash(mrl_energy_cube_path(tu)), q)
+    let id: u32 = mrl_finalize_register_atlas_or_palette(mut cache, mut stats, mrl_asset_hash(mrl_energy_cube_path(tu)), q, use_atlas)
     cache.energy_cube_frame_ids[ti] = id
     id
 }
@@ -1619,14 +1783,27 @@ priv fn mrl_ensure_energy_cube_frame(
 priv fn mrl_ensure_energy_cube_core(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
-) -> u32 needs { marrow.Gpu } {
+) -> u32 needs { marrow.Gpu, marrow.Assets } {
     if cache.energy_cube_core_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.energy_cube_core_id
     }
+    let has_core: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
+        && MekRenderAtlas.has(cache.atlas, MEK_ATLAS_SPR_EC_CORE)
+    let uv: mesh.SpriteUv = if has_core {
+        MekRenderAtlas.sprite_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_EC_CORE, MRL_PAL_WHITE)
+    } else {
+        mesh.SpriteUv.full()
+    }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mek_emit_energy_cube_core_v32(mut cache.scratch_vb, mesh.SpriteUv.full(), 0u8)
-    let id: u32 = mrl_finalize_register_with_flags(mut cache, mut stats, mrl_asset_hash("mekanism:block/energy_cube/core"), q, MRL_MESH_FLAG_UNSHADED.to_u32())
+    let q: u32 = mek_emit_energy_cube_core_v32(mut cache.scratch_vb, uv, 0u8)
+    let flags: u32 = if has_core {
+        (MRL_MESH_FLAG_UNSHADED | MRL_MESH_FLAG_TRANSLUCENT).to_u32()
+    } else {
+        MRL_MESH_FLAG_UNSHADED.to_u32()
+    }
+    let mode: u8 = if has_core { MRL_TEX_ATLAS } else { MRL_TEX_WHITE }
+    let id: u32 = mrl_finalize_register_textured(mut cache, mut stats, mrl_asset_hash("mekanism:block/energy_cube/core"), q, flags, mode)
     cache.energy_cube_core_id = id
     id
 }
@@ -1635,26 +1812,42 @@ priv fn mrl_ensure_energy_cube_plate(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
     is_out: bool,
-) -> u32 needs { marrow.Gpu } {
-    if is_out {
-        if cache.energy_cube_plate_out_id != 0u32 {
-            stats.cache_hits += 1u32
-            return cache.energy_cube_plate_out_id
-        }
-        mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-        let q: u32 = mek_emit_energy_cube_plate_v32(mut cache.scratch_vb, true, MekEnergyCubeUvs.full(), 0u8)
-        let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/energy_cube/port_output"), q)
-        cache.energy_cube_plate_out_id = id
-        return id
-    }
-    if cache.energy_cube_plate_in_id != 0u32 {
+) -> u32 needs { marrow.Gpu, marrow.Assets } {
+    let existing: u32 = if is_out { cache.energy_cube_plate_out_id } else { cache.energy_cube_plate_in_id }
+    if existing != 0u32 {
         stats.cache_hits += 1u32
-        return cache.energy_cube_plate_in_id
+        return existing
     }
-    mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mek_emit_energy_cube_plate_v32(mut cache.scratch_vb, false, MekEnergyCubeUvs.full(), 0u8)
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/energy_cube/port_input"), q)
-    cache.energy_cube_plate_in_id = id
+    let port_slot: u32 = if is_out { MEK_ATLAS_SPR_PORT_OUT } else { MEK_ATLAS_SPR_PORT_IN }
+    let has_port: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
+        && MekRenderAtlas.has(cache.atlas, port_slot)
+    let q: u32 = if has_port {
+        let br_face = MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_EC_FRAME, 0.0f32, 0.0f32, 10.0f32, 6.0f32, 16.0f32, 16.0f32, MRL_PAL_DARK_STEEL)
+        let br_rim = MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_EC_FRAME, 0.0f32, 0.0f32, 10.0f32, 1.0f32, 16.0f32, 16.0f32, MRL_PAL_DARK_STEEL)
+        let p_front = MekRenderAtlas.sprite_uv_or_pal(cache.atlas, port_slot, MRL_PAL_GUNMETAL)
+        let p_back = MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_PORTS, 8.0f32, 0.0f32, 16.0f32, 8.0f32, 16.0f32, 16.0f32, MRL_PAL_GUNMETAL)
+        let p_rim = MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_PORTS, 0.0f32, 0.0f32, 8.0f32, 1.0f32, 16.0f32, 16.0f32, MRL_PAL_GUNMETAL)
+        let sock = MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_PORTS, 2.0f32, 2.0f32, 6.0f32, 6.0f32, 16.0f32, 16.0f32, MRL_PAL_GUNMETAL)
+        let sock_rim = MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_PORTS, 2.0f32, 2.0f32, 6.0f32, 3.0f32, 16.0f32, 16.0f32, MRL_PAL_GUNMETAL)
+        let led_uv = MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_LEDS, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 16.0f32, 16.0f32, MRL_PAL_ENERGY_GREEN)
+        let f_bridge = mesh.FaceUvs { faces: [br_rim, br_rim, br_face, br_face, br_rim, br_rim] }
+        let f_port = mesh.FaceUvs { faces: [p_rim, p_rim, p_back, p_front, p_rim, p_rim] }
+        let f_bezel = mesh.FaceUvs { faces: [sock_rim, sock_rim, sock, sock, sock_rim, sock_rim] }
+        let f_led = mesh.FaceUvs.uniform(led_uv)
+        mesh.Vertex32Builder.clear(mut cache.scratch_vb)
+        mrl_emit_energy_cube_plate_faces_v32(mut cache.scratch_vb, is_out, f_bridge, f_port, f_bezel, f_led, 0u8)
+    } else {
+        mesh.Vertex32Builder.clear(mut cache.scratch_vb)
+        mek_emit_energy_cube_plate_v32(mut cache.scratch_vb, is_out, MekEnergyCubeUvs.full(), 0u8)
+    }
+    let path: str = if is_out { "mekanism:block/energy_cube/port_output" } else { "mekanism:block/energy_cube/port_input" }
+    let mode: u8 = if has_port { MRL_TEX_ATLAS } else { MRL_TEX_WHITE }
+    let id: u32 = mrl_finalize_register_textured(mut cache, mut stats, mrl_asset_hash(path), q, 0u32, mode)
+    if is_out {
+        cache.energy_cube_plate_out_id = id
+    } else {
+        cache.energy_cube_plate_in_id = id
+    }
     id
 }
 
@@ -1718,6 +1911,50 @@ priv fn mrl_tx_palette_uvs(kind: TxKind, variant: u8) -> MekTransmitterUvs {
     }
 }
 
+priv fn mrl_tx_atlas_uvs(a: MekRenderAtlas, kind: TxKind, variant: u8) -> (MekTransmitterUvs, mesh.SpriteUv) {
+    let v: u8 = if variant < 22u8 { variant } else { 21u8 }
+    let c_slot: u32 = MEK_ATLAS_SPR_TX_CENTER_BASE + v.to_u32()
+    let s_slot: u32 = MEK_ATLAS_SPR_TX_SIDE_BASE + v.to_u32()
+    let large: bool = mrl_tx_is_large_variant(v)
+    let stripe_pal: u32 = if v == MEK_TX_VARIANT_RESTRICTIVE {
+        MRL_PAL_GUNMETAL
+    } else if v == MEK_TX_VARIANT_DIVERSION {
+        MRL_PAL_TIER_ADV
+    } else {
+        mrl_tier_pal_idx(v % TX_TIER_COUNT)
+    }
+    let has_window: bool = match kind {
+        .MechanicalPipe | .PressurizedTube | .LogisticalTransporter => true,
+        .UniversalCable | .ThermodynamicConductor => false,
+    }
+    let center_pal: u32 = if has_window { stripe_pal } else { MRL_PAL_DARK_STEEL }
+    let cap_pal: u32 = if has_window { MRL_PAL_TX_WINDOW } else { stripe_pal }
+    let center_uv = MekRenderAtlas.sprite_uv_or_pal(a, c_slot, center_pal)
+    // Match upstream `transmitter_small.obj` (`fv=[0.083, 0.917]`) and `transmitter_large.obj` (`fv=[0.25, 0.75]`).
+    let side_uv = if large {
+        MekRenderAtlas.sub_uv_or_pal(a, s_slot, 0.0f32, 4.0f32, 16.0f32, 12.0f32, 16.0f32, 16.0f32, MRL_PAL_STEEL)
+    } else {
+        MekRenderAtlas.sub_uv_or_pal(a, s_slot, 0.0f32, 1.33f32, 16.0f32, 14.67f32, 16.0f32, 16.0f32, MRL_PAL_STEEL)
+    }
+    let collar_uv = MekRenderAtlas.sub_uv_or_pal(a, s_slot, 0.0f32, 0.0f32, 16.0f32, 4.0f32, 16.0f32, 16.0f32, MRL_PAL_GUNMETAL)
+    let stripe_uv = MekRenderAtlas.sub_uv_or_pal(a, s_slot, 0.0f32, 6.5f32, 16.0f32, 9.5f32, 16.0f32, 16.0f32, stripe_pal)
+    // Raised disconnected hub cap aligns with the inner tier ring + icon/window of `center`.
+    let hub_cap_uv = if large {
+        MekRenderAtlas.sub_uv_or_pal(a, c_slot, 2.0f32, 2.0f32, 14.0f32, 14.0f32, 16.0f32, 16.0f32, cap_pal)
+    } else {
+        MekRenderAtlas.sub_uv_or_pal(a, c_slot, 3.0f32, 3.0f32, 13.0f32, 13.0f32, 16.0f32, 16.0f32, cap_pal)
+    }
+    let uvs = MekTransmitterUvs {
+        center: center_uv,
+        side: side_uv,
+        cap: center_uv,
+        collar: collar_uv,
+        stripe: stripe_uv,
+        window: hub_cap_uv,
+    }
+    (uvs, hub_cap_uv)
+}
+
 priv fn mrl_ensure_tx_mesh(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
@@ -1725,7 +1962,7 @@ priv fn mrl_ensure_tx_mesh(
     tier: TxTier,
     variant: u8,
     mask: u8,
-) -> u32 needs { marrow.Gpu } {
+) -> u32 needs { marrow.Gpu, marrow.Assets } {
     let slot: u64 = variant.to_u64() * MEK_RENDER_TX_MASK_COUNT + mask.to_u64()
     if slot >= cache.tx_mesh_ids.len() {
         return 0u32
@@ -1734,18 +1971,18 @@ priv fn mrl_ensure_tx_mesh(
         stats.cache_hits += 1u32
         return cache.tx_mesh_ids[slot]
     }
-    mesh.Vertex32Builder.clear(mut cache.scratch_vb)
+    let use_atlas: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
     let neutral: [u8; 6] = [TX_FACE_NORMAL; 6]
-    let tx_uvs: MekTransmitterUvs = mrl_tx_palette_uvs(kind, variant)
-    let q: u32 = mek_emit_transmitter_mesh_v32(
-        mut cache.scratch_vb,
-        kind,
-        tier,
-        mask,
-        neutral,
-        tx_uvs,
-    )
-    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_tx_asset_hash(variant, mask), q)
+    let q: u32 = if use_atlas {
+        let (tx_uvs, hub_cap_uv) = mrl_tx_atlas_uvs(cache.atlas, kind, variant)
+        mesh.Vertex32Builder.clear(mut cache.scratch_vb)
+        mpb_emit_transmitter_mesh_v32_inner(mut cache.scratch_vb, kind, tier, mask, neutral, tx_uvs, hub_cap_uv)
+    } else {
+        let tx_uvs: MekTransmitterUvs = mrl_tx_palette_uvs(kind, variant)
+        mesh.Vertex32Builder.clear(mut cache.scratch_vb)
+        mek_emit_transmitter_mesh_v32(mut cache.scratch_vb, kind, tier, mask, neutral, tx_uvs)
+    }
+    let id: u32 = mrl_finalize_register_atlas_or_palette(mut cache, mut stats, mrl_tx_asset_hash(variant, mask), q, use_atlas)
     cache.tx_mesh_ids[slot] = id
     id
 }
@@ -1754,26 +1991,32 @@ priv fn mrl_ensure_tx_stripe(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
     large: bool,
-) -> u32 needs { marrow.Gpu } {
-    if large {
-        if cache.tx_stripe_large_id != 0u32 {
-            stats.cache_hits += 1u32
-            return cache.tx_stripe_large_id
-        }
-        mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-        let q: u32 = mek_emit_tx_ring_v32(mut cache.scratch_vb, 5.0f32, 5.75f32, 3.35f32, mesh.SpriteUv.full(), MEK_MAT_TX_TIER_STRIPE)
-        let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/transmitter/large/tier_stripe"), q)
-        cache.tx_stripe_large_id = id
-        return id
-    }
-    if cache.tx_stripe_small_id != 0u32 {
+) -> u32 needs { marrow.Gpu, marrow.Assets } {
+    let existing: u32 = if large { cache.tx_stripe_large_id } else { cache.tx_stripe_small_id }
+    if existing != 0u32 {
         stats.cache_hits += 1u32
-        return cache.tx_stripe_small_id
+        return existing
     }
+    let has_led: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
+        && MekRenderAtlas.has(cache.atlas, MEK_ATLAS_SPR_LEDS)
+    // Neutral grayscale checkered LED tile from `leds.png` `[10,0..16,6]`, tinted per instance by tier.
+    let uv: mesh.SpriteUv = if has_led {
+        MekRenderAtlas.sub_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_LEDS, 10.0f32, 0.0f32, 16.0f32, 6.0f32, 16.0f32, 16.0f32, MRL_PAL_WHITE)
+    } else {
+        mesh.SpriteUv.full()
+    }
+    // Slight 0.02 px outward offset prevents Z-fighting against the baked stripe band in `tx_mesh`.
+    let rad: f32 = if large { 3.37f32 } else { 2.37f32 }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mek_emit_tx_ring_v32(mut cache.scratch_vb, 5.0f32, 5.75f32, 2.35f32, mesh.SpriteUv.full(), MEK_MAT_TX_TIER_STRIPE)
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/transmitter/small/tier_stripe"), q)
-    cache.tx_stripe_small_id = id
+    let q: u32 = mek_emit_tx_ring_v32(mut cache.scratch_vb, 4.98f32, 5.77f32, rad, uv, MEK_MAT_TX_TIER_STRIPE)
+    let path: str = if large { "mekanism:block/transmitter/large/tier_stripe" } else { "mekanism:block/transmitter/small/tier_stripe" }
+    let mode: u8 = if has_led { MRL_TEX_ATLAS } else { MRL_TEX_WHITE }
+    let id: u32 = mrl_finalize_register_textured(mut cache, mut stats, mrl_asset_hash(path), q, 0u32, mode)
+    if large {
+        cache.tx_stripe_large_id = id
+    } else {
+        cache.tx_stripe_small_id = id
+    }
     id
 }
 
@@ -1782,49 +2025,41 @@ priv fn mrl_ensure_tx_flange(
     mut stats: MekRenderStats,
     large: bool,
     is_push: bool,
-) -> u32 needs { marrow.Gpu } {
-    let rad: f32 = if large { 3.75f32 } else { 2.75f32 }
-    if is_push {
-        if large {
-            if cache.tx_flange_push_large_id != 0u32 {
-                stats.cache_hits += 1u32
-                return cache.tx_flange_push_large_id
-            }
-            mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-            let q: u32 = mek_emit_tx_ring_v32(mut cache.scratch_vb, 6.25f32, 7.25f32, rad, mesh.SpriteUv.full(), MEK_MAT_TX_PUSH)
-            let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/transmitter/large/flange_push"), q)
-            cache.tx_flange_push_large_id = id
-            return id
-        }
-        if cache.tx_flange_push_small_id != 0u32 {
-            stats.cache_hits += 1u32
-            return cache.tx_flange_push_small_id
-        }
-        mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-        let q: u32 = mek_emit_tx_ring_v32(mut cache.scratch_vb, 6.25f32, 7.25f32, rad, mesh.SpriteUv.full(), MEK_MAT_TX_PUSH)
-        let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/transmitter/small/flange_push"), q)
-        cache.tx_flange_push_small_id = id
-        return id
+) -> u32 needs { marrow.Gpu, marrow.Assets } {
+    let existing: u32 = if is_push {
+        if large { cache.tx_flange_push_large_id } else { cache.tx_flange_push_small_id }
+    } else {
+        if large { cache.tx_flange_pull_large_id } else { cache.tx_flange_pull_small_id }
     }
-    if large {
-        if cache.tx_flange_pull_large_id != 0u32 {
-            stats.cache_hits += 1u32
-            return cache.tx_flange_pull_large_id
-        }
-        mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-        let q: u32 = mek_emit_tx_ring_v32(mut cache.scratch_vb, 6.25f32, 7.25f32, rad, mesh.SpriteUv.full(), MEK_MAT_TX_PULL)
-        let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/transmitter/large/flange_pull"), q)
-        cache.tx_flange_pull_large_id = id
-        return id
-    }
-    if cache.tx_flange_pull_small_id != 0u32 {
+    if existing != 0u32 {
         stats.cache_hits += 1u32
-        return cache.tx_flange_pull_small_id
+        return existing
     }
+    let has_metal: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
+        && MekRenderAtlas.has(cache.atlas, MEK_ATLAS_SPR_BLOCK_TIN)
+    // Bright beveled metal (`block_tin.png`) tinted per instance by push/pull mode color.
+    let uv: mesh.SpriteUv = if has_metal {
+        MekRenderAtlas.sprite_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_BLOCK_TIN, MRL_PAL_WHITE)
+    } else {
+        mesh.SpriteUv.full()
+    }
+    // Slight 0.02 px outward offset prevents Z-fighting against the neutral flange in `tx_mesh`.
+    let rad: f32 = if large { 3.77f32 } else { 2.77f32 }
+    let mat: u8 = if is_push { MEK_MAT_TX_PUSH } else { MEK_MAT_TX_PULL }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mek_emit_tx_ring_v32(mut cache.scratch_vb, 6.25f32, 7.25f32, rad, mesh.SpriteUv.full(), MEK_MAT_TX_PULL)
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/transmitter/small/flange_pull"), q)
-    cache.tx_flange_pull_small_id = id
+    let q: u32 = mek_emit_tx_ring_v32(mut cache.scratch_vb, 6.23f32, 7.27f32, rad, uv, mat)
+    let path: str = if is_push {
+        if large { "mekanism:block/transmitter/large/flange_push" } else { "mekanism:block/transmitter/small/flange_push" }
+    } else {
+        if large { "mekanism:block/transmitter/large/flange_pull" } else { "mekanism:block/transmitter/small/flange_pull" }
+    }
+    let mode: u8 = if has_metal { MRL_TEX_ATLAS } else { MRL_TEX_WHITE }
+    let id: u32 = mrl_finalize_register_textured(mut cache, mut stats, mrl_asset_hash(path), q, 0u32, mode)
+    if is_push {
+        if large { cache.tx_flange_push_large_id = id } else { cache.tx_flange_push_small_id = id }
+    } else {
+        if large { cache.tx_flange_pull_large_id = id } else { cache.tx_flange_pull_small_id = id }
+    }
     id
 }
 
@@ -1851,74 +2086,122 @@ priv fn mrl_ensure_transit_item(
     id
 }
 
-priv fn mrl_ensure_wind_base(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
+priv fn mrl_ensure_wind_base(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu, marrow.Assets } {
     if cache.wind_gen_base_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.wind_gen_base_id
     }
+    let use_atlas: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mrl_emit_wind_gen_base_colored_v32(
-        mut cache.scratch_vb,
-        mrl_pal_uv(MRL_PAL_TURBINE_CASING),
-        mrl_pal_uv(MRL_PAL_DARK_STEEL),
-        mrl_pal_uv(MRL_PAL_GUNMETAL),
-        mrl_pal_uv(MRL_PAL_STEEL),
-        mrl_pal_uv(MRL_PAL_OSMIUM),
-        mrl_pal_uv(MRL_PAL_PORT_CYAN),
-    )
-    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/wind_generator"), q)
+    let q: u32 = if use_atlas {
+        mrl_emit_wind_gen_base_atlas_v32(mut cache)
+    } else {
+        mrl_emit_wind_gen_base_colored_v32(
+            mut cache.scratch_vb,
+            mrl_pal_uv(MRL_PAL_TURBINE_CASING),
+            mrl_pal_uv(MRL_PAL_DARK_STEEL),
+            mrl_pal_uv(MRL_PAL_GUNMETAL),
+            mrl_pal_uv(MRL_PAL_STEEL),
+            mrl_pal_uv(MRL_PAL_OSMIUM),
+            mrl_pal_uv(MRL_PAL_PORT_CYAN),
+        )
+    }
+    let id: u32 = mrl_finalize_register_atlas_or_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/wind_generator"), q, use_atlas)
     cache.wind_gen_base_id = id
     id
 }
 
-priv fn mrl_ensure_wind_rotor(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
+priv fn mrl_ensure_wind_rotor(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu, marrow.Assets } {
     if cache.wind_gen_rotor_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.wind_gen_rotor_id
     }
+    let use_atlas: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
+    let (uv_hub, uv_blade, uv_tip) = if use_atlas {
+        let s: u32 = MEK_ATLAS_SPR_WIND_GEN
+        (
+            MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 42.0f32, 44.0f32, 62.0f32, 50.0f32, 84.0f32, 84.0f32, MRL_PAL_GUNMETAL),
+            MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 20.0f32, 34.0f32, 26.0f32, 60.0f32, 84.0f32, 84.0f32, MRL_PAL_TIN_BLADE),
+            MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 29.0f32, 0.0f32, 43.0f32, 10.0f32, 84.0f32, 84.0f32, MRL_PAL_OSMIUM),
+        )
+    } else {
+        (mrl_pal_uv(MRL_PAL_GUNMETAL), mrl_pal_uv(MRL_PAL_TIN_BLADE), mrl_pal_uv(MRL_PAL_OSMIUM))
+    }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mrl_emit_wind_gen_rotor_colored_v32(
-        mut cache.scratch_vb,
-        mrl_pal_uv(MRL_PAL_GUNMETAL),
-        mrl_pal_uv(MRL_PAL_TIN_BLADE),
-        mrl_pal_uv(MRL_PAL_OSMIUM),
-    )
-    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/wind_generator_rotor"), q)
+    let q: u32 = mrl_emit_wind_gen_rotor_colored_v32(mut cache.scratch_vb, uv_hub, uv_blade, uv_tip)
+    let id: u32 = mrl_finalize_register_atlas_or_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/wind_generator_rotor"), q, use_atlas)
     cache.wind_gen_rotor_id = id
     id
 }
 
-priv fn mrl_ensure_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
+priv fn mrl_ensure_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu, marrow.Assets } {
     if cache.solar_gen_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.solar_gen_id
     }
+    let use_atlas: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
+    let (f_base, f_stalk, f_panel) = if use_atlas {
+        let s: u32 = MEK_ATLAS_SPR_SOLAR_GEN
+        let b_top = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 16.0f32, 16.0f32, 24.0f32, 24.0f32, 32.0f32, 32.0f32, MRL_PAL_TURBINE_CASING)
+        let b_dn = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 0.0f32, 18.0f32, 14.0f32, 32.0f32, 32.0f32, 32.0f32, MRL_PAL_TURBINE_CASING)
+        let b_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 0.0f32, 18.0f32, 14.0f32, 24.0f32, 32.0f32, 32.0f32, MRL_PAL_TURBINE_CASING)
+        let stalk = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 24.0f32, 26.0f32, 28.0f32, 30.0f32, 32.0f32, 32.0f32, MRL_PAL_STEEL)
+        let p_up = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 0.0f32, 0.0f32, 16.0f32, 16.0f32, 32.0f32, 32.0f32, MRL_PAL_SOLAR_CELL)
+        let p_dn = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 16.0f32, 0.0f32, 32.0f32, 16.0f32, 32.0f32, 32.0f32, MRL_PAL_DARK_STEEL)
+        let p_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 0.0f32, 16.0f32, 16.0f32, 18.0f32, 32.0f32, 32.0f32, MRL_PAL_STEEL)
+        (
+            mesh.FaceUvs.top_bottom_side(b_top, b_dn, b_side),
+            mesh.FaceUvs.uniform(stalk),
+            mesh.FaceUvs.top_bottom_side(p_up, p_dn, p_side),
+        )
+    } else {
+        (
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_TURBINE_CASING)),
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_STEEL)),
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_SOLAR_CELL)),
+        )
+    }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mrl_emit_solar_gen_colored_v32(
-        mut cache.scratch_vb,
-        mrl_pal_uv(MRL_PAL_TURBINE_CASING),
-        mrl_pal_uv(MRL_PAL_STEEL),
-        mrl_pal_uv(MRL_PAL_SOLAR_CELL),
-    )
-    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/solar_generator"), q)
+    let q: u32 = mrl_emit_solar_gen_faces_v32(mut cache.scratch_vb, f_base, f_stalk, f_panel)
+    let id: u32 = mrl_finalize_register_atlas_or_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/solar_generator"), q, use_atlas)
     cache.solar_gen_id = id
     id
 }
 
-priv fn mrl_ensure_adv_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
+priv fn mrl_ensure_adv_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu, marrow.Assets } {
     if cache.adv_solar_gen_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.adv_solar_gen_id
     }
+    let use_atlas: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
+    let (f_base, f_col, f_arm, f_panel) = if use_atlas {
+        let s: u32 = MEK_ATLAS_SPR_ADV_SOLAR_GEN
+        let b_top = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 0.0f32, 48.0f32, 16.0f32, 64.0f32, 64.0f32, 64.0f32, MRL_PAL_TURBINE_CASING)
+        let b_dn = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 36.0f32, 36.0f32, 46.0f32, 46.0f32, 64.0f32, 64.0f32, MRL_PAL_DARK_STEEL)
+        let b_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 48.0f32, 12.0f32, 56.0f32, 20.0f32, 64.0f32, 64.0f32, MRL_PAL_TURBINE_CASING)
+        let c_cap = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 56.0f32, 12.0f32, 64.0f32, 20.0f32, 64.0f32, 64.0f32, MRL_PAL_STEEL)
+        let c_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 36.0f32, 0.0f32, 40.0f32, 29.0f32, 64.0f32, 64.0f32, MRL_PAL_STEEL)
+        let arm = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 50.0f32, 20.0f32, 60.0f32, 24.0f32, 64.0f32, 64.0f32, MRL_PAL_GUNMETAL)
+        let p_up = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 0.0f32, 0.0f32, 18.0f32, 48.0f32, 64.0f32, 64.0f32, MRL_PAL_SOLAR_CELL)
+        let p_dn = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 18.0f32, 0.0f32, 36.0f32, 48.0f32, 64.0f32, 64.0f32, MRL_PAL_DARK_STEEL)
+        let p_rim = MekRenderAtlas.sub_uv_or_pal(cache.atlas, s, 0.0f32, 47.0f32, 18.0f32, 48.0f32, 64.0f32, 64.0f32, MRL_PAL_STEEL)
+        (
+            mesh.FaceUvs.top_bottom_side(b_top, b_dn, b_side),
+            mesh.FaceUvs.top_bottom_side(c_cap, c_cap, c_side),
+            mesh.FaceUvs.uniform(arm),
+            mesh.FaceUvs.top_bottom_side(p_up, p_dn, p_rim),
+        )
+    } else {
+        (
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_TURBINE_CASING)),
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_STEEL)),
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_GUNMETAL)),
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_SOLAR_CELL)),
+        )
+    }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mrl_emit_adv_solar_gen_colored_v32(
-        mut cache.scratch_vb,
-        mrl_pal_uv(MRL_PAL_TURBINE_CASING),
-        mrl_pal_uv(MRL_PAL_STEEL),
-        mrl_pal_uv(MRL_PAL_GUNMETAL),
-        mrl_pal_uv(MRL_PAL_SOLAR_CELL),
-    )
-    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/advanced_solar_generator"), q)
+    let q: u32 = mrl_emit_adv_solar_gen_faces_v32(mut cache.scratch_vb, f_base, f_col, f_arm, f_panel)
+    let id: u32 = mrl_finalize_register_atlas_or_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/advanced_solar_generator"), q, use_atlas)
     cache.adv_solar_gen_id = id
     id
 }
@@ -1971,20 +2254,44 @@ priv fn mrl_ensure_fusion_plasma(mut cache: MekRenderCache, mut stats: MekRender
     id
 }
 
-priv fn mrl_ensure_digital_miner(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu } {
+priv fn mrl_ensure_digital_miner(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu, marrow.Assets } {
     if cache.digital_miner_id != 0u32 {
         stats.cache_hits += 1u32
         return cache.digital_miner_id
     }
+    let use_atlas: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
+    let (f_chassis, f_drill, f_hood, f_screen) = if use_atlas {
+        let dm: u32 = MEK_ATLAS_SPR_DIGITAL_MINER
+        let e1: u32 = MEK_ATLAS_SPR_DM_EL1
+        let e2: u32 = MEK_ATLAS_SPR_DM_EL2
+        let ch_front = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 0.0f32, 12.0f32, 32.0f32, 41.0f32, 64.0f32, 64.0f32, MRL_PAL_DARK_STEEL)
+        let ch_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 32.0f32, 0.0f32, 44.0f32, 29.0f32, 64.0f32, 64.0f32, MRL_PAL_DARK_STEEL)
+        let ch_top = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 0.0f32, 0.0f32, 32.0f32, 12.0f32, 64.0f32, 64.0f32, MRL_PAL_DARK_STEEL)
+        let ch_bot = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 0.0f32, 41.0f32, 32.0f32, 53.0f32, 64.0f32, 64.0f32, MRL_PAL_GUNMETAL)
+        let dr_dn = MekRenderAtlas.sub_uv_or_pal(cache.atlas, e2, 22.0f32, 25.0f32, 32.0f32, 32.0f32, 32.0f32, 32.0f32, MRL_PAL_GUNMETAL)
+        let dr_up = MekRenderAtlas.sub_uv_or_pal(cache.atlas, e2, 22.0f32, 18.0f32, 32.0f32, 25.0f32, 32.0f32, 32.0f32, MRL_PAL_GUNMETAL)
+        let hd_top = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 40.0f32, 36.0f32, 56.0f32, 49.0f32, 64.0f32, 64.0f32, MRL_PAL_STEEL)
+        let hd_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 32.0f32, 34.0f32, 64.0f32, 49.0f32, 64.0f32, 64.0f32, MRL_PAL_STEEL)
+        let sc_front = MekRenderAtlas.sprite_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_DM_SCREEN, MRL_PAL_PORT_CYAN)
+        let sc_back = MekRenderAtlas.sub_uv_or_pal(cache.atlas, e1, 16.0f32, 0.0f32, 30.0f32, 10.0f32, 32.0f32, 32.0f32, MRL_PAL_GUNMETAL)
+        let sc_rim = MekRenderAtlas.sub_uv_or_pal(cache.atlas, e1, 0.0f32, 10.0f32, 14.0f32, 12.0f32, 32.0f32, 32.0f32, MRL_PAL_GUNMETAL)
+        (
+            mesh.FaceUvs { faces: [ch_bot, ch_top, ch_front, ch_front, ch_side, ch_side] },
+            mesh.FaceUvs.top_bottom_side(dr_up, dr_dn, dr_up),
+            mesh.FaceUvs.top_bottom_side(hd_top, hd_top, hd_side),
+            mesh.FaceUvs { faces: [sc_rim, sc_rim, sc_back, sc_front, sc_rim, sc_rim] },
+        )
+    } else {
+        (
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_DARK_STEEL)),
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_GUNMETAL)),
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_STEEL)),
+            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_PORT_CYAN)),
+        )
+    }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mrl_emit_digital_miner_colored_v32(
-        mut cache.scratch_vb,
-        mrl_pal_uv(MRL_PAL_DARK_STEEL),
-        mrl_pal_uv(MRL_PAL_GUNMETAL),
-        mrl_pal_uv(MRL_PAL_STEEL),
-        mrl_pal_uv(MRL_PAL_PORT_CYAN),
-    )
-    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanism:block/digital_miner"), q)
+    let q: u32 = mrl_emit_digital_miner_faces_v32(mut cache.scratch_vb, f_chassis, f_drill, f_hood, f_screen)
+    let id: u32 = mrl_finalize_register_atlas_or_palette(mut cache, mut stats, mrl_asset_hash("mekanism:block/digital_miner"), q, use_atlas)
     cache.digital_miner_id = id
     id
 }
@@ -2002,7 +2309,7 @@ priv fn mrl_submit_energy_cubes(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.Gpu } {
+) needs { marrow.Gpu, marrow.Assets } {
     cache.vis_cubes.clear()
     let n: u64 = st.energy_cubes.cubes.len()
     let tier_mask: u8 = 0u8
@@ -2063,7 +2370,14 @@ priv fn mrl_submit_energy_cubes(
         tu += 1u8
     }
 
-    // Animated fill-scaled glowing inner cores.
+    // Animated fill-scaled glowing inner cores (`energy_core.png` is grayscale, tinted by tier).
+    let has_atlas: bool = cache.atlas_tex_id != 0u32
+    let has_core_spr: bool = has_atlas && MekRenderAtlas.has(cache.atlas, MEK_ATLAS_SPR_EC_CORE)
+    let core_flags: u16 = if has_core_spr {
+        MRL_MESH_FLAG_UNSHADED | MRL_MESH_FLAG_TRANSLUCENT
+    } else {
+        MRL_MESH_FLAG_UNSHADED
+    }
     cache.inst_buf_a.clear()
     let k_core: u64 = 0u64
     while k_core < vis_n {
@@ -2084,8 +2398,8 @@ priv fn mrl_submit_energy_cubes(
             let rx: f32 = (st.energy_cubes.pos_x[idx].to_f64() + 0.5f64 - cx).to_f32()
             let ry: f32 = (st.energy_cubes.pos_y[idx].to_f64() + 0.5f64 - cy).to_f32()
             let rz: f32 = (st.energy_cubes.pos_z[idx].to_f64() + 0.5f64 - cz).to_f32()
-            let col: u32 = if cube.tier == .Creative {
-                mek_pack_rgba_le(tier_led_rgba(.Creative))
+            let col: u32 = if has_core_spr || cube.tier == .Creative {
+                mek_pack_rgba_le(tier_led_rgba(cube.tier))
             } else {
                 mek_pack_rgba_le(MRL_COLOR_ENERGY_CORE)
             }
@@ -2096,7 +2410,7 @@ priv fn mrl_submit_energy_cubes(
                 col,
                 MRL_LIGHT_FULLBRIGHT,
                 tier_to_u8(cube.tier).to_u16(),
-                MRL_MESH_FLAG_UNSHADED,
+                core_flags,
                 MEK_PART_ENERGY_CUBE_CORE,
             ))
         }
@@ -2108,6 +2422,11 @@ priv fn mrl_submit_energy_cubes(
     }
 
     // 6-face configurable IO port plates (input -> buf_a, output -> buf_b).
+    // Composited port sprites already carry steel housing and green/cyan LED ring colors,
+    // so keep neutral white instance tint when textured to avoid double-tinting.
+    let has_port_out: bool = has_atlas && MekRenderAtlas.has(cache.atlas, MEK_ATLAS_SPR_PORT_OUT)
+    let has_port_in: bool = has_atlas && MekRenderAtlas.has(cache.atlas, MEK_ATLAS_SPR_PORT_IN)
+    let white_le: u32 = mek_pack_rgba_le(MRL_COLOR_WHITE)
     cache.inst_buf_a.clear()
     cache.inst_buf_b.clear()
     let k_io: u64 = 0u64
@@ -2115,8 +2434,8 @@ priv fn mrl_submit_energy_cubes(
         let idx: u64 = cache.vis_cubes[k_io].to_u64()
         let cfg: u32 = st.energy_cubes.side_cfg[idx]
         let tier: Tier = st.energy_cubes.cubes[idx].tier
-        let out_col: u32 = mek_pack_rgba_le(tier_led_rgba(tier))
-        let in_col: u32 = mek_pack_rgba_le(MRL_COLOR_PORT_INPUT)
+        let out_col: u32 = if has_port_out { white_le } else { mek_pack_rgba_le(tier_led_rgba(tier)) }
+        let in_col: u32 = if has_port_in { white_le } else { mek_pack_rgba_le(MRL_COLOR_PORT_INPUT) }
         let rx: f32 = (st.energy_cubes.pos_x[idx].to_f64() + 0.5f64 - cx).to_f32()
         let ry: f32 = (st.energy_cubes.pos_y[idx].to_f64() + 0.5f64 - cy).to_f32()
         let rz: f32 = (st.energy_cubes.pos_z[idx].to_f64() + 0.5f64 - cz).to_f32()
@@ -2482,7 +2801,7 @@ priv fn mrl_submit_transmitters(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.Gpu } {
+) needs { marrow.Gpu, marrow.Assets } {
     cache.vis_tx_nodes.clear()
     cache.vis_tx_masks.clear()
     cache.tx_touched.clear()
@@ -2648,7 +2967,7 @@ priv fn mrl_submit_tx_flanges(
     cy: f64,
     cz: f64,
     is_push: bool,
-) needs { marrow.Gpu } {
+) needs { marrow.Gpu, marrow.Assets } {
     cache.inst_buf_a.clear()
     cache.inst_buf_b.clear()
     let want_mode: u8 = if is_push { TX_FACE_PUSH } else { TX_FACE_PULL }
@@ -2790,7 +3109,7 @@ priv fn mrl_submit_generators(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.Gpu } {
+) needs { marrow.Gpu, marrow.Assets } {
     // Wind Generators (base -> buf_a, spinning 3-blade rotor -> buf_b).
     cache.inst_buf_a.clear()
     cache.inst_buf_b.clear()
@@ -2900,7 +3219,7 @@ priv fn mrl_submit_world_blocks(
     cy: f64,
     cz: f64,
     max_sq: f64,
-) needs { marrow.Gpu } {
+) needs { marrow.Gpu, marrow.Assets } {
     // Advanced Solar Generators -> buf_a, Digital Miners -> buf_b (+ optional wireframe lines -> line_buf).
     cache.inst_buf_a.clear()
     cache.inst_buf_b.clear()
@@ -2949,13 +3268,16 @@ priv fn mrl_submit_world_blocks(
                         let p_idx: u64 = if has_miner { st.world_payload[i].to_u64() } else { MRL_NONE_U32.to_u64() }
                         let valid_miner: bool = p_idx < st.miners.len()
                         let running: bool = valid_miner && st.miners[p_idx].running
+                        let dm_textured: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
+                            && MekRenderAtlas.has(cache.atlas, MEK_ATLAS_SPR_DIGITAL_MINER)
+                        let dm_col: u32 = if running && !dm_textured { MRL_COLOR_MINER_BODY_RUN } else { MRL_COLOR_WHITE }
                         cache.inst_buf_b.push(mrl_make_inst(
                             (bx.to_f64() - cx).to_f32(),
                             (by.to_f64() - cy).to_f32(),
                             (bz.to_f64() - cz).to_f32(),
                             1.0f32, 1.0f32, 1.0f32,
                             MRL_QUAT_IDENTITY,
-                            mek_pack_rgba_le(if running { MRL_COLOR_MINER_BODY_RUN } else { MRL_COLOR_WHITE }),
+                            mek_pack_rgba_le(dm_col),
                             if running { MRL_LIGHT_SOFT_GLOW } else { MRL_LIGHT_DEFAULT },
                             if running { 1u16 } else { 0u16 },
                             0u16,
@@ -3268,7 +3590,7 @@ pub fn mek_submit_world_render(
     cam_y: f32,
     cam_z: f32,
     max_dist: f32,
-) -> MekRenderStats needs { marrow.Gpu } {
+) -> MekRenderStats needs { marrow.Gpu, marrow.Assets } {
     let stats: MekRenderStats = MekRenderStats.zero()
     if !std.f32.is_finite(cam_x) || !std.f32.is_finite(cam_y) || !std.f32.is_finite(cam_z)
         || !std.f32.is_finite(max_dist) || max_dist < 0.0f32

@@ -6,7 +6,7 @@ Mod {
     side: .Both
     sdk: "^0.3.7"
     mc: ["26.4.1"]
-    caps: [.Machine, .Gen, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Net]
+    caps: [.Machine, .Gen, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net]
     hooks: [
         .Init,
         .Shutdown,
