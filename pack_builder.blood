@@ -1897,7 +1897,8 @@ priv fn mpb_build_mcnt_clot_builder(mcnt_view: [u8]) -> pack.ClotBuilder {
 ///
 /// Includes:
 /// - `SECT_CONTENT_DEFS` (`10`): strict upstream `MCNT` catalog from `register_mekanism_upstream_content`
-///   (`228` blocks, `414` items, `22` fluids with `MFLX` sprite extras, `67` chemicals, `2` entities), the
+///   (`228` blocks, `414` items, `22` fluids with `MFLX` sprite extras, `67` chemicals, `2` entities,
+///   `11` `MCRT` criterion triggers), the
 ///   `MEK_MCNT_SHAPE_COUNT` (`62`) sparse `MSHP` boxes, `MEK_MSH2_ENTRY_COUNT` (`4,815`)
 ///   multi-box rotated/per-mask `MSH2` shapes, and sanitized `MBSP` `TBL_STATE_PROP` linkage
 ///   (canonical 6-way `facing` instead of `facing_6`, no `tier` on tier-prefixed blocks, `mode`

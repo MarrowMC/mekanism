@@ -1,0 +1,28 @@
+{
+  "parent": "mekanism:modification_station",
+  "criteria": {
+    "maxed_gear": {
+      "trigger": "minecraft:impossible"
+    }
+  },
+  "display": {
+    "description": {
+      "translate": "advancements.mekanism.upgraded_mekasuit.description"
+    },
+    "frame": "challenge",
+    "hidden": true,
+    "icon": {
+      "count": 1,
+      "id": "mekanism:mekasuit_bodyarmor"
+    },
+    "title": {
+      "translate": "advancements.mekanism.upgraded_mekasuit.title"
+    }
+  },
+  "requirements": [
+    [
+      "maxed_gear"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

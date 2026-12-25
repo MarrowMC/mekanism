@@ -29,6 +29,7 @@ Mod {
         .EntityTick,
         .CombatDamage,
         .ItemAction,
+        .LivingDeath,
     ]
     deps: []
 }

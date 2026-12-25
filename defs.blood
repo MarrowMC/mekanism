@@ -106,6 +106,89 @@ pub const MEK_KEYBIND_DEF_COUNT: u32 = 10u32
 /// (resolves to `KeyMapping.Category` `mekanism:main`, matching upstream `e5545c9c`).
 pub const MEK_KEYBIND_CATEGORY: str = "key.category.mekanism.main"
 
+/// Exact count of custom `MCRT` advancement criterion triggers registered in `MCNT`.
+pub const MEK_CRITERION_TRIGGER_COUNT: u32 = 11u32
+
+/// `MCRT` criterion trigger path for in-world alloy transmitter upgrades (`mekanism:alloy_upgrade`).
+pub const MEK_TRIG_ALLOY_UPGRADE: str = "alloy_upgrade"
+
+/// `MCRT` criterion trigger path for blocking a laser beam with a shield (`mekanism:block_laser`).
+pub const MEK_TRIG_BLOCK_LASER: str = "block_laser"
+
+/// `MCRT` criterion trigger path for changing a Robit's cosmetic skin (`mekanism:change_robit_skin`).
+pub const MEK_TRIG_CHANGE_ROBIT_SKIN: str = "change_robit_skin"
+
+/// `MCRT` criterion trigger path for copying or pasting with a Configuration Card (`mekanism:configuration_card`).
+pub const MEK_TRIG_CONFIGURATION_CARD: str = "configuration_card"
+
+/// `MCRT` criterion trigger path for Mekanism custom damage and death (`mekanism:damage`).
+pub const MEK_TRIG_DAMAGE: str = "damage"
+
+/// `MCRT` criterion trigger path for SPS entity phase-shift experiments (`mekanism:sps_experiment`).
+pub const MEK_TRIG_SPS_EXPERIMENT: str = "sps_experiment"
+
+/// `MCRT` criterion trigger path for traveling through a Teleporter (`mekanism:teleport`).
+pub const MEK_TRIG_TELEPORT: str = "teleport"
+
+/// `MCRT` criterion trigger path for unboxing a Cardboard Box (`mekanism:unbox_cardboard_box`).
+pub const MEK_TRIG_UNBOX_CARDBOARD_BOX: str = "unbox_cardboard_box"
+
+/// `MCRT` criterion trigger path for using a Gauge Dropper (`mekanism:use_gauge_dropper`).
+pub const MEK_TRIG_USE_GAUGE_DROPPER: str = "use_gauge_dropper"
+
+/// `MCRT` criterion trigger path for applying a Tier Installer (`mekanism:use_tier_installer`).
+pub const MEK_TRIG_USE_TIER_INSTALLER: str = "use_tier_installer"
+
+/// `MCRT` criterion trigger path for scanning with a Seismic Reader (`mekanism:view_vibrations`).
+pub const MEK_TRIG_VIEW_VIBRATIONS: str = "view_vibrations"
+
+/// `MCRT` `conditions.tag` value matching any Gauge Dropper or Tier Installer action.
+pub const MEK_TRIG_TAG_ANY: str = "any"
+
+/// `MCRT` `conditions.tag` value for copying settings onto a Configuration Card.
+pub const MEK_TRIG_TAG_COPY: str = "copy"
+
+/// `MCRT` `conditions.tag` value for pasting settings from a Configuration Card.
+pub const MEK_TRIG_TAG_PASTE: str = "paste"
+
+/// `MCRT` `conditions.tag` value for dying to `mekanism:laser` damage.
+pub const MEK_TRIG_TAG_LASER_KILLED: str = "mekanism:laser:killed"
+
+/// `MCRT` `conditions.tag` value for taking `mekanism:radiation` damage.
+pub const MEK_TRIG_TAG_RADIATION_HURT: str = "mekanism:radiation:hurt"
+
+/// `MCRT` `conditions.tag` value for dying to `mekanism:radiation` damage.
+pub const MEK_TRIG_TAG_RADIATION_KILLED: str = "mekanism:radiation:killed"
+
+/// `MCRT` `conditions.tag` value for the SPS creeper experiment advancement.
+pub const MEK_TRIG_TAG_SPS_CREEPER: str = "creeper"
+
+/// `MCRT` `conditions.tag` value for the SPS mooshroom experiment advancement.
+pub const MEK_TRIG_TAG_SPS_MOOSHROOM: str = "mooshroom"
+
+/// `MCRT` `conditions.tag` value for the SPS pig experiment advancement.
+pub const MEK_TRIG_TAG_SPS_PIG: str = "pig"
+
+/// `MCRT` `conditions.tag` value for the SPS villager experiment advancement.
+pub const MEK_TRIG_TAG_SPS_VILLAGER: str = "villager"
+
+/// Fires a registered `mekanism:<path>` `MCRT` advancement criterion trigger for `player_id`.
+///
+/// Returns `false` without calling the host when `player_id == 0`, because live `ServerPlayer`
+/// entity IDs are non-zero.
+pub fn mek_trigger_criterion(
+    player_id: u32,
+    path: str,
+    item_hash: u64,
+    meta_id: u32,
+    tag: str,
+) -> bool needs { marrow.WorldWrite } {
+    if player_id == 0u32 {
+        return false
+    }
+    marrow.WorldWrite.trigger_criterion(player_id, content.id_hash(MEK_NS, path), item_hash, meta_id, tag)
+}
+
 /// Exact count of placeable blocks linked to `TBL_STATE_PROP` via the trailing `MBSP` table.
 pub const MEK_MBSP_LINKED_BLOCK_COUNT: u32 = 171u32
 
@@ -1747,6 +1830,23 @@ priv fn md_register_entities_and_meta(mut b: content.ContentPackBuilder) {
     md_add_keybind(mut b, "module_tweaker", marrow.KEY_BACKSLASH, 0u16, content.KEYCTX_INGAME)
     md_add_keybind(mut b, "key_boost", marrow.KEY_LEFT_CONTROL, 0u16, content.KEYCTX_INGAME)
     md_add_keybind(mut b, "key_hud", marrow.KEY_H, 0u16, content.KEYCTX_INGAME)
+
+    // Custom advancement criterion triggers (11, `MCRT` v1).
+    md_register_criterion_triggers(mut b)
+}
+
+priv fn md_register_criterion_triggers(mut b: content.ContentPackBuilder) {
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_ALLOY_UPGRADE)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_BLOCK_LASER)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_CHANGE_ROBIT_SKIN)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_CONFIGURATION_CARD)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_DAMAGE)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_SPS_EXPERIMENT)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_TELEPORT)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_UNBOX_CARDBOARD_BOX)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_USE_GAUGE_DROPPER)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_USE_TIER_INSTALLER)
+    content.ContentPackBuilder.add_criterion_trigger(mut b, MEK_NS, MEK_TRIG_VIEW_VIBRATIONS)
 }
 
 priv fn md_add_keybind(
