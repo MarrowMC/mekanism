@@ -1093,7 +1093,8 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
     }
 
     // Non-sink standalone blocks must never register PORT_DOMAIN_ENERGY insert endpoints.
-    let non_sinks: [str; 9] = [
+    // AdvancedSolarGenerator is an extract-only source and is checked separately below.
+    let non_sinks: [str; 8] = [
         "mekanism:fuelwood_heater",
         "mekanism:oredictionificator",
         "mekanism:security_desk",
@@ -1102,19 +1103,19 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
         "mekanism:laser_tractor_beam",
         "mekanism:logistical_sorter",
         "mekanism:teleporter_frame",
-        "mekanismgenerators:advanced_solar_generator",
     ]
     let ni: u64 = 0u64
-    while ni < 9u64 {
+    while ni < 8u64 {
         let nx: i32 = (ni * 4u64).to_i32()
         assert MekLiveState.place_block(mut live, non_sinks[ni], 0i32, nx, 64i32, 20i32)
         ni += 1u64
     }
+    assert MekLiveState.place_block(mut live, "mekanismgenerators:advanced_solar_generator", 0i32, 32i32, 64i32, 20i32)
 
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
     provide { marrow.SimHost(sim) } {
         let (reg1, unreg1): (u32, u32) = MekLiveState.sync_port_bus(mut live)
-        assert reg1 == (MPBT_STANDALONE_SINK_COUNT * 6u64).to_u32() && unreg1 == 0u32
+        assert reg1 == ((MPBT_STANDALONE_SINK_COUNT + 1u64) * 6u64).to_u32() && unreg1 == 0u32
         let (reg2, unreg2): (u32, u32) = MekLiveState.sync_port_bus(mut live)
         assert reg2 == 0u32 && unreg2 == 0u32
     }
@@ -1138,7 +1139,7 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
     }
 
     ni = 0u64
-    while ni < 9u64 {
+    while ni < 8u64 {
         let nx: i32 = (ni * 4u64).to_i32()
         let f: u8 = 0u8
         while f < world_pool.FACE_COUNT {
@@ -1146,6 +1147,12 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
             f += 1u8
         }
         ni += 1u64
+    }
+    let sf: u8 = 0u8
+    while sf < world_pool.FACE_COUNT {
+        let spv: marrow.PortView = mpbt_expect_port(sim, 0i32, 32i32, 64i32, 20i32, sf, marrow.PORT_DOMAIN_ENERGY)
+        assert spv.access == marrow.PORT_ACCESS_EXTRACT && spv.capacity == MMH_ADV_SOLAR_CAP_FE
+        sf += 1u8
     }
 
     // Slot 9 pushes into each sink's SOUTH inbox AND exposes an EXTRACT source on the EAST neighbor.
@@ -1578,6 +1585,967 @@ test "mek_standalone_energy_sinks_legacy_save_cardboard_and_hook_lifecycle" {
         while bf < world_pool.FACE_COUNT {
             assert mpbt_port_absent(sim, 0i32, 40i32, 64i32, 0i32, bf, marrow.PORT_DOMAIN_ENERGY)
             bf += 1u8
+        }
+
+        on_shutdown()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mpbt_source_extract_refund_no_alloc(mut st: MekModState, payload: u32, amount: i64, refund: i64) -> (i64, i64) {
+    let cap: i64 = mmh_standalone_energy_source_cap(st, .AdvancedSolarGenerator, payload)
+    let sim_ex: i64 = mmh_standalone_energy_source_extract(mut st, .AdvancedSolarGenerator, payload, amount, true)
+    let real_ex: i64 = mmh_standalone_energy_source_extract(mut st, .AdvancedSolarGenerator, payload, amount, false)
+    assert sim_ex == real_ex
+    mmh_standalone_energy_source_refund(mut st, .AdvancedSolarGenerator, payload, refund)
+    (cap, real_ex)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mpbt_entangle_warm_no_alloc(
+    mut st: MekModState,
+    payload: u32,
+    item_k: resource.ResourceKey,
+    fluid_k: u64,
+    chem_k: u64,
+) {
+    mmh_sync_all_entangloporter_ports(mut st)
+    assert mmh_entangle_insert_energy(mut st, payload, 500i64, true) == 500i64
+    assert mmh_entangle_insert_energy(mut st, payload, 500i64, false) == 500i64
+    assert mmh_entangle_extract_energy(mut st, payload, 200i64) == 200i64
+    assert mmh_entangle_insert_fluid(mut st, payload, fluid_k, 100i64, true) == 100i64
+    assert mmh_entangle_insert_fluid(mut st, payload, fluid_k, 100i64, false) == 100i64
+    assert mmh_entangle_extract_fluid(mut st, payload, 40i64) == (fluid_k, 40i64)
+    assert mmh_entangle_insert_chem(mut st, payload, chem_k, 100i64, true) == 100i64
+    assert mmh_entangle_insert_chem(mut st, payload, chem_k, 100i64, false) == 100i64
+    assert mmh_entangle_extract_chem(mut st, payload, 30i64) == (chem_k, 30i64)
+    assert mmh_entangle_insert_item(mut st, payload, item_k, 10i64, true) == 10i64
+    assert mmh_entangle_insert_item(mut st, payload, item_k, 10i64, false) == 10i64
+    assert mmh_entangle_extract_item(mut st, payload, 4i64).amount == 4i64
+}
+
+priv fn mpbt_bind_qe(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32, freq: TeleporterFreqKey) -> u64 {
+    let .Some(idx) = find_entangloporter_at(st, dim, x, y, z) else {
+        assert false
+        return 0u64
+    }
+    st.entangle_nodes[idx].freq = freq
+    st.entangle_nodes[idx].has_freq = true
+    idx
+}
+
+priv fn mpbt_qe_set_face(mut st: MekModState, idx: u64, dom: u8, face: u8, mode: u8) {
+    assert EntangloporterNode.set_face_mode(mut st.entangle_nodes[idx], dom, face, mode)
+}
+
+priv fn mpbt_qe_set_eject(mut st: MekModState, idx: u64, dom: u8, enabled: bool) {
+    assert EntangloporterNode.set_auto_eject(mut st.entangle_nodes[idx], dom, enabled)
+}
+
+priv fn mpbt_tx_stored(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> i64 {
+    let .Some(node) = TransmitterGrid.node_at(st.transmitters, dim, graph.pack_pos(x, y, z)) else {
+        assert false
+        return -1i64
+    }
+    match TransmitterGrid.cluster_of(st.transmitters, node) {
+        .Some(cb) => cb.stored,
+        .None => 0i64,
+    }
+}
+
+priv fn mpbt_craft_cb_snapshot(block_id: str, bk: MekBlockKind) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(CARDBOARD_MTLV_SCHEMA_VER, 64u64)
+    save.SaveWriter.put_str(mut w, 1u16, block_id)
+    save.SaveWriter.put_u16(mut w, 2u16, mek_block_kind_to_u16(bk))
+    save.SaveWriter.put_u16(mut w, 3u16, 0u16)
+    let zeros: [u8; 6] = [0u8; 6]
+    save.SaveWriter.put_bytes(mut w, 10u16, zeros)
+    save.SaveWriter.put_bytes(mut w, 11u16, zeros)
+    save.SaveWriter.finish(move w)
+}
+
+test "mek_advanced_solar_portbus_and_port_bridge_output_and_guards" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let live: MekLiveState = MekLiveState.new()
+    assert MekLiveState.place_block(mut live, "mekanismgenerators:advanced_solar_generator", 0i32, 0i32, 64i32, 0i32)
+    live.state.advanced_solars[0u64].energy = 10_000i64
+
+    // 1. PortBus registration: 6 extract-only ENERGY faces, no other domains, zero steady-state churn.
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let (r1, u1): (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        assert r1 == 6u32 && u1 == 0u32
+        let (r2, u2): (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        assert r2 == 0u32 && u2 == 0u32
+    }
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        let pv: marrow.PortView = mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, f, marrow.PORT_DOMAIN_ENERGY)
+        assert pv.owner_mod_slot == MPBT_SLOT_MEK && pv.access == marrow.PORT_ACCESS_EXTRACT && pv.capacity == MMH_ADV_SOLAR_CAP_FE
+        assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, f, marrow.PORT_DOMAIN_ITEM)
+        assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, f, marrow.PORT_DOMAIN_FLUID)
+        assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, f, marrow.PORT_DOMAIN_CHEMICAL)
+        f += 1u8
+    }
+
+    // External insert is rejected; internal insert helpers also reject.
+    let fe_hash: u64 = 0x4645_0001u64
+    let pos0: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 500i64, false) == 0i64
+    }
+    assert insert_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, 500i64) == 0i64
+    assert mhk_insert_block_energy(mut live.state, .AdvancedSolarGenerator, 0u32, pos0, 500i64, false, true) == 0i64
+    assert mpbr_insert_energy_in(mut live.state, .AdvancedSolarGenerator, 0u32, pos0, 500i64) == 0i64
+
+    // 2. Push to capped slot 9 sink (EAST, cap 4,000); ignore slot 9 EXTRACT source (WEST).
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 4_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, fe_hash, 0u32, 9_000i64, 9_000i64, 0u32)
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        assert MekLiveState.step_port_bus(mut live) == 1u32
+    }
+    assert mpbt_expect_port(sim, 0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 4_000i64
+    assert mpbt_expect_port(sim, 0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY).amount == 9_000i64
+    assert live.state.advanced_solars[0u64].energy == 6_000i64
+
+    // 3. Face rules on PortBus: Disabled, Input, item-only Output, wrench-disabled absent;
+    //    InputOutput and Energy stay extract-only; disabling all 6 faces leaves 0 endpoints.
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u8, .Disabled)
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_EAST, MEK_PORT_MASK_ENERGY, .Input)
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .Output)
+    assert set_block_wrench_disabled(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_UP, true)
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_SOUTH, MEK_PORT_MASK_ENERGY, .InputOutput)
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_DOWN, MEK_PORT_MASK_ENERGY, .Energy)
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+    }
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_EXTRACT
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_EXTRACT
+
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 64i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 50_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 65i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 50_000i64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        assert MekLiveState.step_port_bus(mut live) == 0u32
+    }
+    assert live.state.advanced_solars[0u64].energy == 6_000i64
+
+    assert set_block_wrench_disabled(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_UP, false)
+    f = 0u8
+    while f < world_pool.FACE_COUNT {
+        assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, f, 0u8, .Disabled)
+        f += 1u8
+    }
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+    }
+    f = 0u8
+    while f < world_pool.FACE_COUNT {
+        assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, f, marrow.PORT_DOMAIN_ENERGY)
+        f += 1u8
+    }
+
+    // 4. Bounds, overflow, and zero-allocation extract/refund guards.
+    assert extract_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, 0i64) == 0i64
+    assert extract_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, -1i64) == 0i64
+    assert extract_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, std.i64.MIN) == 0i64
+    assert mmh_standalone_energy_source_extract(mut live.state, .AdvancedSolarGenerator, MEK_WORLD_PAYLOAD_NONE, 1_000i64, false) == 0i64
+    assert mpbt_source_extract_refund_no_alloc(mut live.state, 0u32, 2_500i64, 500i64) == (MMH_ADV_SOLAR_CAP_FE, 2_500i64)
+    assert live.state.advanced_solars[0u64].energy == 4_000i64
+    live.state.advanced_solars[0u64].energy = std.i64.MIN
+    assert mpbr_probe_energy_out(live.state, .AdvancedSolarGenerator, 0u32, pos0) == 0i64
+    assert mmh_standalone_energy_source_extract(mut live.state, .AdvancedSolarGenerator, 0u32, std.i64.MAX, false) == 0i64
+    assert live.state.advanced_solars[0u64].energy == std.i64.MIN
+    live.state.advanced_solars[0u64].energy = std.i64.MAX
+    assert mpbr_probe_energy_out(live.state, .AdvancedSolarGenerator, 0u32, pos0) == MPBR_DIRECT_ENERGY_RATE
+    mmh_standalone_energy_source_refund(mut live.state, .AdvancedSolarGenerator, 0u32, std.i64.MAX)
+    assert live.state.advanced_solars[0u64].energy == std.i64.MAX
+    assert extract_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, std.i64.MAX) == std.i64.MAX
+    assert live.state.advanced_solars[0u64].energy == 0i64
+
+    // 5. Intra-mod port_bridge: Solar -> Cable -> DigitalMiner, Solar -> Basic EnergyCube,
+    //    blocked faces, Creative EnergyCube cannot charge Solar, and non-energy arms stay off.
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "mekanismgenerators:advanced_solar_generator", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_mechanical_pipe", 0i32, -1i32, 64i32, 0i32)
+    st.advanced_solars[0u64].energy = 8_000i64
+
+    assert mek_on_block_place(mut st, "mekanismgenerators:advanced_solar_generator", 0i32, 10i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 11i32, 64i32, 0i32)
+    st.advanced_solars[1u64].energy = 5_000i64
+
+    // Blocked solar: EAST = Input (facing Creative cube), WEST = Disabled, NORTH = wrench-disabled.
+    assert mek_on_block_place(mut st, "mekanismgenerators:advanced_solar_generator", 0i32, 20i32, 64i32, 0i32)
+    assert set_block_port_mode(mut st, 0i32, 20i32, 64i32, 0i32, world_pool.FACE_EAST, MEK_PORT_MASK_ENERGY, .Input)
+    assert set_block_port_mode(mut st, 0i32, 20i32, 64i32, 0i32, world_pool.FACE_WEST, 0u8, .Disabled)
+    assert set_block_wrench_disabled(mut st, 0i32, 20i32, 64i32, 0i32, world_pool.FACE_NORTH, true)
+    assert mek_on_block_place(mut st, "mekanism:creative_energy_cube", 0i32, 21i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 19i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 20i32, 64i32, -1i32)
+    st.advanced_solars[2u64].energy = 3_000i64
+
+    mek_step_port_transfers(mut st)
+    assert st.energy_cubes.cubes[0u64].energy == energy_cube_rate(.Basic)
+    assert st.advanced_solars[1u64].energy == 5_000i64 - energy_cube_rate(.Basic)
+    assert st.advanced_solars[2u64].energy == 3_000i64
+    assert st.miners[1u64].energy == 0i64 && st.miners[2u64].energy == 0i64
+
+    let .Some(uc) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(1i32, 64i32, 0i32)) else { assert false; return }
+    let .Some(mp) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(-1i32, 64i32, 0i32)) else { assert false; return }
+    assert mek_transmitter_conn_mask(st, uc) == (graph.dir_bit(graph.DIR_WEST) | graph.dir_bit(graph.DIR_EAST))
+    assert mek_transmitter_conn_mask(st, mp) == 0u8
+
+    let k: u64 = 0u64
+    while k < 3u64 {
+        mek_step_port_transfers(mut st)
+        k += 1u64
+    }
+    let cable_fe: i64 = mpbt_tx_stored(st, 0i32, 1i32, 64i32, 0i32)
+    assert st.miners[0u64].energy > 0i64
+    assert st.advanced_solars[0u64].energy + cable_fe + st.miners[0u64].energy == 8_000i64
+}
+
+test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let live: MekLiveState = MekLiveState.new()
+    let f_main: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Main"))
+    let f_main_noncanon: TeleporterFreqKey = TeleporterFreqKey {
+        name_hash: tp_hash_name("Main"),
+        owner_hi: 7u64,
+        owner_lo: 99u64,
+        is_public: true,
+    }
+    let f_priv1: TeleporterFreqKey = TeleporterFreqKey.private(tp_hash_name("Main"), 0u64, 1u64)
+    let f_bad_priv: TeleporterFreqKey = TeleporterFreqKey.private(tp_hash_name("Bad"), 0u64, 0u64)
+
+    // 1. Unbound and invalid-private-UUID QEs register zero endpoints.
+    assert MekLiveState.place_block(mut live, "mekanism:quantum_entangloporter", 0i32, -10i32, 64i32, 0i32)
+    mpbt_qe_set_face(mut live.state, 0u64, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_BOTH)
+    assert MekLiveState.place_block(mut live, "mekanism:quantum_entangloporter", 0i32, -20i32, 64i32, 0i32)
+    let q_bad: u64 = mpbt_bind_qe(mut live.state, 0i32, -20i32, 64i32, 0i32, f_bad_priv)
+    mpbt_qe_set_face(mut live.state, q_bad, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_BOTH)
+
+    // 2. Cross-dimensional QE_in (dim 0, (0,64,0)) -> QE_out (dim -1, (0,64,0)) across all 4 PortBus domains.
+    //    Also test mixed per-domain directionality on QE_in's EAST face and SIDE_ENERGY filtering on WEST.
+    assert MekLiveState.place_block(mut live, "mekanism:quantum_entangloporter", 0i32, 0i32, 64i32, 0i32)
+    let q_in: u64 = mpbt_bind_qe(mut live.state, 0i32, 0i32, 64i32, 0i32, f_main)
+    mpbt_qe_set_face(mut live.state, q_in, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_ENERGY)
+    mpbt_qe_set_face(mut live.state, q_in, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_WEST, kit_vanilla.SIDE_ENERGY)
+    mpbt_qe_set_face(mut live.state, q_in, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_NORTH, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut live.state, q_in, ENTANGLE_DOMAIN_FLUID, world_pool.FACE_SOUTH, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut live.state, q_in, ENTANGLE_DOMAIN_CHEMICAL, world_pool.FACE_DOWN, kit_vanilla.SIDE_IN)
+    // Mixed face (EAST): ENERGY = IN, FLUID = OUT, CHEMICAL = BOTH, ITEM = NONE.
+    mpbt_qe_set_face(mut live.state, q_in, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut live.state, q_in, ENTANGLE_DOMAIN_FLUID, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut live.state, q_in, ENTANGLE_DOMAIN_CHEMICAL, world_pool.FACE_EAST, kit_vanilla.SIDE_BOTH)
+    // Wrench-disabled face (UP) must stay absent even when configured.
+    mpbt_qe_set_face(mut live.state, q_in, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_UP, kit_vanilla.SIDE_IN)
+    assert set_block_wrench_disabled(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_UP, true)
+
+    assert MekLiveState.place_block(mut live, "mekanism:quantum_entangloporter", -1i32, 0i32, 64i32, 0i32)
+    let q_out: u64 = mpbt_bind_qe(mut live.state, -1i32, 0i32, 64i32, 0i32, f_main_noncanon)
+    mpbt_qe_set_face(mut live.state, q_out, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut live.state, q_out, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut live.state, q_out, ENTANGLE_DOMAIN_FLUID, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut live.state, q_out, ENTANGLE_DOMAIN_CHEMICAL, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+
+    // Private frequency with identical name_hash must stay isolated.
+    assert MekLiveState.place_block(mut live, "mekanism:quantum_entangloporter", -1i32, 10i32, 64i32, 0i32)
+    let q_priv: u64 = mpbt_bind_qe(mut live.state, -1i32, 10i32, 64i32, 0i32, f_priv1)
+    mpbt_qe_set_face(mut live.state, q_priv, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_eject(mut live.state, q_priv, ENTANGLE_DOMAIN_ENERGY, true)
+
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let (r1, u1): (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        // q_in: 4 (W energy, N item, S fluid, D chem) + 3 (E energy/fluid/chem) = 7; q_out: 4; q_priv: 1.
+        assert r1 == 12u32 && u1 == 0u32
+        let (r2, u2): (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        assert r2 == 0u32 && u2 == 0u32
+    }
+    assert mpbt_port_absent(sim, 0i32, -10i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_port_absent(sim, 0i32, -20i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+    let qe_e_en: marrow.PortView = mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY)
+    let qe_e_fl: marrow.PortView = mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID)
+    let qe_e_ch: marrow.PortView = mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL)
+    assert qe_e_en.access == marrow.PORT_ACCESS_INSERT && qe_e_en.capacity == ENTANGLE_ENERGY_CAP_FE
+    assert qe_e_fl.access == marrow.PORT_ACCESS_EXTRACT && qe_e_fl.capacity == ENTANGLE_FLUID_CAP_MB * MPBT_DROPLETS_PER_MB
+    assert qe_e_ch.access == marrow.PORT_ACCESS_BOTH && qe_e_ch.capacity == ENTANGLE_CHEM_CAP_MB
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ITEM).capacity == ENTANGLE_ITEM_CAP
+
+    // Push into q_in inboxes (energy > 1M to test rate limit, fluid with 17-droplet remainder)
+    // and expose EXTRACT neighbors for item (canonical steel XXH64 + meta_id) and chemical (> 1,000 mB).
+    let fe_hash: u64 = 0x4645_0001u64
+    let water: resource.ResourceKey = fluid_key(FLUID_WATER)
+    let steam: resource.ResourceKey = chemical_key(CHEM_STEAM)
+    let polonium: resource.ResourceKey = chemical_key(CHEM_POLONIUM)
+    let steel_raw: u64 = content.id_hash(MEK_NS, "ingot_steel")
+    let fluid_push_u: i64 = 600i64 * MPBT_DROPLETS_PER_MB + 17i64
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 2_500_000i64, false) == 2_500_000i64
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, fluid_push_u, false) == fluid_push_u
+    }
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 64i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, steel_raw, 13u32, 20i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, steam.bits, 0u32, 1_500i64, 10_000i64, 0u32)
+
+    // Sinks on dim -1 east of q_out and q_priv.
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64 * MPBT_DROPLETS_PER_MB, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000_000i64, 0u32)
+
+    // Tick 1: q_out has auto_eject = false, so q_in absorbs (rate-limited) while q_out pushes nothing.
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+    }
+    let .Some(ci) = EntangloporterNetwork.find(live.state.entangle_net, f_main) else { assert false; return }
+    assert live.state.entangle_net.channels[ci].energy == MHK_PORT_MAX_ENERGY_FE
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 1_500_000i64
+    assert live.state.entangle_net.channels[ci].fluid_mb == 600i64
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID).amount == 17i64
+    assert live.state.entangle_net.channels[ci].item.amount == 20i64
+    assert live.state.entangle_net.channels[ci].chem_mb == MHK_PORT_MAX_CHEM_MB
+    assert mpbt_expect_port(sim, 0i32, 0i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_CHEMICAL).amount == 500i64
+    assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
+    assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM).amount == 0i64
+    assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount == 0i64
+    assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 0i64
+
+    // Mismatched chemical pushed into q_in EAST stays in inbox untouched.
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL, polonium.bits, 0u32, 77i64, false) == 77i64
+    }
+
+    // Enable auto_eject on q_out, gated by REDSTONE_HIGH (unpowered first, then powered).
+    mpbt_qe_set_eject(mut live.state, q_out, ENTANGLE_DOMAIN_ENERGY, true)
+    mpbt_qe_set_eject(mut live.state, q_out, ENTANGLE_DOMAIN_ITEM, true)
+    mpbt_qe_set_eject(mut live.state, q_out, ENTANGLE_DOMAIN_FLUID, true)
+    mpbt_qe_set_eject(mut live.state, q_out, ENTANGLE_DOMAIN_CHEMICAL, true)
+    live.state.entangle_nodes[q_out].redstone_mode = world_pool.REDSTONE_HIGH
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+        assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
+        assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL).amount == 77i64
+
+        // Power q_out and drain remaining energy inbox uncapped + step 3 ticks to flush all 4 domains.
+        assert mhk_drain_block_ports(mut live, world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32), true)
+        assert live.state.entangle_net.channels[ci].energy == 2_500_000i64
+        marrow.WorldWrite.redstone_set(-1i32, 0i32, 64i32, 0i32, 15u8)
+        let stp: u64 = 0u64
+        while stp < 3u64 {
+            let _: u32 = MekLiveState.step_port_bus(mut live)
+            stp += 1u64
+        }
+    }
+    assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 2_500_000i64
+    let out_item: marrow.PortView = mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert out_item.amount == 20i64 && out_item.resource_hash == steel_raw && out_item.meta_id == 13u32
+    assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount == 600i64 * MPBT_DROPLETS_PER_MB
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID).amount == 17i64
+    assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 1_500i64
+    assert mpbt_expect_port(sim, -1i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
+    assert live.state.entangle_net.channels[ci].energy == 0i64
+    assert live.state.entangle_net.channels[ci].fluid_mb == 0i64
+    assert resource.stack_is_empty(live.state.entangle_net.channels[ci].item)
+
+    // REDSTONE_LOW blocks while powered; REDSTONE_NEVER always blocks.
+    live.state.entangle_net.channels[ci].energy = 500i64
+    live.state.entangle_nodes[q_out].redstone_mode = world_pool.REDSTONE_LOW
+    provide { marrow.SimHost(sim) } {
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+        assert live.state.entangle_net.channels[ci].energy == 500i64
+        marrow.WorldWrite.redstone_set(-1i32, 0i32, 64i32, 0i32, 0u8)
+        live.state.entangle_nodes[q_out].redstone_mode = world_pool.REDSTONE_NEVER
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+        assert live.state.entangle_net.channels[ci].energy == 500i64
+    }
+
+    // 3. Shared-frequency extract & insert contention (zero dupe, zero void).
+    let f_race: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Race"))
+    let iron: resource.ResourceKey = mpbt_item_key(301u32, 0u32)
+    let gold: resource.ResourceKey = mpbt_item_key(302u32, 0u32)
+    let rci: u64 = EntangloporterNetwork.get_or_create(mut live.state.entangle_net, f_race)
+    live.state.entangle_net.channels[rci].energy = 1_000i64
+    live.state.entangle_net.channels[rci].item = resource.stack_new(iron, 10i64)
+    live.state.entangle_net.channels[rci].fluid_key = water.bits
+    live.state.entangle_net.channels[rci].fluid_mb = 500i64
+    live.state.entangle_net.channels[rci].chem_key = steam.bits
+    live.state.entangle_net.channels[rci].chem_mb = 500i64
+
+    assert MekLiveState.place_block(mut live, "mekanism:quantum_entangloporter", 0i32, 50i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:quantum_entangloporter", 0i32, 60i32, 64i32, 0i32)
+    let qr1: u64 = mpbt_bind_qe(mut live.state, 0i32, 50i32, 64i32, 0i32, f_race)
+    let qr2: u64 = mpbt_bind_qe(mut live.state, 0i32, 60i32, 64i32, 0i32, f_race)
+    let rd: u8 = 0u8
+    while rd < 4u8 {
+        mpbt_qe_set_face(mut live.state, qr1, rd, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+        mpbt_qe_set_face(mut live.state, qr2, rd, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+        mpbt_qe_set_eject(mut live.state, qr1, rd, true)
+        mpbt_qe_set_eject(mut live.state, qr2, rd, true)
+        rd += 1u8
+    }
+    let rx: [i32; 2] = [51i32, 61i32]
+    let ri: u64 = 0u64
+    while ri < 2u64 {
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, rx[ri], 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 600i64, 0u32)
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, rx[ri], 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 6i64, 0u32)
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, rx[ri], 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 300i64 * MPBT_DROPLETS_PER_MB, 0u32)
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, rx[ri], 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 300i64, 0u32)
+        ri += 1u64
+    }
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+    }
+    assert mpbt_expect_port(sim, 0i32, 51i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount
+        + mpbt_expect_port(sim, 0i32, 61i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 1_000i64
+    assert mpbt_expect_port(sim, 0i32, 51i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM).amount
+        + mpbt_expect_port(sim, 0i32, 61i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM).amount == 10i64
+    assert mpbt_expect_port(sim, 0i32, 51i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount
+        + mpbt_expect_port(sim, 0i32, 61i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount == 500i64 * MPBT_DROPLETS_PER_MB
+    assert mpbt_expect_port(sim, 0i32, 51i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount
+        + mpbt_expect_port(sim, 0i32, 61i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 500i64
+    assert live.state.entangle_net.channels[rci].energy == 0i64
+    assert resource.stack_is_empty(live.state.entangle_net.channels[rci].item)
+
+    // Concurrent insert contention near capacity on shared f_race (disable auto_eject first).
+    mpbt_qe_set_eject(mut live.state, qr1, ENTANGLE_DOMAIN_ENERGY, false)
+    mpbt_qe_set_eject(mut live.state, qr2, ENTANGLE_DOMAIN_ENERGY, false)
+    mpbt_qe_set_eject(mut live.state, qr1, ENTANGLE_DOMAIN_ITEM, false)
+    mpbt_qe_set_eject(mut live.state, qr2, ENTANGLE_DOMAIN_ITEM, false)
+    mpbt_qe_set_face(mut live.state, qr1, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut live.state, qr2, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut live.state, qr1, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut live.state, qr2, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    live.state.entangle_net.channels[rci].energy = ENTANGLE_ENERGY_CAP_FE - 500i64
+    live.state.entangle_net.channels[rci].item = resource.stack_new(iron, ENTANGLE_ITEM_CAP - 5i64)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 49i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, fe_hash, 0u32, 1_000i64, 1_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 59i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, fe_hash, 0u32, 1_000i64, 1_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 49i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, iron.bits, 0u32, 10i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 59i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, gold.bits, 0u32, 10i64, 64i64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+    }
+    assert live.state.entangle_net.channels[rci].energy == ENTANGLE_ENERGY_CAP_FE
+    assert mpbt_expect_port(sim, 0i32, 49i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY).amount
+        + mpbt_expect_port(sim, 0i32, 59i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY).amount == 1_500i64
+    assert live.state.entangle_net.channels[rci].item.amount == ENTANGLE_ITEM_CAP
+    assert mpbt_expect_port(sim, 0i32, 49i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM).amount == 5i64
+    assert mpbt_expect_port(sim, 0i32, 59i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM).amount == 10i64
+
+    // 4. No 2-tick ping-pong: SIDE_BOTH + auto_eject facing PORT_ACCESS_BOTH neighbor.
+    let f_pp: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("NoPingPong"))
+    let pci: u64 = EntangloporterNetwork.get_or_create(mut live.state.entangle_net, f_pp)
+    live.state.entangle_net.channels[pci].energy = 1_000i64
+    assert MekLiveState.place_block(mut live, "mekanism:quantum_entangloporter", 0i32, 80i32, 64i32, 0i32)
+    let qpp: u64 = mpbt_bind_qe(mut live.state, 0i32, 80i32, 64i32, 0i32, f_pp)
+    mpbt_qe_set_face(mut live.state, qpp, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_BOTH)
+    mpbt_qe_set_eject(mut live.state, qpp, ENTANGLE_DOMAIN_ENERGY, true)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 81i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 5_000i64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+        assert live.state.entangle_net.channels[pci].energy == 0i64
+        assert mpbt_expect_port(sim, 0i32, 81i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 1_000i64
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+        assert live.state.entangle_net.channels[pci].energy == 0i64
+        assert mpbt_expect_port(sim, 0i32, 81i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 1_000i64
+    }
+
+    // 5. Unbinding preserves buffered inbox in port_saved_bufs and drains cleanly on rebind.
+    mpbt_qe_set_eject(mut live.state, qpp, ENTANGLE_DOMAIN_ENERGY, false)
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 80i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 750i64, false) == 750i64
+    }
+    live.state.entangle_nodes[qpp].has_freq = false
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        assert mpbt_port_absent(sim, 0i32, 80i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY)
+        assert live.state.entangle_net.channels[pci].energy == 0i64
+        live.state.entangle_nodes[qpp].has_freq = true
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+    }
+    // 750 restored from inbox + 1,000 pulled from BOTH neighbor now that auto_eject is false.
+    assert live.state.entangle_net.channels[pci].energy == 1_750i64
+
+    // 6. Symmetric PortBus <-> LogisticalTransporter <-> QE relay.
+    let f_rel: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Relay"))
+    assert MekLiveState.place_block(mut live, "mekanism:basic_logistical_transporter", 0i32, 100i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:quantum_entangloporter", 0i32, 101i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:basic_logistical_transporter", 0i32, 102i32, 64i32, 0i32)
+    let qrel: u64 = mpbt_bind_qe(mut live.state, 0i32, 101i32, 64i32, 0i32, f_rel)
+    mpbt_qe_set_face(mut live.state, qrel, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut live.state, qrel, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_eject(mut live.state, qrel, ENTANGLE_DOMAIN_ITEM, true)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 99i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, iron.bits, 0u32, 3i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 103i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 64i64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        let rt: u64 = 0u64
+        while rt < 4u64 {
+            let _: u32 = MekLiveState.step_port_bus(mut live)
+            rt += 1u64
+        }
+    }
+    assert mpbt_expect_port(sim, 0i32, 99i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM).amount == 0i64
+    assert mpbt_expect_port(sim, 0i32, 103i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM).amount == 3i64
+}
+
+test "mek_entangloporter_port_bridge_five_domains_no_double_step_or_loop" {
+    let st: MekModState = MekModState.new()
+    let f_e: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("E"))
+    let f_f: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("F"))
+    let f_c: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("C"))
+    let f_h: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("H"))
+    let f_i: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("I"))
+    let water: resource.ResourceKey = fluid_key(FLUID_WATER)
+    let steam: resource.ResourceKey = chemical_key(CHEM_STEAM)
+    let iron: resource.ResourceKey = mpbt_item_key(401u32, 0u32)
+
+    // 1. Energy: Basic Cube (SOUTH) -> Cable -> QE_A ~~~ QE_B -> Cable (TX_FACE_PULL, auto_eject=false) -> Miner.
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 0i32, 64i32, 1i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 0i32, 64i32, 2i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 0i32, 64i32, 10i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 0i32, 64i32, 11i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 0i32, 64i32, 12i32)
+    st.energy_cubes.cubes[0u64].energy = 6_000i64
+    let qea: u64 = mpbt_bind_qe(mut st, 0i32, 0i32, 64i32, 2i32, f_e)
+    let qeb: u64 = mpbt_bind_qe(mut st, 0i32, 0i32, 64i32, 10i32, f_e)
+    mpbt_qe_set_face(mut st, qea, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_NORTH, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut st, qeb, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_SOUTH, kit_vanilla.SIDE_OUT)
+
+    // 2. Fluid: Pipe -> QE_FA ~~~ QE_FB -> Pipe -> ElectrolyticSeparator.
+    assert mek_on_block_place(mut st, "mekanism:basic_mechanical_pipe", 0i32, 10i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 10i32, 64i32, 1i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 10i32, 64i32, 10i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_mechanical_pipe", 0i32, 10i32, 64i32, 11i32)
+    assert mek_on_block_place(mut st, "mekanism:electrolytic_separator", 0i32, 10i32, 64i32, 12i32)
+    let qfa: u64 = mpbt_bind_qe(mut st, 0i32, 10i32, 64i32, 1i32, f_f)
+    let qfb: u64 = mpbt_bind_qe(mut st, 0i32, 10i32, 64i32, 10i32, f_f)
+    mpbt_qe_set_face(mut st, qfa, ENTANGLE_DOMAIN_FLUID, world_pool.FACE_NORTH, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut st, qfb, ENTANGLE_DOMAIN_FLUID, world_pool.FACE_SOUTH, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_eject(mut st, qfb, ENTANGLE_DOMAIN_FLUID, true)
+    let .Some(fp_in) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(10i32, 64i32, 0i32)) else { assert false; return }
+
+    // 3. Chemical: Tube -> QE_CA ~~~ QE_CB -> Tube -> ChemicalTank.
+    assert mek_on_block_place(mut st, "mekanism:basic_pressurized_tube", 0i32, 20i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 20i32, 64i32, 1i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 20i32, 64i32, 10i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_pressurized_tube", 0i32, 20i32, 64i32, 11i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_chemical_tank", 0i32, 20i32, 64i32, 12i32)
+    assert set_block_port_mode(mut st, 0i32, 20i32, 64i32, 12i32, world_pool.FACE_NORTH, MEK_PORT_MASK_CHEMICAL, .Input)
+    let qca: u64 = mpbt_bind_qe(mut st, 0i32, 20i32, 64i32, 1i32, f_c)
+    let qcb: u64 = mpbt_bind_qe(mut st, 0i32, 20i32, 64i32, 10i32, f_c)
+    mpbt_qe_set_face(mut st, qca, ENTANGLE_DOMAIN_CHEMICAL, world_pool.FACE_NORTH, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut st, qcb, ENTANGLE_DOMAIN_CHEMICAL, world_pool.FACE_SOUTH, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_eject(mut st, qcb, ENTANGLE_DOMAIN_CHEMICAL, true)
+    let .Some(cp_in) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(20i32, 64i32, 0i32)) else { assert false; return }
+
+    // 4. Heat: Conductor (hot) -> QE_HA ~~~ QE_HB -> Conductor (ambient), passive without auto_eject.
+    assert mek_on_block_place(mut st, "mekanism:basic_thermodynamic_conductor", 0i32, 30i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 30i32, 64i32, 1i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 30i32, 64i32, 10i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_thermodynamic_conductor", 0i32, 30i32, 64i32, 11i32)
+    let qha: u64 = mpbt_bind_qe(mut st, 0i32, 30i32, 64i32, 1i32, f_h)
+    let qhb: u64 = mpbt_bind_qe(mut st, 0i32, 30i32, 64i32, 10i32, f_h)
+    mpbt_qe_set_face(mut st, qha, ENTANGLE_DOMAIN_HEAT, world_pool.FACE_NORTH, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut st, qhb, ENTANGLE_DOMAIN_HEAT, world_pool.FACE_SOUTH, kit_vanilla.SIDE_OUT)
+    let .Some(hc_in) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(30i32, 64i32, 0i32)) else { assert false; return }
+
+    // 5. Item: Smelter (EAST out) -> Transporter -> QE_IA ~~~ QE_IB -> Transporter -> EnrichmentChamber.
+    assert mek_on_block_place(mut st, "mekanism:energized_smelter", 0i32, 40i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_logistical_transporter", 0i32, 41i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 42i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:quantum_entangloporter", 0i32, 40i32, 64i32, 10i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_logistical_transporter", 0i32, 41i32, 64i32, 10i32)
+    assert mek_on_block_place(mut st, "mekanism:enrichment_chamber", 0i32, 42i32, 64i32, 10i32)
+    let qia: u64 = mpbt_bind_qe(mut st, 0i32, 42i32, 64i32, 0i32, f_i)
+    let qib: u64 = mpbt_bind_qe(mut st, 0i32, 40i32, 64i32, 10i32, f_i)
+    mpbt_qe_set_face(mut st, qia, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut st, qib, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_eject(mut st, qib, ENTANGLE_DOMAIN_ITEM, true)
+    assert resource.Inventory.insert_at(mut st.machines.output_inv[1u64], 0u64, iron, 4i64, false) == 4i64
+
+    // Seed fluid, chemical, and heat transmitters.
+    let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    assert TransmitterGrid.insert(mut st.transmitters, fp_in, water, 500i64 * MPBT_DROPLETS_PER_MB, false) == 500i64 * MPBT_DROPLETS_PER_MB
+    assert TransmitterGrid.insert(mut st.transmitters, cp_in, steam, 400i64 * MPBT_DROPLETS_PER_MB, false) == 400i64 * MPBT_DROPLETS_PER_MB
+    assert TransmitterGrid.insert(mut st.transmitters, hc_in, tx_heat_key(), 100_000i64, false) == 100_000i64
+
+    // Step 1 with NORMAL output cable and auto_eject=false: QE_B must not push into cable.
+    mek_step_port_transfers(mut st)
+    assert mpbt_tx_stored(st, 0i32, 0i32, 64i32, 11i32) == 0i64
+    assert st.miners[0u64].energy == 0i64
+    // Switch output cable NORTH face to TX_FACE_PULL: now it pulls from QE_B even with auto_eject=false.
+    let .Some(uc_out) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(0i32, 64i32, 11i32)) else { assert false; return }
+    assert TransmitterGrid.set_face_mode(mut st.transmitters, uc_out, graph.DIR_NORTH, TX_FACE_PULL)
+
+    // Basic LogisticalTransporter runs at 0.25 blocks/tick (4 ticks/hop, 2 hops + 4 items at 1/tick).
+    let t: u64 = 0u64
+    while t < 16u64 {
+        mek_on_server_tick(mut st)
+        t += 1u64
+    }
+
+    // Verify exact conservation across all 5 domains.
+    let .Some(cei) = EntangloporterNetwork.find(st.entangle_net, f_e) else { assert false; return }
+    assert st.miners[0u64].energy > 0i64
+    assert st.energy_cubes.cubes[0u64].energy
+        + mpbt_tx_stored(st, 0i32, 0i32, 64i32, 1i32)
+        + st.entangle_net.channels[cei].energy
+        + mpbt_tx_stored(st, 0i32, 0i32, 64i32, 11i32)
+        + st.miners[0u64].energy == 6_000i64
+
+    let .Some(cfi) = EntangloporterNetwork.find(st.entangle_net, f_f) else { assert false; return }
+    assert st.machines.fluid_in_mb[0u64] > 0i64
+    assert mpbt_tx_stored(st, 0i32, 10i32, 64i32, 0i32)
+        + st.entangle_net.channels[cfi].fluid_mb * MPBT_DROPLETS_PER_MB
+        + mpbt_tx_stored(st, 0i32, 10i32, 64i32, 11i32)
+        + st.machines.fluid_in_mb[0u64] * MPBT_DROPLETS_PER_MB == 500i64 * MPBT_DROPLETS_PER_MB
+
+    let .Some(cci) = EntangloporterNetwork.find(st.entangle_net, f_c) else { assert false; return }
+    assert st.standalone_tanks[0u64].amount_mb > 0i64
+    assert mpbt_tx_stored(st, 0i32, 20i32, 64i32, 0i32)
+        + st.entangle_net.channels[cci].chem_mb * MPBT_DROPLETS_PER_MB
+        + mpbt_tx_stored(st, 0i32, 20i32, 64i32, 11i32)
+        + st.standalone_tanks[0u64].amount_mb * MPBT_DROPLETS_PER_MB == 400i64 * MPBT_DROPLETS_PER_MB
+
+    let .Some(chi) = EntangloporterNetwork.find(st.entangle_net, f_h) else { assert false; return }
+    assert mpbt_tx_stored(st, 0i32, 30i32, 64i32, 11i32) > 0i64
+    assert mpbt_tx_stored(st, 0i32, 30i32, 64i32, 0i32)
+        + (st.entangle_net.channels[chi].heat_mk - thermo.TEMP_AMBIENT_MK)
+        + mpbt_tx_stored(st, 0i32, 30i32, 64i32, 11i32) == 100_000i64
+
+    let .Some(cii) = EntangloporterNetwork.find(st.entangle_net, f_i) else { assert false; return }
+    assert resource.Inventory.count_of(st.machines.input_inv[2u64], iron, true) == 4i64
+    assert resource.Inventory.count_of(st.machines.output_inv[1u64], iron, true) == 0i64
+    assert resource.stack_is_empty(st.entangle_net.channels[cii].item)
+    assert st.transit.active_count == 0u32 && st.transmitters.pending_spilled.len() == 0u64
+
+    // 6. No double-stepping in a single mek_on_server_tick, plus non-generator / cube-input guards.
+    let ds: MekModState = MekModState.new()
+    let f_ds: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("SingleStep"))
+    let dci: u64 = EntangloporterNetwork.get_or_create(mut ds.entangle_net, f_ds)
+    ds.entangle_net.channels[dci].energy = 5_000_000i64
+    ds.entangle_net.channels[dci].fluid_key = water.bits
+    ds.entangle_net.channels[dci].fluid_mb = 5_000i64
+    ds.entangle_net.channels[dci].chem_key = steam.bits
+    ds.entangle_net.channels[dci].chem_mb = 5_000i64
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:teleporter", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:electrolytic_separator", 0i32, 0i32, 64i32, 1i32)
+    assert mek_on_block_place(mut ds, "mekanism:rotary_condensentrator", 0i32, 0i32, 64i32, -1i32)
+    // Mixed-domain face (WEST): ENERGY = IN, FLUID = OUT -> must NOT leak FE into DigitalMiner!
+    assert mek_on_block_place(mut ds, "mekanism:digital_miner", 0i32, -1i32, 64i32, 0i32)
+    let qds: u64 = mpbt_bind_qe(mut ds, 0i32, 0i32, 64i32, 0i32, f_ds)
+    mpbt_qe_set_face(mut ds, qds, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut ds, qds, ENTANGLE_DOMAIN_FLUID, world_pool.FACE_SOUTH, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut ds, qds, ENTANGLE_DOMAIN_CHEMICAL, world_pool.FACE_NORTH, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut ds, qds, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut ds, qds, ENTANGLE_DOMAIN_FLUID, world_pool.FACE_WEST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_eject(mut ds, qds, ENTANGLE_DOMAIN_ENERGY, true)
+    mpbt_qe_set_eject(mut ds, qds, ENTANGLE_DOMAIN_FLUID, true)
+    mpbt_qe_set_eject(mut ds, qds, ENTANGLE_DOMAIN_CHEMICAL, true)
+
+    // Non-generator EnrichmentChamber and Basic EnergyCube EAST (.Input) must not be drained by QE.
+    let f_ng: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("NoSteal"))
+    assert mek_on_block_place(mut ds, "mekanism:enrichment_chamber", 0i32, 10i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 11i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:basic_energy_cube", 0i32, 12i32, 64i32, 0i32)
+    let qng: u64 = mpbt_bind_qe(mut ds, 0i32, 11i32, 64i32, 0i32, f_ng)
+    mpbt_qe_set_face(mut ds, qng, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut ds, qng, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_IN)
+    ds.machines.energy[2u64] = 8_000i64
+    ds.energy_cubes.cubes[0u64].energy = 7_000i64
+
+    // Same-frequency adjacent QEs and same-frequency transporter loop must not move or spawn packets.
+    let f_loop: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Loop"))
+    let lci: u64 = EntangloporterNetwork.get_or_create(mut ds.entangle_net, f_loop)
+    ds.entangle_net.channels[lci].energy = 9_000i64
+    ds.entangle_net.channels[lci].item = resource.stack_new(iron, 5i64)
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 20i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 21i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:basic_logistical_transporter", 0i32, 20i32, 64i32, 1i32)
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 20i32, 64i32, 2i32)
+    let ql1: u64 = mpbt_bind_qe(mut ds, 0i32, 20i32, 64i32, 0i32, f_loop)
+    let ql2: u64 = mpbt_bind_qe(mut ds, 0i32, 21i32, 64i32, 0i32, f_loop)
+    let ql3: u64 = mpbt_bind_qe(mut ds, 0i32, 20i32, 64i32, 2i32, f_loop)
+    mpbt_qe_set_face(mut ds, ql1, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut ds, ql1, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_SOUTH, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_eject(mut ds, ql1, ENTANGLE_DOMAIN_ENERGY, true)
+    mpbt_qe_set_eject(mut ds, ql1, ENTANGLE_DOMAIN_ITEM, true)
+    mpbt_qe_set_face(mut ds, ql2, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut ds, ql3, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_NORTH, kit_vanilla.SIDE_IN)
+
+    // SIDE_BOTH + auto_eject QE facing NORMAL UniversalCable pushes once and does not bounce back.
+    let f_cb: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("CableNoBounce"))
+    let cbci: u64 = EntangloporterNetwork.get_or_create(mut ds.entangle_net, f_cb)
+    ds.entangle_net.channels[cbci].energy = 1_000i64
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 30i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:basic_universal_cable", 0i32, 31i32, 64i32, 0i32)
+    let qcb_nb: u64 = mpbt_bind_qe(mut ds, 0i32, 30i32, 64i32, 0i32, f_cb)
+    mpbt_qe_set_face(mut ds, qcb_nb, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_BOTH)
+    mpbt_qe_set_eject(mut ds, qcb_nb, ENTANGLE_DOMAIN_ENERGY, true)
+
+    // Different-frequency QEs: both SIDE_BOTH + auto_eject do not ping-pong; OUT -> IN transfers cleanly.
+    let f_d1: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("D1"))
+    let f_d2: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("D2"))
+    let d1i: u64 = EntangloporterNetwork.get_or_create(mut ds.entangle_net, f_d1)
+    let d2i: u64 = EntangloporterNetwork.get_or_create(mut ds.entangle_net, f_d2)
+    ds.entangle_net.channels[d1i].energy = 2_000i64
+    ds.entangle_net.channels[d2i].energy = 500i64
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 40i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 41i32, 64i32, 0i32)
+    let qd1: u64 = mpbt_bind_qe(mut ds, 0i32, 40i32, 64i32, 0i32, f_d1)
+    let qd2: u64 = mpbt_bind_qe(mut ds, 0i32, 41i32, 64i32, 0i32, f_d2)
+    mpbt_qe_set_face(mut ds, qd1, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_BOTH)
+    mpbt_qe_set_face(mut ds, qd2, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_BOTH)
+    mpbt_qe_set_eject(mut ds, qd1, ENTANGLE_DOMAIN_ENERGY, true)
+    mpbt_qe_set_eject(mut ds, qd2, ENTANGLE_DOMAIN_ENERGY, true)
+
+    // Non-port_bridge neighbors in mmh_step_entangloporters: Bin -> QE and FuelwoodHeater -> QE (odd delta).
+    let f_aux: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Aux"))
+    assert mek_on_block_place(mut ds, "mekanism:basic_bin", 0i32, 50i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 51i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:fuelwood_heater", 0i32, 52i32, 64i32, 0i32)
+    let b0: MekBinState = ds.bins[0u64]
+    assert mek_bin_insert(mut b0, iron.bits, 9i64) == 9i64
+    ds.bins[0u64] = b0
+    ds.heaters[0u64].temp_mk = thermo.TEMP_AMBIENT_MK + 1_001i64
+    let qaux: u64 = mpbt_bind_qe(mut ds, 0i32, 51i32, 64i32, 0i32, f_aux)
+    mpbt_qe_set_face(mut ds, qaux, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut ds, qaux, ENTANGLE_DOMAIN_HEAT, world_pool.FACE_EAST, kit_vanilla.SIDE_IN)
+
+    // Creative EnergyCube (I64_MAX) -> QE is rate-limited to MMH_ENTANGLE_ENERGY_RATE.
+    let f_cr: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Creative"))
+    assert mek_on_block_place(mut ds, "mekanism:creative_energy_cube", 0i32, 60i32, 64i32, 0i32)
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 61i32, 64i32, 0i32)
+    let qcr: u64 = mpbt_bind_qe(mut ds, 0i32, 61i32, 64i32, 0i32, f_cr)
+    mpbt_qe_set_face(mut ds, qcr, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+
+    mek_on_server_tick(mut ds)
+
+    assert ds.tp_blocks[0u64].energy == MMH_ENTANGLE_ENERGY_RATE
+    assert ds.entangle_net.channels[dci].energy == 5_000_000i64 - MMH_ENTANGLE_ENERGY_RATE
+    assert ds.machines.fluid_in_mb[0u64] == MMH_ENTANGLE_FLUID_RATE
+    assert ds.entangle_net.channels[dci].fluid_mb == 5_000i64 - MMH_ENTANGLE_FLUID_RATE
+    assert ds.machines.chem_in_mb[1u64] == MMH_ENTANGLE_CHEM_RATE
+    assert ds.entangle_net.channels[dci].chem_mb == 5_000i64 - MMH_ENTANGLE_CHEM_RATE
+    assert ds.miners[0u64].energy == 0i64
+
+    assert ds.machines.energy[2u64] == 8_000i64 && ds.energy_cubes.cubes[0u64].energy == 7_000i64
+    assert EntangloporterNetwork.find(ds.entangle_net, f_ng).is_none()
+
+    assert ds.entangle_net.channels[lci].energy == 9_000i64
+    assert ds.entangle_net.channels[lci].item.amount == 5i64
+    assert ds.transit.active_count == 0u32
+
+    assert mpbt_tx_stored(ds, 0i32, 31i32, 64i32, 0i32) == 1_000i64
+    assert ds.entangle_net.channels[cbci].energy == 0i64
+
+    assert ds.entangle_net.channels[d1i].energy == 2_000i64 && ds.entangle_net.channels[d2i].energy == 500i64
+    mpbt_qe_set_face(mut ds, qd1, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut ds, qd2, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mek_step_port_transfers(mut ds)
+    assert ds.entangle_net.channels[d1i].energy == 0i64 && ds.entangle_net.channels[d2i].energy == 2_500i64
+    // Cable still did not bounce back on the second step.
+    assert mpbt_tx_stored(ds, 0i32, 31i32, 64i32, 0i32) == 1_000i64
+
+    let .Some(aci) = EntangloporterNetwork.find(ds.entangle_net, f_aux) else { assert false; return }
+    assert ds.bins[0u64].count == 0i64 && ds.entangle_net.channels[aci].item.amount == 9i64
+    // Heater transferred delta = 500 mK to QE (leaving +501 mK), then cooled by MMH_HEATER_COOL_STEP_MK (250 mK).
+    assert ds.entangle_net.channels[aci].heat_mk == thermo.TEMP_AMBIENT_MK + 500i64
+    assert ds.heaters[0u64].temp_mk == thermo.TEMP_AMBIENT_MK + 501i64 - MMH_HEATER_COOL_STEP_MK
+
+    let .Some(crci) = EntangloporterNetwork.find(ds.entangle_net, f_cr) else { assert false; return }
+    assert ds.entangle_net.channels[crci].energy == MMH_ENTANGLE_ENERGY_RATE * 2i64
+
+    // 7. Overflow / negative / bad-payload guards and zero-allocation check on a warmed channel.
+    let f_warm: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Warm"))
+    let wci: u64 = EntangloporterNetwork.get_or_create(mut ds.entangle_net, f_warm)
+    assert mek_on_block_place(mut ds, "mekanism:quantum_entangloporter", 0i32, 70i32, 64i32, 0i32)
+    let qw: u64 = mpbt_bind_qe(mut ds, 0i32, 70i32, 64i32, 0i32, f_warm)
+    mpbt_entangle_warm_no_alloc(mut ds, qw.to_u32(), iron, water.bits, steam.bits)
+    assert mmh_entangle_insert_energy(mut ds, qw.to_u32(), std.i64.MIN, false) == 0i64
+    assert mmh_entangle_insert_energy(mut ds, MEK_WORLD_PAYLOAD_NONE, 100i64, false) == 0i64
+    assert mmh_entangle_insert_energy(mut ds, qw.to_u32(), std.i64.MAX, false) == ENTANGLE_ENERGY_CAP_FE - 300i64
+    ds.entangle_net.channels[wci].energy = std.i64.MIN
+    assert mmh_entangle_probe_energy(ds, qw.to_u32()) == 0i64
+    assert mmh_entangle_insert_energy(mut ds, qw.to_u32(), std.i64.MAX, false) == 0i64
+    ds.entangle_net.channels[wci].item = resource.ResourceStack { key: iron, amount: std.i64.MIN }
+    assert mmh_entangle_insert_item(mut ds, qw.to_u32(), iron, std.i64.MAX, false) == 0i64
+    // Wrong-kind resource keys fail closed.
+    assert mmh_entangle_insert_fluid(mut ds, qw.to_u32(), steam.bits, 10i64, false) == 0i64
+    assert mmh_entangle_insert_chem(mut ds, qw.to_u32(), water.bits, 10i64, false) == 0i64
+    assert mmh_entangle_insert_item(mut ds, qw.to_u32(), water, 10i64, false) == 0i64
+}
+
+test "mek_solar_and_entangloporter_reload_cardboard_configurator_and_lifecycle" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // 1. Configurator on QuantumEntangloporter + Cardboard Box blacklist and backfill helper.
+    let cst: MekModState = MekModState.new()
+    assert mek_on_block_place(mut cst, "mekanism:quantum_entangloporter", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut cst, "mekanismgenerators:advanced_solar_generator", 0i32, 4i32, 64i32, 0i32)
+    cst.advanced_solars[0u64].energy = 9_999i64
+    let cfg: ConfiguratorState = ConfiguratorState.new()
+    cfg.mode = .ConfigEnergy
+    let r1: ConfiguratorResult = configurator_use_on_block(mut cfg, mut cst, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_EAST, false, CONFIGURATOR_COLOR_CYCLE)
+    assert r1.changed && r1.new_face_mode == kit_vanilla.SIDE_IN
+    cfg.mode = .ConfigFluids
+    let r2: ConfiguratorResult = configurator_use_on_block(mut cfg, mut cst, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_EAST, false, CONFIGURATOR_COLOR_CYCLE)
+    let r3: ConfiguratorResult = configurator_use_on_block(mut cfg, mut cst, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_EAST, false, CONFIGURATOR_COLOR_CYCLE)
+    assert r2.new_face_mode == kit_vanilla.SIDE_IN && r3.new_face_mode == kit_vanilla.SIDE_OUT
+    assert cst.entangle_nodes[0u64].face_modes[ENTANGLE_DOMAIN_ENERGY.to_u64()][world_pool.FACE_EAST.to_u64()] == kit_vanilla.SIDE_IN
+    let .Some((_, qd, _, _, _)) = mmh_lookup_world(cst, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    assert world_pool.SidePortTable.get_mode(cst.ports, qd, world_pool.FACE_EAST) == .InputOutput
+    assert world_pool.SidePortTable.get_kind_mask(cst.ports, qd, world_pool.FACE_EAST) == (MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_FLUID)
+
+    // Rotate moves EAST -> SOUTH (clockwise) on both face_modes and SidePortTable; Empty clears all 5 domains.
+    cfg.mode = .Rotate
+    assert configurator_use_on_block(mut cfg, mut cst, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_UP, false, CONFIGURATOR_COLOR_CYCLE).changed
+    assert cst.entangle_nodes[0u64].face_modes[ENTANGLE_DOMAIN_ENERGY.to_u64()][world_pool.FACE_EAST.to_u64()] == kit_vanilla.SIDE_NONE
+    assert cst.entangle_nodes[0u64].face_modes[ENTANGLE_DOMAIN_ENERGY.to_u64()][world_pool.FACE_SOUTH.to_u64()] == kit_vanilla.SIDE_IN
+    assert cst.entangle_nodes[0u64].face_modes[ENTANGLE_DOMAIN_FLUID.to_u64()][world_pool.FACE_SOUTH.to_u64()] == kit_vanilla.SIDE_OUT
+    assert world_pool.SidePortTable.get_mode(cst.ports, qd, world_pool.FACE_SOUTH) == .InputOutput
+    cfg.mode = .Empty
+    assert configurator_use_on_block(mut cfg, mut cst, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_SOUTH, false, CONFIGURATOR_COLOR_CYCLE).changed
+    assert cst.entangle_nodes[0u64].face_modes[ENTANGLE_DOMAIN_ENERGY.to_u64()][world_pool.FACE_SOUTH.to_u64()] == kit_vanilla.SIDE_NONE
+    assert cst.entangle_nodes[0u64].face_modes[ENTANGLE_DOMAIN_FLUID.to_u64()][world_pool.FACE_SOUTH.to_u64()] == kit_vanilla.SIDE_NONE
+    assert world_pool.SidePortTable.get_mode(cst.ports, qd, world_pool.FACE_SOUTH) == .Disabled
+
+    // Both blocks stay blacklisted for Cardboard Box wrap/unwrap to prevent silent state voiding.
+    assert cardboard_is_blacklisted(.AdvancedSolarGenerator, false)
+    assert cardboard_is_blacklisted(.QuantumEntangloporter, false)
+    assert cardboard_wrap(mut cst, 0i32, 4i32, 64i32, 0i32).is_none()
+    assert cardboard_wrap(mut cst, 0i32, 0i32, 64i32, 0i32).is_none()
+    assert cst.advanced_solars[0u64].energy == 9_999i64
+    let fake_solar: Vec<u8> = mpbt_craft_cb_snapshot("mekanismgenerators:advanced_solar_generator", .AdvancedSolarGenerator)
+    let fake_qe: Vec<u8> = mpbt_craft_cb_snapshot("mekanism:quantum_entangloporter", .QuantumEntangloporter)
+    assert !cardboard_unwrap(mut cst, 0i32, 8i32, 64i32, 0i32, fake_solar.view_of())
+    assert !cardboard_unwrap(mut cst, 0i32, 9i32, 64i32, 0i32, fake_qe.view_of())
+
+    // 2. Legacy save/reload backfill + custom side config preservation + end-to-end Solar -> QE -> PortBus.
+    let seed: MekLiveState = MekLiveState.new()
+    seed.state.env.is_day = false
+    let f_grid: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Grid"))
+
+    // Legacy Solar (0,64,0) with zeroed ports and UP wrench-disabled -> adjacent legacy QE (1,64,0) with zeroed ports.
+    assert MekLiveState.place_block(mut seed, "mekanismgenerators:advanced_solar_generator", 0i32, 0i32, 64i32, 0i32)
+    seed.state.advanced_solars[0u64].energy = 4_000i64
+    mpbt_zero_ports_at(mut seed.state, 0i32, 0i32, 64i32, 0i32)
+    assert set_block_wrench_disabled(mut seed.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_UP, true)
+
+    assert MekLiveState.place_block(mut seed, "mekanism:quantum_entangloporter", 0i32, 1i32, 64i32, 0i32)
+    let sq: u64 = mpbt_bind_qe(mut seed.state, 0i32, 1i32, 64i32, 0i32, f_grid)
+    mpbt_qe_set_face(mut seed.state, sq, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_WEST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut seed.state, sq, ENTANGLE_DOMAIN_ENERGY, world_pool.FACE_EAST, kit_vanilla.SIDE_OUT)
+    mpbt_qe_set_face(mut seed.state, sq, ENTANGLE_DOMAIN_FLUID, world_pool.FACE_EAST, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_face(mut seed.state, sq, ENTANGLE_DOMAIN_ITEM, world_pool.FACE_NORTH, kit_vanilla.SIDE_IN)
+    mpbt_qe_set_eject(mut seed.state, sq, ENTANGLE_DOMAIN_ENERGY, true)
+    mpbt_zero_ports_at(mut seed.state, 0i32, 1i32, 64i32, 0i32)
+    assert set_block_wrench_disabled(mut seed.state, 0i32, 1i32, 64i32, 0i32, world_pool.FACE_NORTH, true)
+
+    // Solar with WEST explicitly disabled, and Solar with all 6 faces explicitly disabled via ENERGY mask.
+    assert MekLiveState.place_block(mut seed, "mekanismgenerators:advanced_solar_generator", 0i32, 10i32, 64i32, 0i32)
+    assert set_block_port_mode(mut seed.state, 0i32, 10i32, 64i32, 0i32, world_pool.FACE_WEST, 0u8, .Disabled)
+    assert MekLiveState.place_block(mut seed, "mekanismgenerators:advanced_solar_generator", 0i32, 20i32, 64i32, 0i32)
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        assert set_block_port_mode(mut seed.state, 0i32, 20i32, 64i32, 0i32, f, MEK_PORT_MASK_ENERGY, .Disabled)
+        f += 1u8
+    }
+
+    // Slot 9 sink east of QE at (2, 64, 0) (capped at 2,500 so 1,500 remains in shared channel).
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 2_500i64, 0u32)
+
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        assert MekLiveState.save_world(mut seed)
+        on_init()
+        assert on_world_load()
+
+        // Verify legacy backfill and preserved custom configs.
+        assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ENERGY)
+        assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_EXTRACT
+        assert mpbt_port_absent(sim, 0i32, 1i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ITEM)
+        assert mpbt_expect_port(sim, 0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_INSERT
+        assert mpbt_expect_port(sim, 0i32, 1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_EXTRACT
+        assert mpbt_expect_port(sim, 0i32, 1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID).access == marrow.PORT_ACCESS_INSERT
+        assert mpbt_port_absent(sim, 0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+        assert mpbt_expect_port(sim, 0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_EXTRACT
+        let df: u8 = 0u8
+        while df < world_pool.FACE_COUNT {
+            assert mpbt_port_absent(sim, 0i32, 20i32, 64i32, 0i32, df, marrow.PORT_DOMAIN_ENERGY)
+            df += 1u8
+        }
+
+        // Single tick: Solar (4,000) -> QE (port_bridge) -> slot 9 sink (2,500, PortBus), 1,500 kept in channel.
+        let snap0: MekPortBusSnapshot = mek_live_port_snapshot()
+        let _: u64 = on_server_tick()
+        let snap1: MekPortBusSnapshot = mek_live_port_snapshot()
+        assert snap1.register_calls == snap0.register_calls && snap1.unregister_calls == 0u64
+        assert mpbt_expect_port(sim, 0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 2_500i64
+
+        // Canonical on_block_place / on_block_break for AdvancedSolarGenerator and QuantumEntangloporter.
+        marrow.sim_set_event_context(sim, mpbt_ev_place(MEKGEN_NS, "advanced_solar_generator", 0i32, 40i32, 64i32, 0i32))
+        on_block_place()
+        let snap2: MekPortBusSnapshot = mek_live_port_snapshot()
+        assert snap2.registered_count == snap1.registered_count + 6u64
+
+        marrow.sim_set_event_context(sim, mpbt_ev_place(MEK_NS, "quantum_entangloporter", 0i32, 50i32, 64i32, 0i32))
+        on_block_place()
+        assert mek_live_port_snapshot().registered_count == snap2.registered_count
+
+        marrow.sim_set_event_context(sim, mpbt_ev_break(0i32, 40i32, 64i32, 0i32, MHK_EV_FLAG_CREATIVE | MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        assert mek_live_port_snapshot().registered_count == snap1.registered_count
+
+        // Breaking QE at (1,64,0) unregisters its 3 endpoints while preserving the shared channel's 1,500 FE.
+        marrow.sim_set_event_context(sim, mpbt_ev_break(0i32, 1i32, 64i32, 0i32, MHK_EV_FLAG_CREATIVE | MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        assert mek_live_port_snapshot().registered_count == snap1.registered_count - 3u64
+        assert mpbt_port_absent(sim, 0i32, 1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY)
+
+        let h: u64 = mpbt_load_live_handle()
+        assert h != 0u64
+        if mhk_test_claim_live(h) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(gci) = EntangloporterNetwork.find(live.state.entangle_net, f_grid) else {
+                mhk_test_put_live(h, move live)
+                assert false
+                return
+            }
+            assert live.state.entangle_net.channels[gci].energy == 1_500i64
+            mhk_test_put_live(h, move live)
+        } else {
+            assert false
         }
 
         on_shutdown()

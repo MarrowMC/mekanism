@@ -2721,6 +2721,136 @@ priv fn mmh_apply_default_energy_sink_ports(mut st: MekModState, dense: u32, kin
     }
 }
 
+priv fn mmh_apply_default_energy_source_ports(mut st: MekModState, dense: u32, kind: MekBlockKind) {
+    let mask: u8 = mrl_block_default_port_mask(kind) | MEK_PORT_MASK_ENERGY
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, .Output)
+        f += 1u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_mode_can_in(domain: u8, mode: u8) -> bool {
+    mode == kit_vanilla.SIDE_IN
+        || mode == kit_vanilla.SIDE_BOTH
+        || (domain == ENTANGLE_DOMAIN_ENERGY && mode == kit_vanilla.SIDE_ENERGY)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_mode_can_out(mode: u8) -> bool {
+    mode == kit_vanilla.SIDE_OUT || mode == kit_vanilla.SIDE_BOTH
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_face_port_spec(node: EntangloporterNode, face: u8) -> (u8, world_pool.PortMode) {
+    if face >= world_pool.FACE_COUNT {
+        return (0u8, .Disabled)
+    }
+    let fu: u64 = face.to_u64()
+    let mask: u8 = 0u8
+    let can_in: bool = false
+    let can_out: bool = false
+    let d: u8 = 0u8
+    while d < 5u8 {
+        let m: u8 = node.face_modes[d.to_u64()][fu]
+        let di: bool = mmh_entangle_mode_can_in(d, m)
+        let do_out: bool = mmh_entangle_mode_can_out(m)
+        if di || do_out {
+            mask = mask | entangloporter_domain_mask(d)
+            if di {
+                can_in = true
+            }
+            if do_out {
+                can_out = true
+            }
+        }
+        d += 1u8
+    }
+    let pm: world_pool.PortMode = if can_in && can_out {
+        .InputOutput
+    } else if can_in {
+        .Input
+    } else if can_out {
+        .Output
+    } else {
+        .Disabled
+    }
+    (mask, pm)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_sync_entangloporter_face_at_dense(mut st: MekModState, dense: u32, payload: u32, face: u8) {
+    let pu: u64 = payload.to_u64()
+    if pu >= st.entangle_nodes.len() || face >= world_pool.FACE_COUNT {
+        return
+    }
+    let (mask, pm): (u8, world_pool.PortMode) = mmh_entangle_face_port_spec(st.entangle_nodes[pu], face)
+    if world_pool.SidePortTable.get_mode(st.ports, dense, face) != pm
+        || world_pool.SidePortTable.get_kind_mask(st.ports, dense, face) != mask
+    {
+        let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, face, mask, pm)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_sync_entangloporter_ports_at_dense(mut st: MekModState, dense: u32, payload: u32) {
+    if payload.to_u64() >= st.entangle_nodes.len() {
+        return
+    }
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        mmh_sync_entangloporter_face_at_dense(mut st, dense, payload, f)
+        f += 1u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_sync_entangloporter_ports_by_idx(mut st: MekModState, idx: u64) {
+    if idx >= st.entangle_nodes.len() {
+        return
+    }
+    let ent_ku: u16 = mek_block_kind_to_u16(.QuantumEntangloporter)
+    let wn: u64 = st.world_pool.dense_kind.len()
+    let d: u64 = 0u64
+    while d < wn && d < st.world_payload.len() {
+        if st.world_pool.dense_kind[d] == ent_ku && st.world_payload[d].to_u64() == idx {
+            mmh_sync_entangloporter_ports_at_dense(mut st, d.to_u32(), st.world_payload[d])
+            return
+        }
+        d += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_sync_all_entangloporter_ports(mut st: MekModState) {
+    if st.entangle_nodes.len() == 0u64 {
+        return
+    }
+    let ent_ku: u16 = mek_block_kind_to_u16(.QuantumEntangloporter)
+    let wn: u64 = st.world_pool.dense_kind.len()
+    let d: u64 = 0u64
+    while d < wn && d < st.world_payload.len() {
+        if st.world_pool.dense_kind[d] == ent_ku {
+            mmh_sync_entangloporter_ports_at_dense(mut st, d.to_u32(), st.world_payload[d])
+        }
+        d += 1u64
+    }
+}
+
+priv fn mmh_backfill_standalone_ports(mut st: MekModState, dense: u32, bk: MekBlockKind, payload: u32) {
+    let du: u64 = dense.to_u64()
+    if bk == .QuantumEntangloporter {
+        mmh_sync_entangloporter_ports_at_dense(mut st, dense, payload)
+    } else if !mhk_block_has_explicit_port_cfg(st.ports, du) {
+        if mmh_standalone_energy_sink_cap(st, bk, payload) > 0i64 {
+            mmh_apply_default_energy_sink_ports(mut st, dense, bk)
+        } else if mmh_standalone_energy_source_cap(st, bk, payload) > 0i64 {
+            mmh_apply_default_energy_source_ports(mut st, dense, bk)
+        }
+    }
+}
+
 /// Sets the `SideMode` on `face` (`0..=5`) of the machine or Energy Cube at `(dim, x, y, z)`,
 /// updating both `side_cfg` and `st.ports`. Returns `false` if absent or out of range.
 pub fn set_block_side_mode(
@@ -4070,6 +4200,8 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
             }
             if mmh_standalone_energy_sink_cap(st, kind, payload) > 0i64 {
                 mmh_apply_default_energy_sink_ports(mut st, dense, kind)
+            } else if mmh_standalone_energy_source_cap(st, kind, payload) > 0i64 {
+                mmh_apply_default_energy_source_ports(mut st, dense, kind)
             }
             if kind == .TeleporterFrame {
                 mmh_refresh_nearby_teleporter_frames(mut st, dim, x, y, z)
@@ -5319,8 +5451,335 @@ pub fn insert_block_energy(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32
     0i64
 }
 
-/// Extracts up to `amount` FE from the machine, Energy Cube, Universal Cable, or formed
-/// multiblock (`InductionMatrix` / `Turbine` / `FusionReactor`) at `(dim, x, y, z)`.
+@budget(max_heap_allocs: 0)
+priv fn mmh_standalone_energy_source_state(st: MekModState, bk: MekBlockKind, payload: u32) -> (i64, i64) {
+    let idx: u64 = payload.to_u64()
+    if bk == .AdvancedSolarGenerator && idx < st.advanced_solars.len() {
+        (st.advanced_solars[idx].energy, st.advanced_solars[idx].energy_cap)
+    } else {
+        (0i64, 0i64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_standalone_energy_source_cap(st: MekModState, bk: MekBlockKind, payload: u32) -> i64 {
+    let (_, cap): (i64, i64) = mmh_standalone_energy_source_state(st, bk, payload)
+    if cap > 0i64 { cap } else { 0i64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_standalone_energy_source_extract(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let (cur, _): (i64, i64) = mmh_standalone_energy_source_state(st, bk, payload)
+    if cur <= 0i64 {
+        return 0i64
+    }
+    let take: i64 = if amount < cur { amount } else { cur }
+    if take <= 0i64 || simulate {
+        return take
+    }
+    let idx: u64 = payload.to_u64()
+    if bk == .AdvancedSolarGenerator {
+        st.advanced_solars[idx].energy = cur - take
+        take
+    } else {
+        0i64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_standalone_energy_source_refund(mut st: MekModState, bk: MekBlockKind, payload: u32, amount: i64) {
+    if amount <= 0i64 {
+        return
+    }
+    let idx: u64 = payload.to_u64()
+    if bk == .AdvancedSolarGenerator && idx < st.advanced_solars.len() {
+        let cur: i64 = st.advanced_solars[idx].energy
+        let base: i64 = if cur > 0i64 { cur } else { 0i64 }
+        st.advanced_solars[idx].energy = resource.sat_add_i64(base, amount)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_port_domain_to_entangle(domain: u64) -> Option<u8> {
+    if domain == marrow.PORT_DOMAIN_ITEM {
+        .Some(ENTANGLE_DOMAIN_ITEM)
+    } else if domain == marrow.PORT_DOMAIN_FLUID {
+        .Some(ENTANGLE_DOMAIN_FLUID)
+    } else if domain == marrow.PORT_DOMAIN_ENERGY {
+        .Some(ENTANGLE_DOMAIN_ENERGY)
+    } else if domain == marrow.PORT_DOMAIN_CHEMICAL {
+        .Some(ENTANGLE_DOMAIN_CHEMICAL)
+    } else {
+        .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_bound_freq(st: MekModState, payload: u32) -> Option<TeleporterFreqKey> {
+    let pu: u64 = payload.to_u64()
+    if pu >= st.entangle_nodes.len() || !st.entangle_nodes[pu].has_freq {
+        return .None
+    }
+    let fk: TeleporterFreqKey = st.entangle_nodes[pu].freq
+    if !fk.is_public && !tp_uuid_is_valid(fk.owner_hi, fk.owner_lo) {
+        return .None
+    }
+    .Some(TeleporterFreqKey.canonical(fk))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_same_freq(st: MekModState, a_payload: u32, b_payload: u32) -> bool {
+    let .Some(fa) = mmh_entangle_bound_freq(st, a_payload) else {
+        return true
+    }
+    let .Some(fb) = mmh_entangle_bound_freq(st, b_payload) else {
+        return true
+    }
+    TeleporterFreqKey.matches(fa, fb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_probe_energy(st: MekModState, payload: u32) -> i64 {
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    let .Some(ci) = EntangloporterNetwork.find(st.entangle_net, freq) else {
+        return 0i64
+    }
+    let cur: i64 = st.entangle_net.channels[ci].energy
+    if cur > 0i64 { cur } else { 0i64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_sim_insert_energy(st: MekModState, payload: u32, amount: i64) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    let cur: i64 = match EntangloporterNetwork.find(st.entangle_net, freq) {
+        .Some(ci) => st.entangle_net.channels[ci].energy,
+        .None => 0i64,
+    }
+    if cur < 0i64 || cur >= ENTANGLE_ENERGY_CAP_FE {
+        return 0i64
+    }
+    let space: i64 = ENTANGLE_ENERGY_CAP_FE - cur
+    if amount < space { amount } else { space }
+}
+
+priv fn mmh_entangle_insert_energy(mut st: MekModState, payload: u32, amount: i64, simulate: bool) -> i64 {
+    let take: i64 = mmh_entangle_sim_insert_energy(st, payload, amount)
+    if take <= 0i64 || simulate {
+        return take
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    EntangloporterNetwork.insert_energy(mut st.entangle_net, freq, take)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_extract_energy(mut st: MekModState, payload: u32, amount: i64) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    EntangloporterNetwork.extract_energy(mut st.entangle_net, freq, amount)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_probe_fluid(st: MekModState, payload: u32) -> (u64, i64) {
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return (0u64, 0i64)
+    }
+    let .Some(ci) = EntangloporterNetwork.find(st.entangle_net, freq) else {
+        return (0u64, 0i64)
+    }
+    let fk: u64 = st.entangle_net.channels[ci].fluid_key
+    let fv: i64 = st.entangle_net.channels[ci].fluid_mb
+    if fk != 0u64 && fv > 0i64 { (fk, fv) } else { (0u64, 0i64) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_sim_insert_fluid(st: MekModState, payload: u32, fk: u64, amount_mb: i64) -> i64 {
+    if fk == 0u64 || amount_mb <= 0i64 || resource.key_kind(resource.key_from_bits(fk)) != .Some(.Fluid) {
+        return 0i64
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    let (cur_k, cur_v): (u64, i64) = match EntangloporterNetwork.find(st.entangle_net, freq) {
+        .Some(ci) => (st.entangle_net.channels[ci].fluid_key, st.entangle_net.channels[ci].fluid_mb),
+        .None => (0u64, 0i64),
+    }
+    if cur_v < 0i64 || cur_v >= ENTANGLE_FLUID_CAP_MB || (cur_v > 0i64 && cur_k != fk) {
+        return 0i64
+    }
+    let space: i64 = ENTANGLE_FLUID_CAP_MB - cur_v
+    if amount_mb < space { amount_mb } else { space }
+}
+
+priv fn mmh_entangle_insert_fluid(mut st: MekModState, payload: u32, fk: u64, amount_mb: i64, simulate: bool) -> i64 {
+    let take: i64 = mmh_entangle_sim_insert_fluid(st, payload, fk, amount_mb)
+    if take <= 0i64 || simulate {
+        return take
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    EntangloporterNetwork.insert_fluid(mut st.entangle_net, freq, fk, take)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_extract_fluid(mut st: MekModState, payload: u32, amount_mb: i64) -> (u64, i64) {
+    if amount_mb <= 0i64 {
+        return (0u64, 0i64)
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return (0u64, 0i64)
+    }
+    EntangloporterNetwork.extract_fluid(mut st.entangle_net, freq, amount_mb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_probe_chem(st: MekModState, payload: u32) -> (u64, i64) {
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return (0u64, 0i64)
+    }
+    let .Some(ci) = EntangloporterNetwork.find(st.entangle_net, freq) else {
+        return (0u64, 0i64)
+    }
+    let ck: u64 = st.entangle_net.channels[ci].chem_key
+    let cv: i64 = st.entangle_net.channels[ci].chem_mb
+    if ck != 0u64 && cv > 0i64 { (ck, cv) } else { (0u64, 0i64) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_sim_insert_chem(st: MekModState, payload: u32, ck: u64, amount_mb: i64) -> i64 {
+    if ck == 0u64 || amount_mb <= 0i64 || resource.key_kind(resource.key_from_bits(ck)) != .Some(.Chemical) {
+        return 0i64
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    let (cur_k, cur_v): (u64, i64) = match EntangloporterNetwork.find(st.entangle_net, freq) {
+        .Some(ci) => (st.entangle_net.channels[ci].chem_key, st.entangle_net.channels[ci].chem_mb),
+        .None => (0u64, 0i64),
+    }
+    if cur_v < 0i64 || cur_v >= ENTANGLE_CHEM_CAP_MB || (cur_v > 0i64 && cur_k != ck) {
+        return 0i64
+    }
+    let space: i64 = ENTANGLE_CHEM_CAP_MB - cur_v
+    if amount_mb < space { amount_mb } else { space }
+}
+
+priv fn mmh_entangle_insert_chem(mut st: MekModState, payload: u32, ck: u64, amount_mb: i64, simulate: bool) -> i64 {
+    let take: i64 = mmh_entangle_sim_insert_chem(st, payload, ck, amount_mb)
+    if take <= 0i64 || simulate {
+        return take
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    EntangloporterNetwork.insert_chemical(mut st.entangle_net, freq, ck, take)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_extract_chem(mut st: MekModState, payload: u32, amount_mb: i64) -> (u64, i64) {
+    if amount_mb <= 0i64 {
+        return (0u64, 0i64)
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return (0u64, 0i64)
+    }
+    EntangloporterNetwork.extract_chemical(mut st.entangle_net, freq, amount_mb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_probe_item(st: MekModState, payload: u32) -> resource.ResourceStack {
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return resource.stack_empty()
+    }
+    let .Some(ci) = EntangloporterNetwork.find(st.entangle_net, freq) else {
+        return resource.stack_empty()
+    }
+    let cur: resource.ResourceStack = st.entangle_net.channels[ci].item
+    if resource.stack_is_empty(cur) || resource.key_kind(cur.key) != .Some(.Item) {
+        resource.stack_empty()
+    } else {
+        cur
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_sim_insert_item(st: MekModState, payload: u32, rk: resource.ResourceKey, amount: i64) -> i64 {
+    if amount <= 0i64 || !resource.key_is_valid(rk) || resource.key_kind(rk) != .Some(.Item) {
+        return 0i64
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    let cur: resource.ResourceStack = match EntangloporterNetwork.find(st.entangle_net, freq) {
+        .Some(ci) => st.entangle_net.channels[ci].item,
+        .None => resource.stack_empty(),
+    }
+    if cur.amount < 0i64 {
+        return 0i64
+    }
+    let space: i64 = if resource.stack_is_empty(cur) {
+        ENTANGLE_ITEM_CAP
+    } else if cur.key == rk && cur.amount < ENTANGLE_ITEM_CAP {
+        ENTANGLE_ITEM_CAP - cur.amount
+    } else {
+        0i64
+    }
+    if amount < space { amount } else { space }
+}
+
+priv fn mmh_entangle_insert_item(
+    mut st: MekModState,
+    payload: u32,
+    rk: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    let take: i64 = mmh_entangle_sim_insert_item(st, payload, rk, amount)
+    if take <= 0i64 || simulate {
+        return take
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return 0i64
+    }
+    EntangloporterNetwork.insert_item(mut st.entangle_net, freq, rk, take)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_entangle_extract_item(mut st: MekModState, payload: u32, amount: i64) -> resource.ResourceStack {
+    if amount <= 0i64 {
+        return resource.stack_empty()
+    }
+    let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+        return resource.stack_empty()
+    }
+    EntangloporterNetwork.extract_item(mut st.entangle_net, freq, amount)
+}
+
+/// Extracts up to `amount` FE from the machine, Energy Cube, standalone energy source
+/// (`AdvancedSolarGenerator`), Universal Cable, or formed multiblock
+/// (`InductionMatrix` / `Turbine` / `FusionReactor`) at `(dim, x, y, z)`.
 pub fn extract_block_energy(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32, amount: i64) -> i64 {
     if amount <= 0i64 {
         return 0i64
@@ -5338,14 +5797,8 @@ pub fn extract_block_energy(mut st: MekModState, dim: i32, x: i32, y: i32, z: i3
     if bk == .Machine && idx < st.machines.energy.len() {
         return MekMachinePool.extract_energy(mut st.machines, idx, amount)
     }
-    if bk == .AdvancedSolarGenerator && idx < st.advanced_solars.len() {
-        let cur: i64 = st.advanced_solars[idx].energy
-        if cur <= 0i64 {
-            return 0i64
-        }
-        let take: i64 = if amount < cur { amount } else { cur }
-        st.advanced_solars[idx].energy = cur - take
-        return take
+    if bk == .AdvancedSolarGenerator {
+        return mmh_standalone_energy_source_extract(mut st, bk, payload, amount, false)
     }
     if bk == .Transmitter && idx < st.transmitters.node_kind.len() {
         if st.transmitters.node_kind[idx] == tx_kind_to_u8(.UniversalCable) {
@@ -5884,6 +6337,10 @@ priv fn mmh_step_sorters(mut st: MekModState) {
     }
 }
 
+// Steps only the adjacent Mekanism block kinds not yet bridged by `port_bridge.blood`
+// (standalone item inventories and heaters). Energy, fluid, chemical, machine/transporter/QE
+// items, and conductor/multiblock/QE heat run exclusively in `mek_step_port_transfers` so
+// pairs are never double-stepped.
 priv fn mmh_step_entangloporters(mut st: MekModState) {
     if st.entangle_nodes.len() == 0u64 {
         return
@@ -5893,137 +6350,95 @@ priv fn mmh_step_entangloporters(mut st: MekModState) {
     let d: u64 = 0u64
     while d < wn && d < st.world_payload.len() && d < st.world_pool.dense_pos.len() {
         if st.world_pool.dense_kind[d] == ent_ku {
-            let ei: u64 = st.world_payload[d].to_u64()
-            if ei < st.entangle_nodes.len()
-                && st.entangle_nodes[ei].has_freq
+            let epay: u32 = st.world_payload[d]
+            let ei: u64 = epay.to_u64()
+            if mmh_entangle_bound_freq(st, epay) is .Some(freq)
                 && mmh_redstone_allows_unpowered(st.entangle_nodes[ei].redstone_mode)
             {
-                let freq: TeleporterFreqKey = st.entangle_nodes[ei].freq
+                let dense: u32 = d.to_u32()
                 let pos: world_pool.DimPos = st.world_pool.dense_pos[d]
                 let f: u8 = 0u8
                 while f < world_pool.FACE_COUNT {
-                    if world_pool.DimPos.offset(pos, f) is .Some(np) {
-                        if mmh_lookup_world(st, np.dim, np.x, np.y, np.z) is .Some((_, _, nbk, _, npay)) {
-                            let npu: u64 = npay.to_u64()
-                            let fu: u64 = f.to_u64()
-                            // Energy domain.
-                            let emode: u8 = st.entangle_nodes[ei].face_modes[ENTANGLE_DOMAIN_ENERGY.to_u64()][fu]
-                            if emode == kit_vanilla.SIDE_IN || emode == kit_vanilla.SIDE_BOTH || emode == kit_vanilla.SIDE_ENERGY {
-                                let cur_e: i64 = match EntangloporterNetwork.find(st.entangle_net, freq) {
-                                    .Some(ci) => mmh_nonneg_i64(st.entangle_net.channels[ci].energy),
-                                    .None => 0i64,
-                                }
-                                let free_e: i64 = if ENTANGLE_ENERGY_CAP_FE > cur_e {
-                                    prim.sat_sub_i64(ENTANGLE_ENERGY_CAP_FE, cur_e)
-                                } else {
-                                    0i64
-                                }
-                                let room: i64 = if free_e > MMH_ENTANGLE_ENERGY_RATE { MMH_ENTANGLE_ENERGY_RATE } else { free_e }
-                                if room > 0i64 {
-                                    let avail: i64 = extract_block_energy(mut st, np.dim, np.x, np.y, np.z, room)
-                                    if avail > 0i64 {
-                                        let acc: i64 = EntangloporterNetwork.insert_energy(mut st.entangle_net, freq, avail)
-                                        if acc < avail {
-                                            let _: i64 = insert_block_energy(mut st, np.dim, np.x, np.y, np.z, avail - acc)
+                    let self_ok: bool = !world_pool.SidePortTable.is_wrench_disabled(st.ports, dense, f)
+                        && world_pool.redstone_allows(world_pool.SidePortTable.get_redstone_mode(st.ports, dense, f), false)
+                    if self_ok {
+                        if world_pool.DimPos.offset(pos, f) is .Some(np) {
+                            if mmh_lookup_world(st, np.dim, np.x, np.y, np.z) is .Some((_, nd, nbk, _, npay)) {
+                                let opp: u8 = graph.dir_opposite(f)
+                                let nb_ok: bool = !world_pool.SidePortTable.is_wrench_disabled(st.ports, nd, opp)
+                                    && world_pool.redstone_allows(world_pool.SidePortTable.get_redstone_mode(st.ports, nd, opp), false)
+                                if nb_ok {
+                                    let npu: u64 = npay.to_u64()
+                                    let fu: u64 = f.to_u64()
+                                    let nb_explicit: bool = mhk_block_has_explicit_port_cfg(st.ports, nd.to_u64())
+                                    let nb_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, nd, opp)
+                                    let nb_km: u8 = world_pool.SidePortTable.get_kind_mask(st.ports, nd, opp)
+
+                                    // Standalone item inventories not routed by `port_bridge.blood`.
+                                    let is_single_inv: bool = nbk == .PersonalChest || nbk == .PersonalBarrel || nbk == .Bin
+                                    if is_single_inv || nbk == .FormulaicAssemblicator {
+                                        let imode: u8 = st.entangle_nodes[ei].face_modes[ENTANGLE_DOMAIN_ITEM.to_u64()][fu]
+                                        let qe_in: bool = mmh_entangle_mode_can_in(ENTANGLE_DOMAIN_ITEM, imode)
+                                        let qe_out: bool = mmh_entangle_mode_can_out(imode)
+                                            && st.entangle_nodes[ei].auto_eject[ENTANGLE_DOMAIN_ITEM.to_u64()]
+                                        let nb_item_mask_ok: bool = !nb_explicit || (nb_pm != .Disabled && (nb_km & MEK_PORT_MASK_ITEM) != 0u8)
+                                        let nb_can_out: bool = nb_item_mask_ok
+                                            && (!nb_explicit || nbk == .FormulaicAssemblicator || world_pool.PortMode.can_output(nb_pm))
+                                        let nb_can_in: bool = nb_item_mask_ok
+                                            && (!nb_explicit || world_pool.PortMode.can_input(nb_pm))
+                                        if qe_out && nb_can_in {
+                                            let pulled: resource.ResourceStack = mmh_entangle_extract_item(mut st, epay, MMH_ENTANGLE_ITEM_RATE)
+                                            if !resource.stack_is_empty(pulled) {
+                                                let acc: i64 = mmh_insert_block_item_into(mut st, nbk, npu, pulled.key.bits, pulled.amount, TRANSIT_COLOR_NONE, f)
+                                                if acc < pulled.amount {
+                                                    let _: i64 = mmh_entangle_insert_item(mut st, epay, pulled.key, pulled.amount - acc, false)
+                                                }
+                                            }
+                                        }
+                                        // Avoid ping-ponging items back out of a single-buffer inventory when auto-ejecting.
+                                        if qe_in && nb_can_out && !(is_single_inv && qe_out && nb_can_in) {
+                                            let (ikey, iamt, islot): (u64, i64, u64) = mmh_probe_block_item(st, nbk, npu)
+                                            if ikey != 0u64 && iamt > 0i64 {
+                                                let want: i64 = if iamt > MMH_ENTANGLE_ITEM_RATE { MMH_ENTANGLE_ITEM_RATE } else { iamt }
+                                                let acc: i64 = mmh_entangle_insert_item(mut st, epay, resource.key_from_bits(ikey), want, false)
+                                                if acc > 0i64 {
+                                                    let _: i64 = mmh_extract_block_item(mut st, nbk, npu, islot, acc)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Standalone heaters not routed by `port_bridge.blood` (exact conserved delta).
+                                    if (nbk == .ResistiveHeater || nbk == .FuelwoodHeater) && npu < st.heaters.len() {
+                                        let nb_heat_ok: bool = !nb_explicit || (nb_pm != .Disabled && (nb_km & MEK_PORT_MASK_HEAT) != 0u8)
+                                        let hmode: u8 = st.entangle_nodes[ei].face_modes[ENTANGLE_DOMAIN_HEAT.to_u64()][fu]
+                                        let h_in: bool = mmh_entangle_mode_can_in(ENTANGLE_DOMAIN_HEAT, hmode)
+                                        let h_out: bool = mmh_entangle_mode_can_out(hmode)
+                                        if nb_heat_ok && (h_in || h_out) {
+                                            let ht: i64 = thermo.clamp_temp_mk(st.heaters[npu].temp_mk)
+                                            let ct: i64 = match EntangloporterNetwork.find(st.entangle_net, freq) {
+                                                .Some(ci) => thermo.clamp_temp_mk(st.entangle_net.channels[ci].heat_mk),
+                                                .None => thermo.TEMP_AMBIENT_MK,
+                                            }
+                                            if ht > ct && h_in {
+                                                let delta: i64 = (ht - ct) / 2i64
+                                                if delta > 0i64 {
+                                                    let ch_idx: u64 = EntangloporterNetwork.get_or_create(mut st.entangle_net, freq)
+                                                    st.heaters[npu].temp_mk = ht - delta
+                                                    st.entangle_net.channels[ch_idx].heat_mk = ct + delta
+                                                }
+                                            } else if ct > ht && h_out {
+                                                let delta: i64 = (ct - ht) / 2i64
+                                                if delta > 0i64 {
+                                                    if EntangloporterNetwork.find(st.entangle_net, freq) is .Some(ch_idx) {
+                                                        st.heaters[npu].temp_mk = ht + delta
+                                                        st.entangle_net.channels[ch_idx].heat_mk = ct - delta
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if (emode == kit_vanilla.SIDE_OUT || emode == kit_vanilla.SIDE_BOTH)
-                                && st.entangle_nodes[ei].auto_eject[ENTANGLE_DOMAIN_ENERGY.to_u64()]
-                            {
-                                let taken: i64 = EntangloporterNetwork.extract_energy(mut st.entangle_net, freq, MMH_ENTANGLE_ENERGY_RATE)
-                                if taken > 0i64 {
-                                    let acc: i64 = insert_block_energy(mut st, np.dim, np.x, np.y, np.z, taken)
-                                    if acc < taken {
-                                        let _: i64 = EntangloporterNetwork.insert_energy(mut st.entangle_net, freq, taken - acc)
-                                    }
-                                }
-                            }
-                            // Item domain.
-                            let imode: u8 = st.entangle_nodes[ei].face_modes[ENTANGLE_DOMAIN_ITEM.to_u64()][fu]
-                            if imode == kit_vanilla.SIDE_IN || imode == kit_vanilla.SIDE_BOTH {
-                                let (ikey, iamt, islot): (u64, i64, u64) = mmh_probe_block_item(st, nbk, npu)
-                                if ikey != 0u64 && iamt > 0i64 {
-                                    let want: i64 = if iamt > MMH_ENTANGLE_ITEM_RATE { MMH_ENTANGLE_ITEM_RATE } else { iamt }
-                                    let acc: i64 = EntangloporterNetwork.insert_item(mut st.entangle_net, freq, resource.key_from_bits(ikey), want)
-                                    if acc > 0i64 {
-                                        let _: i64 = mmh_extract_block_item(mut st, nbk, npu, islot, acc)
-                                    }
-                                }
-                            }
-                            if (imode == kit_vanilla.SIDE_OUT || imode == kit_vanilla.SIDE_BOTH)
-                                && st.entangle_nodes[ei].auto_eject[ENTANGLE_DOMAIN_ITEM.to_u64()]
-                            {
-                                let pulled: resource.ResourceStack = EntangloporterNetwork.extract_item(mut st.entangle_net, freq, MMH_ENTANGLE_ITEM_RATE)
-                                if !resource.stack_is_empty(pulled) {
-                                    let acc: i64 = mmh_insert_block_item_into(mut st, nbk, npu, pulled.key.bits, pulled.amount, TRANSIT_COLOR_NONE, f)
-                                    if acc < pulled.amount {
-                                        let _: i64 = EntangloporterNetwork.insert_item(mut st.entangle_net, freq, pulled.key, pulled.amount - acc)
-                                    }
-                                }
-                            }
-                            // Fluid domain.
-                            let fmode: u8 = st.entangle_nodes[ei].face_modes[ENTANGLE_DOMAIN_FLUID.to_u64()][fu]
-                            if fmode == kit_vanilla.SIDE_IN || fmode == kit_vanilla.SIDE_BOTH {
-                                if nbk == .Machine && npu < st.machines.fluid_out_key.len() && st.machines.fluid_out_mb[npu] > 0i64 {
-                                    let fk: u64 = st.machines.fluid_out_key[npu]
-                                    let avail: i64 = st.machines.fluid_out_mb[npu]
-                                    let want: i64 = if avail > MMH_ENTANGLE_FLUID_RATE { MMH_ENTANGLE_FLUID_RATE } else { avail }
-                                    let acc: i64 = EntangloporterNetwork.insert_fluid(mut st.entangle_net, freq, fk, want)
-                                    if acc > 0i64 {
-                                        let _: i64 = MekMachinePool.extract_fluid_out(mut st.machines, npu, acc)
-                                    }
-                                }
-                            }
-                            if (fmode == kit_vanilla.SIDE_OUT || fmode == kit_vanilla.SIDE_BOTH)
-                                && st.entangle_nodes[ei].auto_eject[ENTANGLE_DOMAIN_FLUID.to_u64()]
-                            {
-                                if nbk == .Machine && npu < st.machines.fluid_in_key.len() {
-                                    let (fk, taken): (u64, i64) = EntangloporterNetwork.extract_fluid(mut st.entangle_net, freq, MMH_ENTANGLE_FLUID_RATE)
-                                    if fk != 0u64 && taken > 0i64 {
-                                        let acc: i64 = MekMachinePool.insert_fluid_in(mut st.machines, npu, fk, taken)
-                                        if acc < taken {
-                                            let _: i64 = EntangloporterNetwork.insert_fluid(mut st.entangle_net, freq, fk, taken - acc)
-                                        }
-                                    }
-                                }
-                            }
-                            // Chemical domain.
-                            let cmode: u8 = st.entangle_nodes[ei].face_modes[ENTANGLE_DOMAIN_CHEMICAL.to_u64()][fu]
-                            if cmode == kit_vanilla.SIDE_IN || cmode == kit_vanilla.SIDE_BOTH {
-                                if nbk == .Machine && npu < st.machines.chem_out_key.len() && st.machines.chem_out_mb[npu] > 0i64 {
-                                    let ck: u64 = st.machines.chem_out_key[npu]
-                                    let avail: i64 = st.machines.chem_out_mb[npu]
-                                    let want: i64 = if avail > MMH_ENTANGLE_CHEM_RATE { MMH_ENTANGLE_CHEM_RATE } else { avail }
-                                    let acc: i64 = EntangloporterNetwork.insert_chemical(mut st.entangle_net, freq, ck, want)
-                                    if acc > 0i64 {
-                                        let _: i64 = MekMachinePool.extract_chem_out(mut st.machines, npu, acc)
-                                    }
-                                }
-                            }
-                            if (cmode == kit_vanilla.SIDE_OUT || cmode == kit_vanilla.SIDE_BOTH)
-                                && st.entangle_nodes[ei].auto_eject[ENTANGLE_DOMAIN_CHEMICAL.to_u64()]
-                            {
-                                if nbk == .Machine && npu < st.machines.chem_in_key.len() {
-                                    let (ck, taken): (u64, i64) = EntangloporterNetwork.extract_chemical(mut st.entangle_net, freq, MMH_ENTANGLE_CHEM_RATE)
-                                    if ck != 0u64 && taken > 0i64 {
-                                        let acc: i64 = MekMachinePool.insert_chem_in(mut st.machines, npu, ck, taken)
-                                        if acc < taken {
-                                            let _: i64 = EntangloporterNetwork.insert_chemical(mut st.entangle_net, freq, ck, taken - acc)
-                                        }
-                                    }
-                                }
-                            }
-                            // Heat domain.
-                            let hmode: u8 = st.entangle_nodes[ei].face_modes[ENTANGLE_DOMAIN_HEAT.to_u64()][fu]
-                            if hmode != kit_vanilla.SIDE_NONE && (nbk == .ResistiveHeater || nbk == .FuelwoodHeater) && npu < st.heaters.len() {
-                                let ch_idx: u64 = EntangloporterNetwork.get_or_create(mut st.entangle_net, freq)
-                                let ht: i64 = st.heaters[npu].temp_mk
-                                let ct: i64 = st.entangle_net.channels[ch_idx].heat_mk
-                                let mid: i64 = ht + (ct - ht) / 2i64
-                                st.heaters[npu].temp_mk = mid
-                                st.entangle_net.channels[ch_idx].heat_mk = mid
                             }
                         }
                     }
@@ -8935,6 +9350,9 @@ pub fn on_hud_2d_ext(mut st: MekModState) -> bool needs { marrow.Ui } {
                     }
                 }
                 st.entangle_nodes[nidx] = mut_node
+                if act.clicked_face >= 0i32 && act.clicked_face < 6i32 {
+                    mmh_sync_entangloporter_ports_by_idx(mut st, nidx)
+                }
             }
             if act.slot_changed {
                 mmh_record_ext_slot_change(mut st, sref)
@@ -9591,13 +10009,10 @@ priv fn mmh_resync_companion_pools_after_load(mut st: MekModState, from_mtlv: bo
                     st.utilities.push(mmh_new_utility(bk))
                 }
             }
-            // Backfill default input ports for standalone energy sinks loaded from
-            // older saves that left all 6 faces unconfigured (modes and masks zero).
-            if mmh_standalone_energy_sink_cap(st, bk, st.world_payload[i]) > 0i64
-                && !mhk_block_has_explicit_port_cfg(st.ports, i)
-            {
-                mmh_apply_default_energy_sink_ports(mut st, i.to_u32(), bk)
-            }
+            // Backfill default ports for standalone energy sinks/sources loaded from older
+            // saves with all-zero port rows, and sync QuantumEntangloporter `SidePortTable`
+            // projections from persisted `face_modes`.
+            mmh_backfill_standalone_ports(mut st, i.to_u32(), bk, st.world_payload[i])
         }
         i += 1u64
     }

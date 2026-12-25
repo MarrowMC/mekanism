@@ -1205,32 +1205,7 @@ pub fn entangloporter_apply_face_to_world(
     if face >= world_pool.FACE_COUNT {
         return false
     }
-    let mask: u8 = 0u8
-    let can_in: bool = false
-    let can_out: bool = false
-    let d: u8 = 0u8
-    while d < 5u8 {
-        let m: u8 = node.face_modes[d.to_u64()][face.to_u64()]
-        if m != kit_vanilla.SIDE_NONE && m < kit_vanilla.SIDE_MODE_COUNT {
-            mask = mask | entangloporter_domain_mask(d)
-            if m == kit_vanilla.SIDE_IN || m == kit_vanilla.SIDE_BOTH || m == kit_vanilla.SIDE_ENERGY {
-                can_in = true
-            }
-            if m == kit_vanilla.SIDE_OUT || m == kit_vanilla.SIDE_BOTH {
-                can_out = true
-            }
-        }
-        d += 1u8
-    }
-    let pm: world_pool.PortMode = if can_in && can_out {
-        .InputOutput
-    } else if can_in {
-        .Input
-    } else if can_out {
-        .Output
-    } else {
-        .Disabled
-    }
+    let (mask, pm): (u8, world_pool.PortMode) = mmh_entangle_face_port_spec(node, face)
     set_block_port_mode(mut st, dim, x, y, z, face, mask, pm)
 }
 

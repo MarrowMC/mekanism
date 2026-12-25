@@ -1725,11 +1725,7 @@ pub fn cardboard_unwrap(
             st.miner_drop_keys[pu] = pre_miner_dk
         }
     }
-    if mmh_standalone_energy_sink_cap(st, bk, st.world_payload[du]) > 0i64
-        && !mhk_block_has_explicit_port_cfg(st.ports, du)
-    {
-        mmh_apply_default_energy_sink_ports(mut st, dense, bk)
-    }
+    mmh_backfill_standalone_ports(mut st, dense, bk, st.world_payload[du])
     true
 }
 
@@ -2036,6 +2032,13 @@ pub fn configurator_use_on_block(
             st.machines.side_cfg[pu] = mt_rotate_side_cfg(st.machines.side_cfg[pu], cw)
         } else if bk == .EnergyCube && pu < st.energy_cubes.side_cfg.len() {
             st.energy_cubes.side_cfg[pu] = mt_rotate_side_cfg(st.energy_cubes.side_cfg[pu], cw)
+        } else if bk == .QuantumEntangloporter && pu < st.entangle_nodes.len() {
+            let ed: u64 = 0u64
+            while ed < ENTANGLE_DOMAIN_COUNT {
+                st.entangle_nodes[pu].face_modes[ed] = mt_rotate_arr_6(st.entangle_nodes[pu].face_modes[ed], cw)
+                ed += 1u64
+            }
+            mmh_sync_entangloporter_ports_at_dense(mut st, dense, payload)
         }
         cfg.energy -= CONFIGURATOR_CONFIG_COST
         res.changed = true
@@ -2052,6 +2055,14 @@ pub fn configurator_use_on_block(
             res.new_color = TRANSIT_COLOR_NONE
         } else if bk == .Machine || bk == .EnergyCube {
             let _: bool = set_block_side_mode(mut st, dim, x, y, z, face, .None)
+            res.new_face_mode = 0u8
+        } else if bk == .QuantumEntangloporter && pu < st.entangle_nodes.len() {
+            let ed: u64 = 0u64
+            while ed < ENTANGLE_DOMAIN_COUNT {
+                st.entangle_nodes[pu].face_modes[ed][face.to_u64()] = kit_vanilla.SIDE_NONE
+                ed += 1u64
+            }
+            mmh_sync_entangloporter_face_at_dense(mut st, dense, payload, face)
             res.new_face_mode = 0u8
         } else {
             let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, face, 0u8, .Disabled)
@@ -2126,6 +2137,36 @@ pub fn configurator_use_on_block(
         res.new_face_mode = world_pool.PortMode.to_u8(pm)
         res.energy_used = CONFIGURATOR_CONFIG_COST
         return res
+    }
+
+    if bk == .QuantumEntangloporter && pu < st.entangle_nodes.len() {
+        let ed_opt: Option<u8> = match cfg.mode {
+            .ConfigItems => .Some(ENTANGLE_DOMAIN_ITEM),
+            .ConfigFluids => .Some(ENTANGLE_DOMAIN_FLUID),
+            .ConfigChemicals => .Some(ENTANGLE_DOMAIN_CHEMICAL),
+            .ConfigEnergy => .Some(ENTANGLE_DOMAIN_ENERGY),
+            .ConfigHeat => .Some(ENTANGLE_DOMAIN_HEAT),
+            _ => .None,
+        }
+        if ed_opt is .Some(ed) {
+            let cur_m: u8 = st.entangle_nodes[pu].face_modes[ed.to_u64()][face.to_u64()]
+            let next_m: u8 = if cur_m == kit_vanilla.SIDE_NONE {
+                kit_vanilla.SIDE_IN
+            } else if cur_m == kit_vanilla.SIDE_IN {
+                kit_vanilla.SIDE_OUT
+            } else if cur_m == kit_vanilla.SIDE_OUT {
+                kit_vanilla.SIDE_BOTH
+            } else {
+                kit_vanilla.SIDE_NONE
+            }
+            let _: bool = EntangloporterNode.set_face_mode(mut st.entangle_nodes[pu], ed, face, next_m)
+            mmh_sync_entangloporter_face_at_dense(mut st, dense, payload, face)
+            cfg.energy -= CONFIGURATOR_CONFIG_COST
+            res.changed = true
+            res.new_face_mode = next_m
+            res.energy_used = CONFIGURATOR_CONFIG_COST
+            return res
+        }
     }
 
     // Generic placed block: cycle SidePortTable mode on `face`.

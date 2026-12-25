@@ -424,6 +424,7 @@ test "p0_server_tick_miner_sorter_entangloporter_and_qio" {
 
     // 3. QuantumEntangloporter: Cube(20,64,0) -> QE(21,64,0) ~~~ QE(31,64,0) -> Cube(32,64,0).
     assert mek_on_block_place(mut st, "basic_energy_cube", 0i32, 20i32, 64i32, 0i32)
+    assert set_block_side_mode(mut st, 0i32, 20i32, 64i32, 0i32, world_pool.FACE_EAST, .Output)
     assert mek_on_block_place(mut st, "quantum_entangloporter", 0i32, 21i32, 64i32, 0i32)
     assert mek_on_block_place(mut st, "quantum_entangloporter", 0i32, 31i32, 64i32, 0i32)
     assert mek_on_block_place(mut st, "basic_energy_cube", 0i32, 32i32, 64i32, 0i32)
