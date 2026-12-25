@@ -545,10 +545,15 @@ test "mek_hooks_world_render_hydrates_saved_world_and_cleans_textures" {
         let snap: MekRenderSnapshot = mek_live_render_snapshot()
         assert snap.present && snap.last_stats.wind_gens_drawn == 1u32
         assert marrow.sim_live_custom_tex_count(sim) > 0u32
-        // Reset stashes pending texture deletes; shutdown/world_load drains them to 0.
+        // Reset stashes pending texture deletes; the next render frame drains them to 0.
         mek_reset_live_state()
         on_init()
         let _: bool = on_world_load()
+        assert marrow.sim_live_custom_tex_count(sim) > 0u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dim = 1i32
+        })
+        on_world_render_instanced()
         assert marrow.sim_live_custom_tex_count(sim) == 0u32
         on_shutdown()
     }

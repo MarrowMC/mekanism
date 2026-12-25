@@ -50,7 +50,7 @@ priv fn mpbt_expect_port(
     y: i32,
     z: i32,
     face: u8,
-    domain: u8,
+    domain: u64,
 ) -> marrow.PortView {
     let k: marrow.PortEndpointKey = marrow.port_endpoint_key(dim, x, y, z, face, domain)
     match marrow.sim_port_get(sim, k) {
@@ -69,7 +69,7 @@ priv fn mpbt_port_absent(
     y: i32,
     z: i32,
     face: u8,
-    domain: u8,
+    domain: u64,
 ) -> bool {
     marrow.sim_port_get(sim, marrow.port_endpoint_key(dim, x, y, z, face, domain)).is_none()
 }

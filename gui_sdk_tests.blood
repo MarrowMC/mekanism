@@ -807,103 +807,11 @@ test "mek_gui_sdk_backdrop_and_bright_badge_contrast" {
     assert bd_zero == 0u64
 }
 
-priv layer MgstNoSpriteUi(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>): marrow.Ui {
-    fn viewport() -> (f32, f32) {
-        provide { marrow.SimHost(s) } { marrow.Ui.viewport() }
-    }
-    fn tokens() -> theme.ThemeTokens {
-        provide { marrow.SimHost(s) } { marrow.Ui.tokens() }
-    }
-    fn measure_text(content: str, font_page: u8, scale: f32, flags: u8) -> f32 {
-        provide { marrow.SimHost(s) } { marrow.Ui.measure_text(content, font_page, scale, flags) }
-    }
-    fn line_height(font_page: u8, scale: f32) -> f32 {
-        provide { marrow.SimHost(s) } { marrow.Ui.line_height(font_page, scale) }
-    }
-    fn surface(r: marrow.Rect, style: marrow.SurfaceStyle) {
-        provide { marrow.SimHost(s) } { marrow.Ui.surface(r, style) }
-    }
-    fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8) {
-        provide { marrow.SimHost(s) } { marrow.Ui.glyph_run(id, content, x, y, font_page, scale, rgba, flags) }
-    }
-    fn item(id: str, stack: marrow.ItemView, r: marrow.Rect) {
-        provide { marrow.SimHost(s) } { marrow.Ui.item(id, stack, r) }
-    }
-    fn r#region(id: str, r: marrow.Rect, exclude_hud: bool) {
-        provide { marrow.SimHost(s) } { marrow.Ui.r#region(id, r, exclude_hud) }
-    }
+priv layer MgstNoSpriteUi(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>): marrow.Ui needs { marrow.Ui } {
     fn sprite(_sprite_key: u64, _src: marrow.Rect, _dst: marrow.Rect, _tint: u32) -> bool {
         false
     }
-    fn nine_slice(sprite_id: u32, r: marrow.Rect, scale: f32, tile_center: bool, tint: u32) {
-        provide { marrow.SimHost(s) } { marrow.Ui.nine_slice(sprite_id, r, scale, tile_center, tint) }
-    }
-    fn tiled_sprite(sprite_id: u32, r: marrow.Rect, fill_px: f32, vertical: bool, scroll_y: f32, tint: u32) {
-        provide { marrow.SimHost(s) } { marrow.Ui.tiled_sprite(sprite_id, r, fill_px, vertical, scroll_y, tint) }
-    }
-    fn text_edit(id: str, val: str, placeholder: str, max_bytes: u32, r: marrow.Rect, opts: u8) -> marrow.InputResult {
-        provide { marrow.SimHost(s) } { marrow.Ui.text_edit(id, val, placeholder, max_bytes, r, opts) }
-    }
-    fn sense(id: str, role: marrow.UiRole, label: str, r: marrow.Rect) -> marrow.Interaction {
-        provide { marrow.SimHost(s) } { marrow.Ui.sense(id, role, label, r) }
-    }
-    fn sense_ex(id: str, role: marrow.UiRole, label: str, value: f32, checked: bool, enabled: bool, r: marrow.Rect) -> marrow.Interaction {
-        provide { marrow.SimHost(s) } { marrow.Ui.sense_ex(id, role, label, value, checked, enabled, r) }
-    }
-    fn hit_test(r: marrow.Rect) -> bool {
-        provide { marrow.SimHost(s) } { marrow.Ui.hit_test(r) }
-    }
-    fn slot(id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
-        provide { marrow.SimHost(s) } { marrow.Ui.slot(id, stack, r) }
-    }
-    fn slot_ex(id: str, stack: marrow.ItemView, r: marrow.Rect, flags: u8) -> marrow.SlotAction {
-        provide { marrow.SimHost(s) } { marrow.Ui.slot_ex(id, stack, r, flags) }
-    }
-    fn hovered_ingredient() -> Option<marrow.ItemView> {
-        provide { marrow.SimHost(s) } { marrow.Ui.hovered_ingredient() }
-    }
-    fn exclusions(mut out: [marrow.Rect]) -> u32 {
-        provide { marrow.SimHost(s) } { marrow.Ui.exclusions(mut out) }
-    }
-    fn drag_payload() -> marrow.DragPayload {
-        provide { marrow.SimHost(s) } { marrow.Ui.drag_payload() }
-    }
-    fn set_drag_payload(p: marrow.DragPayload) {
-        provide { marrow.SimHost(s) } { marrow.Ui.set_drag_payload(p) }
-    }
-    fn drag_slots(mut out: [u32]) -> u32 {
-        provide { marrow.SimHost(s) } { marrow.Ui.drag_slots(mut out) }
-    }
-    fn drag_axis(id: str, label: str, val: f32, lo: f32, hi: f32, step: f32, vertical: bool, r: marrow.Rect) -> (f32, marrow.Interaction) {
-        provide { marrow.SimHost(s) } { marrow.Ui.drag_axis(id, label, val, lo, hi, step, vertical, r) }
-    }
-    fn push_clip(r: marrow.Rect) {
-        provide { marrow.SimHost(s) } { marrow.Ui.push_clip(r) }
-    }
-    fn pop_clip() {
-        provide { marrow.SimHost(s) } { marrow.Ui.pop_clip() }
-    }
-    fn push_layer(layer: marrow.UiLayer) {
-        provide { marrow.SimHost(s) } { marrow.Ui.push_layer(layer) }
-    }
-    fn pop_layer() {
-        provide { marrow.SimHost(s) } { marrow.Ui.pop_layer() }
-    }
-    fn begin_tooltip(id: str, w: f32, h: f32) -> marrow.Rect {
-        provide { marrow.SimHost(s) } { marrow.Ui.begin_tooltip(id, w, h) }
-    }
-    fn tooltip(id: str, msg: str) {
-        provide { marrow.SimHost(s) } { marrow.Ui.tooltip(id, msg) }
-    }
-    fn scroll_offset(id: str, area: marrow.Rect, content_h: f32, view_h: f32, step_px: f32) -> f32 {
-        provide { marrow.SimHost(s) } { marrow.Ui.scroll_offset(id, area, content_h, view_h, step_px) }
-    }
-    fn set_scroll_offset(id: str, y: f32) {
-        provide { marrow.SimHost(s) } { marrow.Ui.set_scroll_offset(id, y) }
-    }
-    fn capture_mouse() {
-        provide { marrow.SimHost(s) } { marrow.Ui.capture_mouse() }
-    }
+    ..
 }
 
 priv fn mgst_count_sprite_path(st: marrow.SimState, path: str) -> u32 {
@@ -1129,7 +1037,7 @@ test "mek_gui_sdk_sprite_miss_falls_back_with_dark_ink_and_backdrop" {
     st.selected_id = 0u32
 
     marrow.sim_advance_frame(sim)
-    provide { MgstNoSpriteUi(sim) } {
+    provide { marrow.SimHost(sim), MgstNoSpriteUi(sim) } {
         let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
     }
     let (fb_ok, saw_dark_dump, saw_bd): (bool, bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool, bool)>(sim, |mut s: marrow.SimState| -> (bool, bool, bool) {

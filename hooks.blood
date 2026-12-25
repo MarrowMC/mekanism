@@ -6655,7 +6655,7 @@ pub fn MekLiveState.tick_entities(mut live: MekLiveState) -> MekaSuitTickResult 
 }
 
 /// Renders the active Mekanism screen (all `35` core + extended screens) onto `ctx`.
-pub fn MekLiveState.render_hud(mut live: MekLiveState, mut ctx: ui.UiContext) {
+pub fn MekLiveState.render_hud(mut live: MekLiveState, mut ctx: ui.UiContext) needs { marrow.Ui } {
     mek_on_hud_2d(mut live.state, mut ctx)
 }
 

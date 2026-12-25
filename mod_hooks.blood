@@ -6677,7 +6677,7 @@ pub fn mek_on_client_tick(mut st: MekModState) needs { marrow.Input } {
 /// utility screens (`SecurityDesk`, `Oredictionificator`), and the optional Geiger/Dosimeter
 /// radiation HUD plate. Writes widget and container slot interactions back into `st` and
 /// emits `0` instances when `active_screen == .None` and `show_rad_hud == false`.
-pub fn mek_on_hud_2d(mut st: MekModState, mut ctx: ui.UiContext) {
+pub fn mek_on_hud_2d(mut st: MekModState, mut ctx: ui.UiContext) needs { marrow.Ui } {
     if st.active_screen == .None && !st.ui.show_rad_hud {
         return
     }
@@ -9008,7 +9008,7 @@ priv fn mmh_safe_scale(scale: f32) -> f32 {
     if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
 }
 
-priv layer MmhUiCtxV2(s: std.sync.Shared<std.sync.Mutex<ui.UiContext>>): marrow.Ui {
+priv layer MmhUiCtxV2(s: std.sync.Shared<std.sync.Mutex<ui.UiContext>>): marrow.Ui needs { marrow.Ui } {
     fn viewport() -> (f32, f32) {
         std.sync.Shared.with_mutex<ui.UiContext, (f32, f32)>(s, |mut ctx: ui.UiContext| -> (f32, f32) {
             let w: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 0.0f32 }
@@ -9293,6 +9293,12 @@ priv layer MmhUiCtxV2(s: std.sync.Shared<std.sync.Mutex<ui.UiContext>>): marrow.
             ui.set_capture_mouse(mut ctx, true)
         })
     }
+    fn set_focus(id: u64) {
+        std.sync.Shared.with_mutex<ui.UiContext, ()>(s, |mut ctx: ui.UiContext| {
+            ui.set_focus(mut ctx, id)
+        })
+    }
+    ..
 }
 
 priv fn mmh_resync_companion_pools_after_load(mut st: MekModState, from_mtlv: bool) {

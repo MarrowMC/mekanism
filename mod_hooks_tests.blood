@@ -53,10 +53,16 @@ priv fn mmh_test_has_node(ctx: ui.UiContext, id: str) -> bool {
     false
 }
 
+priv fn mmh_test_hud_2d(mut st: MekModState, mut ctx: ui.UiContext) {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } { mek_on_hud_2d(mut st, mut ctx) }
+}
+
 priv fn mmh_test_click_node(mut st: MekModState, node_id: str) {
     let probe: ui.UiContext = ui.UiContext.new()
     ui.begin_frame(mut probe, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-    mek_on_hud_2d(mut st, mut probe)
+    mmh_test_hud_2d(mut st, mut probe)
     let .Some(r) = ui.find_node_bounds(probe, node_id) else {
         assert false
         return
@@ -73,7 +79,7 @@ priv fn mmh_test_click_node(mut st: MekModState, node_id: str) {
         true,
         0.0f32,
     )
-    mek_on_hud_2d(mut st, mut click_ctx)
+    mmh_test_hud_2d(mut st, mut click_ctx)
 }
 
 @budget(max_heap_allocs: 0)
@@ -205,8 +211,9 @@ test "mek_mod_hooks_client_tick_escape_under_sim_host" {
         marrow.sim_advance_frame(sim)
 
         // Holding Escape without tapping does not dismiss an open screen.
-        open_screen(mut st, .Fission)
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        marrow.sim_advance_frame(sim)
+        open_screen(mut st, .Fission)
         mek_on_client_tick(mut st)
         assert st.active_screen == .Fission
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
@@ -248,7 +255,7 @@ test "mek_mod_hooks_hud_2d_none_emits_zero_instances" {
         empty.dark = polarities[pi]
         let ce: ui.UiContext = ui.UiContext.new()
         ui.begin_frame(mut ce, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-        mek_on_hud_2d(mut empty, mut ce)
+        mmh_test_hud_2d(mut empty, mut ce)
         ui.assemble_layers(mut ce)
         assert ce.inst_count == 0u32
         assert ce.inst_bytes.view_of().len() == 0u64
@@ -257,7 +264,7 @@ test "mek_mod_hooks_hud_2d_none_emits_zero_instances" {
         demo.dark = polarities[pi]
         let cd: ui.UiContext = ui.UiContext.new()
         ui.begin_frame(mut cd, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-        mek_on_hud_2d(mut demo, mut cd)
+        mmh_test_hud_2d(mut demo, mut cd)
         ui.assemble_layers(mut cd)
         assert cd.inst_count == 0u32
         assert cd.inst_bytes.view_of().len() == 0u64
@@ -292,7 +299,7 @@ test "screens opened without their machine still draw their own panel" {
         open_screen(mut empty, screens[si])
         let ctx: ui.UiContext = ui.UiContext.new()
         ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-        mek_on_hud_2d(mut empty, mut ctx)
+        mmh_test_hud_2d(mut empty, mut ctx)
         assert ctx.owner_mod == "mekanism"
         assert mmh_test_has_node(ctx, panel_ids[si])
         mmh_test_assert_sharp(mut ctx)
@@ -398,7 +405,7 @@ priv fn mmh_test_assert_centered_screen(
     assert active_screen_id(st) == .Some(expected_sid)
     let ctx: ui.UiContext = ui.UiContext.new()
     ui.begin_frame(mut ctx, vw, vh, 1.0f32, -100.0f32, -100.0f32, false, false, 0.0f32)
-    mek_on_hud_2d(mut st, mut ctx)
+    mmh_test_hud_2d(mut st, mut ctx)
     let expected: marrow.Rect = screen_panel_rect(expected_sid, vw, vh)
     let spec: MekScreenSpec = mek_screen_spec(expected_sid)
     assert expected.w == spec.image_width.to_f32()
@@ -1054,7 +1061,7 @@ test "mek_mod_hooks_all_35_screens_open_render_sharp_and_sync" {
             st.temp_celsius = pi == 1u64
             let ctx: ui.UiContext = ui.UiContext.new()
             ui.begin_frame(mut ctx, widths[pi], heights[pi], 1.0f32, -100.0f32, -100.0f32, false, false, 0.0f32)
-            mek_on_hud_2d(mut st, mut ctx)
+            mmh_test_hud_2d(mut st, mut ctx)
             mmh_test_assert_sharp(mut ctx)
             assert ctx.inst_count >= 10u32
             pi += 1u64
@@ -1205,7 +1212,7 @@ priv fn mmh_t_check_mb_screen_and_evict(
     assert active_screen_ref(st) == .Some(expected)
     let ctx: ui.UiContext = ui.UiContext.new()
     ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, -100.0f32, -100.0f32, false, false, 0.0f32)
-    mek_on_hud_2d(mut st, mut ctx)
+    mmh_test_hud_2d(mut st, mut ctx)
     mmh_test_assert_sharp(mut ctx)
     assert ctx.inst_count >= 10u32
 
@@ -1347,7 +1354,7 @@ test "mek_hooks_live_tools_robit_suit_tool_rad_and_chunk_gen" {
     assert d_out.handled && d_out.dosimeter_dose_nsv == dr.dose_nsv
     let rctx: ui.UiContext = ui.UiContext.new()
     ui.begin_frame(mut rctx, 640i32, 360i32, 1.0f32, -100.0f32, -100.0f32, false, false, 0.0f32)
-    MekLiveState.render_hud(mut live, mut rctx)
+    provide { marrow.SimHost(sim) } { MekLiveState.render_hud(mut live, mut rctx) }
     mmh_test_assert_sharp(mut rctx)
     assert rctx.inst_count > 0u32
 
