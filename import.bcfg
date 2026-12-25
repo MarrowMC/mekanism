@@ -20,6 +20,8 @@
 #   - 86 `mekanism:mek_data` recipes are converted to `minecraft:crafting_shaped` under `data/<ns>/recipe/`
 #     (overriding `marrow_recipe/` during `marrow fuse`); `data/mekanism/advancement/root.json` overrides
 #     the upstream root advancement.
+#   - `assets/mekanism_marrow/lang/en_us.json` supplies the 46-key non-shadowing English overlay
+#     (also emitted byte-identically by `build_mekanism_mcnt_clot()`); keep `allowed_asset_ns` unchanged.
 mod_id = mekanism
 display_name = Mekanism
 license = MIT
