@@ -1665,6 +1665,7 @@ pub fn PortableTeleporter.teleport_player(
         pt.energy = before_e
         return .None
     }
+    let _: bool = mek_trigger_criterion(player_id, MEK_TRIG_TELEPORT, content.id_hash(MEK_NS, "portable_teleporter"), 0u32, "")
     .Some(dst)
 }
 
@@ -1713,6 +1714,7 @@ pub fn trigger_teleporter_player(
         energy = before_e
         return (.NoLink, .None)
     }
+    let _: bool = mek_trigger_criterion(player_id, MEK_TRIG_TELEPORT, 0u64, 0u32, "")
     (.Ready, .Some(dst))
 }
 

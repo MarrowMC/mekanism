@@ -17,9 +17,15 @@
 #   - 27 blockstates (22 transmitters + 5 energy cubes) are excluded below so upstream static models
 #     never shadow `assets/mekanism/blockstates/*.json` (`mekanism:block/nothing`), avoiding z-fighting
 #     with `render_live.blood` while keeping `models/` and `items/` intact for item icons.
+#   - `data/mekanism/neoforge/` (6 NeoForge biome modifiers) and `data/mekanism/worldgen/` (43 custom-codec
+#     configured/placed features) are excluded below so they never fail `VirtualPackV2` or shadow the 11
+#     pure-vanilla feature pairs emitted by `pack_builder.blood` (ores and salt also generate in Blood via
+#     `worldgen_combat.blood` / `on_chunk_gen`).
 #   - 86 `mekanism:mek_data` recipes are converted to `minecraft:crafting_shaped` under `data/<ns>/recipe/`
-#     (overriding `marrow_recipe/` during `marrow fuse`); `data/mekanism/advancement/root.json` overrides
-#     the upstream root advancement.
+#     (overriding `marrow_recipe/` during `marrow fuse`); 14 files under `data/mekanism/advancement/*.json`
+#     override `root.json`, the 10 conditioned `MCRT` trigger advancements (rewritten to `tag`),
+#     `robit_aesthetics.json` (drops `mekanism:robit_skin` icon component), `full_canteen.json`, and
+#     `upgraded_mekasuit.json` (`minecraft:impossible` replacing custom item sub-predicates).
 #   - `assets/mekanism_marrow/lang/en_us.json` supplies the 46-key non-shadowing English overlay
 #     (also emitted byte-identically by `build_mekanism_mcnt_clot()`); keep `allowed_asset_ns` unchanged.
 mod_id = mekanism
@@ -31,7 +37,7 @@ upstream_mc = 26.4
 authors = Copyright (c) 2017-2025 Aidan C. Brady
 allowed_asset_ns = mekanism, mekanismgenerators, mekanismtools, mekanismadditions
 allowed_data_ns = mekanism, mekanismgenerators, mekanismtools, mekanismadditions, c, minecraft
-denied_prefixes = shaders/core/, banner.png, icon.png, pride_icon.png, *logo*.png, computer_help, pe_custom_conversions, docs/, buildSrc/, data/minecraft/, !data/minecraft/tags/, assets/mekanism/blockstates/*_universal_cable.json, assets/mekanism/blockstates/*_mechanical_pipe.json, assets/mekanism/blockstates/*_pressurized_tube.json, assets/mekanism/blockstates/*_logistical_transporter.json, assets/mekanism/blockstates/*_thermodynamic_conductor.json, assets/mekanism/blockstates/restrictive_transporter.json, assets/mekanism/blockstates/diversion_transporter.json, assets/mekanism/blockstates/*_energy_cube.json
+denied_prefixes = shaders/core/, banner.png, icon.png, pride_icon.png, *logo*.png, computer_help, pe_custom_conversions, docs/, buildSrc/, data/minecraft/, !data/minecraft/tags/, data/mekanism/neoforge/, data/mekanism/worldgen/, assets/mekanism/blockstates/*_universal_cable.json, assets/mekanism/blockstates/*_mechanical_pipe.json, assets/mekanism/blockstates/*_pressurized_tube.json, assets/mekanism/blockstates/*_logistical_transporter.json, assets/mekanism/blockstates/*_thermodynamic_conductor.json, assets/mekanism/blockstates/restrictive_transporter.json, assets/mekanism/blockstates/diversion_transporter.json, assets/mekanism/blockstates/*_energy_cube.json
 denied_exts = .java
 include_c_tags = true
 normalize_recipes_26 = true

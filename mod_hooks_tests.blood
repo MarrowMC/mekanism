@@ -1442,6 +1442,7 @@ test "mek_hooks_bmod_v2_all_18_entrypoints" {
         on_entity_tick()
         on_combat_damage()
         on_item_action()
+        on_living_death()
         on_shutdown()
     }
 

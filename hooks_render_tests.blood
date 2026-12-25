@@ -131,14 +131,15 @@ priv fn mhrt_build_dynamic_tank_3x3x3(mut live: MekLiveState, x0: i32, y0: i32, 
 }
 
 test "mek_hooks_render_hook_list_and_codecs" {
-    assert MEK_BMOD_HOOK_COUNT == 21u64
+    assert MEK_BMOD_HOOK_COUNT == 22u64
     let names: Vec<str> = mek_bmod_hook_fn_names()
-    assert names.len() == 21u64
+    assert names.len() == 22u64
     assert names[5u64] == "on_input"
     assert names[7u64] == "on_player_leave"
     assert names[16u64] == "on_world_save"
     assert names[17u64] == "on_world_render_instanced"
     assert names[18u64] == "on_entity_tick"
+    assert names[21u64] == "on_living_death"
 
     // Camera codec roundtrip and truncation/magic rejection.
     let cam: MekRenderCamera = MekRenderCamera { dim: -1i32, x: 12.5f64, y: 70.25f64, z: -4.75f64 }

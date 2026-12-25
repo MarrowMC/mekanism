@@ -1,0 +1,453 @@
+namespace mekanism
+
+// Regression tests for Mekanism's 11 `MCRT` v1 custom advancement criterion triggers
+// and their live `WorldWrite.trigger_criterion` firing sites (MarrowMC/marrow#984).
+
+priv fn madv_expected_trigger_paths() -> [str; 11] {
+    [
+        MEK_TRIG_ALLOY_UPGRADE,
+        MEK_TRIG_BLOCK_LASER,
+        MEK_TRIG_CHANGE_ROBIT_SKIN,
+        MEK_TRIG_CONFIGURATION_CARD,
+        MEK_TRIG_DAMAGE,
+        MEK_TRIG_SPS_EXPERIMENT,
+        MEK_TRIG_TELEPORT,
+        MEK_TRIG_UNBOX_CARDBOARD_BOX,
+        MEK_TRIG_USE_GAUGE_DROPPER,
+        MEK_TRIG_USE_TIER_INSTALLER,
+        MEK_TRIG_VIEW_VIBRATIONS,
+    ]
+}
+
+priv fn madv_assert_all_triggers(raw: [u8], want_total: u32) {
+    assert content.verify_header(raw).is_ok()
+    assert content.verify_digest(raw).is_ok()
+    let hdr_flags: u32 = wire.get_u32_le(raw, 8u64)
+    assert (hdr_flags & content.CONTENT_FLAG_CRITERION_TRIGGERS) != 0u32
+    let .Ok(v) = content.ContentPackView.open(raw) else {
+        assert false
+        return
+    }
+    assert v.criterion_trigger_count() == want_total
+
+    let prev_hash: u64 = 0u64
+    let i: u32 = 0u32
+    while i < want_total {
+        let .Some(td) = v.criterion_trigger_at(raw, i) else {
+            assert false
+            return
+        }
+        if i > 0u32 {
+            assert td.id_hash > prev_hash
+        }
+        assert td.flags == 0u32
+        assert td.name_len > 0u32
+        prev_hash = td.id_hash
+        i += 1u32
+    }
+
+    let paths: [str; 11] = madv_expected_trigger_paths()
+    let pi: u64 = 0u64
+    while pi < paths.len() {
+        let want_hash: u64 = content.id_hash(MEK_NS, paths[pi])
+        let want_full: str = "mekanism:${paths[pi]}"
+        let found: bool = false
+        let j: u32 = 0u32
+        while j < want_total {
+            if v.criterion_trigger_at(raw, j) is .Some(td) && td.id_hash == want_hash {
+                assert std.bytes.eq(v.read_str(raw, td.name_off, td.name_len), want_full)
+                found = true
+                break
+            }
+            j += 1u32
+        }
+        assert found
+        pi += 1u64
+    }
+}
+
+priv fn madv_count_fires(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    player_id: u32,
+    path: str,
+    tag: str,
+) -> u64 {
+    let want_h: u64 = content.id_hash(MEK_NS, path)
+    let want_tag: str = tag.clone()
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim) { mut st =>
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.wearables.triggered_criteria.len() {
+            let f_pid: u32 = st.wearables.triggered_criteria[i].player_id
+            let f_h: u64 = st.wearables.triggered_criteria[i].trigger_hash
+            if f_pid == player_id && f_h == want_h && std.bytes.eq(st.wearables.triggered_criteria[i].tag, want_tag) {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        n
+    }
+}
+
+priv fn madv_total_fires(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim) { mut st =>
+        st.wearables.triggered_criteria.len()
+    }
+}
+
+priv fn madv_make_death_event(kind: u8, flags: u32, player_id: u32, dmg_hash: u64) -> marrow.LivingDeathEvent {
+    marrow.LivingDeathEvent {
+        kind: kind,
+        flags: flags,
+        dim: 0i32,
+        from_dim: 0i32,
+        player_id: player_id,
+        old_player_id: 0u32,
+        entity_id: ai.EntityId { bits: (1u64 << 32u64) | player_id.to_u64() },
+        attacker_id: ai.ENTITY_NULL,
+        direct_id: ai.ENTITY_NULL,
+        damage_type_hash: dmg_hash,
+        entity_type_hash: content.id_hash("minecraft", "player"),
+        pos: marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
+    }
+}
+
+test "mekanism registers all 11 MCRT criterion triggers across packs and merges" {
+    assert MEK_CRITERION_TRIGGER_COUNT == 11u32
+
+    let def_pack: Vec<u8> = build_mekanism_content_pack()
+    madv_assert_all_triggers(def_pack.view_of(), MEK_CRITERION_TRIGGER_COUNT)
+
+    let up_pack: Vec<u8> = build_mekanism_upstream_content_pack()
+    madv_assert_all_triggers(up_pack.view_of(), MEK_CRITERION_TRIGGER_COUNT)
+
+    // Exported companion `.clot` preserves MCRT alongside MITX and MFLX after state_bits re-seal.
+    let clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let cr: [u8] = content.clot_content_defs(clot.view_of())
+    madv_assert_all_triggers(cr, MEK_CRITERION_TRIGGER_COUNT)
+    let .Ok(cv) = content.ContentPackView.open(cr) else {
+        assert false
+        return
+    }
+    assert cv.item_extras_count() == 33u32
+    assert cv.fluid_extras_count() == MEK_FLUID_DEF_COUNT
+
+    // Strict and keep-first multi-pack merges preserve all 11 triggers plus other mods' triggers.
+    let dummy: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    content.ContentPackBuilder.add_criterion_trigger(mut dummy, "dummy", "ping")
+    let dummy_pack: Vec<u8> = content.ContentPackBuilder.finish(move dummy)
+    let packs: Vec<Vec<u8>> = [dummy_pack, up_pack]
+    let .Ok(merged_strict) = content.merge_content_packs_strict(packs.view_of()) else {
+        assert false
+        return
+    }
+    madv_assert_all_triggers(merged_strict.view_of(), MEK_CRITERION_TRIGGER_COUNT + 1u32)
+    let .Ok(merged_kf) = content.merge_content_packs_keep_first(packs.view_of()) else {
+        assert false
+        return
+    }
+    madv_assert_all_triggers(merged_kf.view_of(), MEK_CRITERION_TRIGGER_COUNT + 1u32)
+
+    // Duplicate trigger IDs fail strict merge.
+    let dup: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    content.ContentPackBuilder.add_criterion_trigger(mut dup, MEK_NS, MEK_TRIG_TELEPORT)
+    let dup_pack: Vec<u8> = content.ContentPackBuilder.finish(move dup)
+    let up_pack2: Vec<u8> = build_mekanism_upstream_content_pack()
+    let dup_packs: Vec<Vec<u8>> = [dup_pack, up_pack2]
+    assert content.merge_content_packs_strict(dup_packs.view_of()) is .Err(_)
+
+    // Condition tag constants stay non-empty, within host wire cap, and disjoint per trigger.
+    let tags: [str; 10] = [
+        MEK_TRIG_TAG_ANY,
+        MEK_TRIG_TAG_COPY,
+        MEK_TRIG_TAG_PASTE,
+        MEK_TRIG_TAG_LASER_KILLED,
+        MEK_TRIG_TAG_RADIATION_HURT,
+        MEK_TRIG_TAG_RADIATION_KILLED,
+        MEK_TRIG_TAG_SPS_CREEPER,
+        MEK_TRIG_TAG_SPS_MOOSHROOM,
+        MEK_TRIG_TAG_SPS_PIG,
+        MEK_TRIG_TAG_SPS_VILLAGER,
+    ]
+    let ti: u64 = 0u64
+    while ti < tags.len() {
+        assert tags[ti].len() > 0u64 && tags[ti].len() <= marrow.WEARABLE_MAX_STR_BYTES
+        let tj: u64 = ti + 1u64
+        while tj < tags.len() {
+            assert !std.bytes.eq(tags[ti], tags[tj])
+            tj += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+test "mekanism fires MCRT criterion triggers at live gameplay sites" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 19u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vit.game_mode = marrow.GAME_MODE_CREATIVE
+    marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+
+    provide { marrow.SimHost(sim) } {
+        // player_id == 0 is never forwarded to the host.
+        assert !mek_trigger_criterion(0u32, MEK_TRIG_TELEPORT, 0u64, 0u32, "")
+        assert madv_total_fires(sim) == 0u64
+
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:enrichment_chamber", 0i32, 2i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:basic_fluid_tank", 0i32, 3i32, 64i32, 0i32)
+            let .Some(tidx) = find_standalone_tank_at(live.state, 0i32, 3i32, 64i32, 0i32) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            live.state.standalone_tanks[tidx].content_key = fluid_key(FLUID_WATER).bits
+            live.state.standalone_tanks[tidx].amount_mb = 2_000i64
+            assert MekLiveState.place_block(mut live, "mekanism:seismic_vibrator", 0i32, 4i32, 64i32, 0i32)
+            live.player_seismic_reader.energy = SEISMIC_READER_CAP_FE
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        // 1. Cardboard box: wrap does not fire; unwrap fires on both on_block_interact and on_item_action.
+        let cb_ev: marrow.EventContext = marrow.event_context_empty()
+        cb_ev.hook_id = 22u16
+        cb_ev.player_id = pid
+        cb_ev.dim = 0i32
+        cb_ev.x = 2i32
+        cb_ev.y = 64i32
+        cb_ev.z = 0i32
+        cb_ev.item_hash = content.id_hash(MEK_NS, "cardboard_box")
+        marrow.sim_set_event_context(sim, cb_ev)
+        on_block_interact()
+        assert madv_count_fires(sim, pid, MEK_TRIG_UNBOX_CARDBOARD_BOX, "") == 0u64
+
+        cb_ev.flags = MHK_EV_FLAG_SNEAK
+        marrow.sim_set_event_context(sim, cb_ev)
+        on_block_interact()
+        assert madv_count_fires(sim, pid, MEK_TRIG_UNBOX_CARDBOARD_BOX, "") == 1u64
+
+        cb_ev.hook_id = 35u16
+        cb_ev.flags = 0u32
+        marrow.sim_set_event_context(sim, cb_ev)
+        on_item_action()
+        assert madv_count_fires(sim, pid, MEK_TRIG_UNBOX_CARDBOARD_BOX, "") == 1u64
+
+        cb_ev.flags = MHK_EV_FLAG_SNEAK
+        marrow.sim_set_event_context(sim, cb_ev)
+        on_item_action()
+        assert madv_count_fires(sim, pid, MEK_TRIG_UNBOX_CARDBOARD_BOX, "") == 2u64
+
+        // 2. Gauge dropper: empty dump does not fire; tank extract and filled dump fire with tag "any".
+        let gd_ev: marrow.EventContext = marrow.event_context_empty()
+        gd_ev.hook_id = 35u16
+        gd_ev.player_id = pid
+        gd_ev.dim = 0i32
+        gd_ev.x = 20i32
+        gd_ev.y = 64i32
+        gd_ev.z = 0i32
+        gd_ev.flags = MHK_EV_FLAG_SNEAK
+        gd_ev.item_hash = content.id_hash(MEK_NS, "gauge_dropper")
+        marrow.sim_set_event_context(sim, gd_ev)
+        on_item_action()
+        assert madv_count_fires(sim, pid, MEK_TRIG_USE_GAUGE_DROPPER, MEK_TRIG_TAG_ANY) == 0u64
+
+        gd_ev.hook_id = 22u16
+        gd_ev.x = 3i32
+        marrow.sim_set_event_context(sim, gd_ev)
+        on_block_interact()
+        assert madv_count_fires(sim, pid, MEK_TRIG_USE_GAUGE_DROPPER, MEK_TRIG_TAG_ANY) == 1u64
+
+        gd_ev.hook_id = 35u16
+        gd_ev.x = 20i32
+        marrow.sim_set_event_context(sim, gd_ev)
+        on_item_action()
+        assert madv_count_fires(sim, pid, MEK_TRIG_USE_GAUGE_DROPPER, MEK_TRIG_TAG_ANY) == 2u64
+
+        // 3. Seismic reader: inactive vibrator does not fire; active vibrator fires view_vibrations.
+        let sr_ev: marrow.EventContext = marrow.event_context_empty()
+        sr_ev.hook_id = 35u16
+        sr_ev.player_id = pid
+        sr_ev.dim = 0i32
+        sr_ev.x = 4i32
+        sr_ev.y = 64i32
+        sr_ev.z = 0i32
+        sr_ev.item_hash = content.id_hash(MEK_NS, "seismic_reader")
+        marrow.sim_set_event_context(sim, sr_ev)
+        on_item_action()
+        assert madv_count_fires(sim, pid, MEK_TRIG_VIEW_VIBRATIONS, "") == 0u64
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let ui: u64 = 0u64
+            while ui < live.state.utilities.len() {
+                live.state.utilities[ui].active = true
+                ui += 1u64
+            }
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+        on_item_action()
+        assert madv_count_fires(sim, pid, MEK_TRIG_VIEW_VIBRATIONS, "") == 1u64
+
+        // 4. Robit skin change and GUI PortableTeleporter action.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let skin_act: MekGuiSdkAction = MekGuiSdkAction.none()
+            skin_act.kind = .RobitAction
+            skin_act.index = 5u8
+            skin_act.value_u8 = 1u8
+            live.state.selected_id = 0u32
+            assert mek_apply_gui_sdk_action(mut live, skin_act, pid)
+            assert madv_count_fires(sim, pid, MEK_TRIG_CHANGE_ROBIT_SKIN, "") == 0u64
+
+            assert MekLiveState.place_block(mut live, "mekanism:chargepad", 0i32, 5i32, 64i32, 0i32)
+            assert MekLiveState.spawn_robit_pure(mut live, 0i32, 5i32, 64i32, 0i32, ai.EntityId { bits: 901u64 }, ROBIT_DEFAULT_ENERGY_CAP).is_some()
+            live.state.selected_id = 0u32
+            let rename_act: MekGuiSdkAction = MekGuiSdkAction.none()
+            rename_act.kind = .RobitAction
+            rename_act.index = 6u8
+            assert mek_apply_gui_sdk_action(mut live, rename_act, pid)
+            assert madv_count_fires(sim, pid, MEK_TRIG_CHANGE_ROBIT_SKIN, "") == 0u64
+
+            assert mek_apply_gui_sdk_action(mut live, skin_act, pid)
+            assert madv_count_fires(sim, pid, MEK_TRIG_CHANGE_ROBIT_SKIN, "") == 1u64
+
+            let fk: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Home"))
+            assert TeleporterRegistry.register(mut live.state.teleporters, TeleporterPad.new(1u64, fk, 0i32, 10i32, 64i32, 0i32, true))
+            assert TeleporterRegistry.register(mut live.state.teleporters, TeleporterPad.new(2u64, fk, 0i32, 50i32, 64i32, 0i32, true))
+            PortableTeleporter.set_freq(mut live.state.portable_teleporter, fk)
+            let _: i64 = PortableTeleporter.charge(mut live.state.portable_teleporter, 100_000i64)
+            let tp_act: MekGuiSdkAction = MekGuiSdkAction.none()
+            tp_act.kind = .TeleporterAction
+            tp_act.index = 2u8
+            assert mek_apply_gui_sdk_action(mut live, tp_act, pid)
+            assert madv_count_fires(sim, pid, MEK_TRIG_TELEPORT, "") == 1u64
+
+            // 5. Direct live teleporter helpers: rejected calls do not fire; accepted calls fire.
+            let pt: PortableTeleporter = live.state.portable_teleporter
+            assert PortableTeleporter.teleport_player(mut pt, live.state.teleporters, 999u32, 0i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32).is_none()
+            assert madv_count_fires(sim, 999u32, MEK_TRIG_TELEPORT, "") == 0u64
+            assert PortableTeleporter.teleport_player(mut pt, live.state.teleporters, pid, 0i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32).is_some()
+            assert madv_count_fires(sim, pid, MEK_TRIG_TELEPORT, "") == 2u64
+
+            let pad_e: i64 = 100_000i64
+            let (_, bad_dst): (TeleporterStatus, Option<TeleporterPad>) = trigger_teleporter_player(
+                live.state.teleporters, pid, 1u64, fk, 0u64, pid.to_u64(), false, 0i32, 10i32, 64i32, 0i32, 0.0f32, 0.0f32, mut pad_e,
+            )
+            assert bad_dst.is_none()
+            assert madv_count_fires(sim, pid, MEK_TRIG_TELEPORT, "") == 2u64
+
+            let (ok_st, ok_dst): (TeleporterStatus, Option<TeleporterPad>) = trigger_teleporter_player(
+                live.state.teleporters, pid, 1u64, fk, 0u64, pid.to_u64(), true, 0i32, 10i32, 64i32, 0i32, 0.0f32, 0.0f32, mut pad_e,
+            )
+            assert ok_st == .Ready && ok_dst.is_some()
+            assert madv_count_fires(sim, pid, MEK_TRIG_TELEPORT, "") == 3u64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        on_shutdown()
+    }
+}
+
+test "mekanism fires damage MCRT criterion on radiation hurt and laser or radiation death" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 23u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let rad_hash: u64 = content.id_hash(MEK_NS, "radiation")
+    let laser_hash: u64 = content.id_hash(MEK_NS, "laser")
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let _: u64 = on_server_tick()
+
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.hook_id = 34u16
+        ev.player_id = pid
+        ev.damage = 4.0f32
+
+        // Physical damage to the player does not fire mekanism:damage.
+        let ci: marrow.CombatEventInfo = marrow.combat_event_info_empty()
+        ci.target_id = (1u64 << 32u64) | pid.to_u64()
+        ci.damage_in = 4.0f32
+        marrow.sim_set_combat_info(sim, ci)
+        marrow.sim_set_event_context(sim, ev)
+        on_combat_damage()
+        assert madv_total_fires(sim) == 0u64
+
+        // Radiation damage to a different entity does not fire for the player.
+        ev.block_hash = rad_hash
+        let other_ci: marrow.CombatEventInfo = marrow.combat_event_info_empty()
+        other_ci.target_id = (1u64 << 32u64) | 77u64
+        other_ci.damage_in = 4.0f32
+        marrow.sim_set_combat_info(sim, other_ci)
+        marrow.sim_set_event_context(sim, ev)
+        on_combat_damage()
+        assert madv_total_fires(sim) == 0u64
+
+        // Creative, Spectator, and invulnerable players do not earn radiation_poisoning.
+        marrow.sim_set_combat_info(sim, ci)
+        let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+        vit.health = 20.0f32
+        vit.max_health = 20.0f32
+        vit.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+        on_combat_damage()
+        vit.game_mode = marrow.GAME_MODE_SPECTATOR
+        marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+        on_combat_damage()
+        vit.game_mode = marrow.GAME_MODE_SURVIVAL
+        vit.flags = marrow.PLAYER_FLAG_INVULNERABLE
+        marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+        on_combat_damage()
+        assert madv_total_fires(sim) == 0u64
+
+        // Survival radiation damage fires mekanism:damage with tag "mekanism:radiation:hurt".
+        vit.flags = 0u32
+        marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+        on_combat_damage()
+        assert madv_count_fires(sim, pid, MEK_TRIG_DAMAGE, MEK_TRIG_TAG_RADIATION_HURT) == 1u64
+        assert madv_count_fires(sim, pid, MEK_TRIG_DAMAGE, MEK_TRIG_TAG_RADIATION_KILLED) == 0u64
+
+        // on_living_death ignores absent, totem-check, respawn, non-player, and unrelated deaths.
+        marrow.sim_set_living_death_event(sim, .None)
+        on_living_death()
+        marrow.sim_set_living_death_event(sim, .Some(madv_make_death_event(marrow.LIVING_DEATH_EV_TOTEM_CHECK, marrow.LIVING_DEATH_FLAG_IS_PLAYER, pid, laser_hash)))
+        on_living_death()
+        marrow.sim_set_living_death_event(sim, .Some(madv_make_death_event(marrow.LIVING_DEATH_EV_RESPAWN, marrow.LIVING_DEATH_FLAG_IS_PLAYER, pid, rad_hash)))
+        on_living_death()
+        marrow.sim_set_living_death_event(sim, .Some(madv_make_death_event(marrow.LIVING_DEATH_EV_DEATH, 0u32, pid, laser_hash)))
+        on_living_death()
+        marrow.sim_set_living_death_event(sim, .Some(madv_make_death_event(marrow.LIVING_DEATH_EV_DEATH, marrow.LIVING_DEATH_FLAG_IS_PLAYER, 0u32, laser_hash)))
+        on_living_death()
+        marrow.sim_set_living_death_event(sim, .Some(madv_make_death_event(marrow.LIVING_DEATH_EV_DEATH, marrow.LIVING_DEATH_FLAG_IS_PLAYER, pid, content.id_hash("minecraft", "fall"))))
+        on_living_death()
+        assert madv_total_fires(sim) == 1u64
+
+        // Player deaths from laser and radiation fire their exact killed tags.
+        marrow.sim_set_living_death_event(sim, .Some(madv_make_death_event(marrow.LIVING_DEATH_EV_DEATH, marrow.LIVING_DEATH_FLAG_IS_PLAYER, pid, laser_hash)))
+        on_living_death()
+        assert madv_count_fires(sim, pid, MEK_TRIG_DAMAGE, MEK_TRIG_TAG_LASER_KILLED) == 1u64
+
+        marrow.sim_set_living_death_event(sim, .Some(madv_make_death_event(marrow.LIVING_DEATH_EV_DEATH, marrow.LIVING_DEATH_FLAG_IS_PLAYER, pid, rad_hash)))
+        on_living_death()
+        assert madv_count_fires(sim, pid, MEK_TRIG_DAMAGE, MEK_TRIG_TAG_RADIATION_KILLED) == 1u64
+        assert madv_total_fires(sim) == 3u64
+
+        marrow.sim_set_living_death_event(sim, .None)
+        on_shutdown()
+    }
+}

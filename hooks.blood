@@ -15,7 +15,7 @@ namespace mekanism
 // All private items in this file use the `mhk_` / `MHK_` prefix.
 
 /// Number of subscribed lifecycle hooks declared in `mods/mekanism/marrow.blood`.
-pub const MEK_BMOD_HOOK_COUNT: u64 = 21u64
+pub const MEK_BMOD_HOOK_COUNT: u64 = 22u64
 
 /// Maximum world-space cull distance (blocks) passed to `mek_submit_world_render`.
 pub const MEK_WORLD_RENDER_MAX_DIST: f32 = 128.0f32
@@ -10910,6 +10910,15 @@ priv fn mhk_is_player_creative(flags: u32, player_id: u32) -> bool needs { marro
     }
 }
 
+priv fn mhk_is_player_invulnerable(player_id: u32) -> bool needs { marrow.WorldRead } {
+    match marrow.WorldRead.player_vitals(player_id) {
+        .Some(v) => (v.flags & marrow.PLAYER_FLAG_INVULNERABLE) != 0u32
+            || v.game_mode == marrow.GAME_MODE_CREATIVE
+            || v.game_mode == marrow.GAME_MODE_SPECTATOR,
+        .None => false,
+    }
+}
+
 priv fn mhk_held_slot_index(player_id: u32, hand: u8) -> u16 needs { marrow.WorldRead } {
     if hand == 1u8 {
         40u16
@@ -11112,6 +11121,7 @@ priv fn mhk_unwrap_held_cardboard_box_world(
     if !is_creative {
         mhk_consume_mcp1(mut live, raw_meta_id)
     }
+    let _: bool = mek_trigger_criterion(player_id, MEK_TRIG_UNBOX_CARDBOARD_BOX, content.id_hash(MEK_NS, "cardboard_box"), 0u32, "")
     live.dirty = true
     true
 }
@@ -11122,6 +11132,7 @@ priv fn mhk_unwrap_cardboard_box_world(
     x: i32,
     y: i32,
     z: i32,
+    player_id: u32,
     is_creative: bool,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let bid_opt: Option<str> = mhk_peek_placed_cardboard_block_id(live.state, dim, x, y, z)
@@ -11139,6 +11150,7 @@ priv fn mhk_unwrap_cardboard_box_world(
             1i64,
         )
     }
+    let _: bool = mek_trigger_criterion(player_id, MEK_TRIG_UNBOX_CARDBOARD_BOX, content.id_hash(MEK_NS, "cardboard_box"), 0u32, "")
     true
 }
 
@@ -11637,6 +11649,7 @@ pub fn mek_apply_gui_sdk_action(
                             let pt: PortableTeleporter = live.state.portable_teleporter
                             if PortableTeleporter.teleport(mut pt, live.state.teleporters, pdim, sx, sy, sz) is .Some(dst) {
                                 live.last_teleport_dest = .Some((dst.dim, dst.x, dst.y, dst.z))
+                                let _: bool = mek_trigger_criterion(player_id, MEK_TRIG_TELEPORT, content.id_hash(MEK_NS, "portable_teleporter"), 0u32, "")
                                 marrow.Core.log(marrow.LogLevel.Info, "mekanism: teleport -> (${dst.dim}, ${dst.x}, ${dst.y}, ${dst.z})")
                             }
                             live.state.portable_teleporter = pt
@@ -11691,6 +11704,11 @@ pub fn mek_apply_gui_sdk_action(
                         }
                     }
                 }
+            } else if act.index == 5u8 {
+                if mhk_select_idx(live.state.robits.len(), live.state.selected_id).is_some() {
+                    let _: bool = mek_trigger_criterion(player_id, MEK_TRIG_CHANGE_ROBIT_SKIN, content.id_hash(MEK_NS, "robit"), 0u32, "")
+                }
+                changed = true
             } else {
                 changed = true
             }
@@ -12109,7 +12127,7 @@ pub fn mek_live_state_snapshot() -> MekLiveSnapshot needs { marrow.Save } {
 // Canonical 0-argument SDK v2 `bmod_entry` hook dispatchers matching `marrow.blood`
 // ---------------------------------------------------------------------------
 
-/// Returns the `21` canonical 0-argument `bmod_entry` hook function names matching
+/// Returns the `22` canonical 0-argument `bmod_entry` hook function names matching
 /// `mods/mekanism/marrow.blood` in strictly ascending `manifest.HOOK_*` bit order.
 pub fn mek_bmod_hook_fn_names() -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity<str>(MEK_BMOD_HOOK_COUNT)
@@ -12134,6 +12152,7 @@ pub fn mek_bmod_hook_fn_names() -> Vec<str> {
     out.push("on_entity_tick")
     out.push("on_combat_damage")
     out.push("on_item_action")
+    out.push("on_living_death")
     out
 }
 
@@ -13151,7 +13170,7 @@ priv fn mhk_on_block_interact_body(mut live: MekLiveState, ctx_ev: marrow.EventC
     } else if can_use_tool_here && ev.held == .CardboardBox && ev.sneaking
         && find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z) is .Some((.CardboardBox, _))
     {
-        let ok: bool = mhk_unwrap_cardboard_box_world(mut live, ev.dim, ev.x, ev.y, ev.z, is_creative)
+        let ok: bool = mhk_unwrap_cardboard_box_world(mut live, ev.dim, ev.x, ev.y, ev.z, host_pid, is_creative)
         if use_live && ok {
             marrow.Core.cancel_event()
         }
@@ -13167,7 +13186,11 @@ priv fn mhk_on_block_interact_body(mut live: MekLiveState, ctx_ev: marrow.EventC
         }
         (0u16, ok)
     } else {
-        mhk_dispatch_block_interact(mut live, ev, pid)
+        let (sid, wc): (u16, bool) = mhk_dispatch_block_interact(mut live, ev, pid)
+        if wc && ev.held == .GaugeDropper {
+            let _: bool = mek_trigger_criterion(host_pid, MEK_TRIG_USE_GAUGE_DROPPER, content.id_hash(MEK_NS, "gauge_dropper"), 0u32, MEK_TRIG_TAG_ANY)
+        }
+        (sid, wc)
     }
     let changed: bool = world_changed
     if use_live && ev.held == .Configurator && ev.sneaking && !changed && screen_id == 0u16
@@ -13624,7 +13647,7 @@ pub fn on_entity_tick() needs { marrow.Core, marrow.Save } {
     }
 }
 
-priv fn mhk_on_combat_damage_body(mut live: MekLiveState, ev: marrow.EventContext) needs { marrow.Core, marrow.Save } {
+priv fn mhk_on_combat_damage_body(mut live: MekLiveState, ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if ev.hook_id == 0u16 || !std.f32.is_finite(ev.damage) || ev.damage <= 0.0f32 {
         return
     }
@@ -13659,6 +13682,9 @@ priv fn mhk_on_combat_damage_body(mut live: MekLiveState, ev: marrow.EventContex
     let suit_after: i64 = MekaSuitRig.to_suit_state(live.state.player_suit).total_energy()
     live.last_combat_remaining_dmg = rem_hp
     live.last_combat_remaining_rad = rem_rad
+    if kind == .Radiation && rem_hp > 0.0f32 && !mhk_is_player_invulnerable(victim_id) {
+        let _: bool = mek_trigger_criterion(victim_id, MEK_TRIG_DAMAGE, 0u64, 0u32, MEK_TRIG_TAG_RADIATION_HURT)
+    }
     if mut_fr_used > 0i64 || suit_after != suit_before {
         live.dirty = true
         marrow.Save.mark_dirty()
@@ -13668,7 +13694,7 @@ priv fn mhk_on_combat_damage_body(mut live: MekLiveState, ev: marrow.EventContex
 /// Canonical SDK v2 `HOOK_COMBAT_DAMAGE` entrypoint (`bmod_entry`): applies `FreeRunners` fall
 /// absorption, `Hazmat` radiation shielding, and `MekaSuit` energy damage/radiation absorption
 /// from `marrow.Core.event_context()`.
-pub fn on_combat_damage() needs { marrow.Core, marrow.Save } {
+pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let ev: marrow.EventContext = marrow.Core.event_context()
     match mhk_acquire_live_state() {
@@ -13721,7 +13747,7 @@ priv fn mhk_on_item_action_body(mut live: MekLiveState, ev: marrow.EventContext)
     } else if h == content.id_hash(MEK_NS, "cardboard_box") {
         let is_creative: bool = mhk_is_player_creative(ev.flags, pid_u32)
         if find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z) is .Some((.CardboardBox, _)) && sneaking {
-            if mhk_unwrap_cardboard_box_world(mut live, ev.dim, ev.x, ev.y, ev.z, is_creative) {
+            if mhk_unwrap_cardboard_box_world(mut live, ev.dim, ev.x, ev.y, ev.z, pid_u32, is_creative) {
                 let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
                 mutated = true
             }
@@ -13753,6 +13779,9 @@ priv fn mhk_on_item_action_body(mut live: MekLiveState, ev: marrow.EventContext)
                 live.state.player_dropper = dr
                 mutated = true
             }
+        }
+        if mutated {
+            let _: bool = mek_trigger_criterion(pid_u32, MEK_TRIG_USE_GAUGE_DROPPER, h, 0u32, MEK_TRIG_TAG_ANY)
         }
     } else if h == content.id_hash(MEK_NS, "portable_teleporter") {
         if MekLiveState.open_portable_teleporter(mut live, pid, ev.dim, px, py, pz) is .Some(scr) {
@@ -13821,6 +13850,7 @@ priv fn mhk_on_item_action_body(mut live: MekLiveState, ev: marrow.EventContext)
         if SeismicReaderState.scan_column(mut sr, vib_on, ev.dim, ev.x, ev.z, -64i32, 320i32) is .Some(layers) {
             live.last_seismic_layers = layers.len().to_u32()
             live.player_seismic_reader = sr
+            let _: bool = mek_trigger_criterion(pid_u32, MEK_TRIG_VIEW_VIBRATIONS, h, 0u32, "")
             mutated = true
         }
     } else if h == content.id_hash(MEK_NS, "portable_qio_dashboard") {
@@ -13913,5 +13943,24 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
             let sl: [MekLiveState] = std.Box.view_of_mut<MekLiveState>(mut bx)
             mhk_on_item_action_body(mut sl[0u64], ev)
         },
+    }
+}
+
+/// Canonical SDK v2 `HOOK_LIVING_DEATH` entrypoint (`bmod_entry`): fires the `mekanism:damage`
+/// `MCRT` advancement criterion when a player dies from `mekanism:laser` or `mekanism:radiation`.
+pub fn on_living_death() needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ev) = marrow.WorldRead.living_death_event() else {
+        return
+    }
+    if ev.kind != marrow.LIVING_DEATH_EV_DEATH
+        || ev.player_id == 0u32
+        || (ev.flags & marrow.LIVING_DEATH_FLAG_IS_PLAYER) == 0u32
+    {
+        return
+    }
+    if ev.damage_type_hash == content.id_hash(MEK_NS, "laser") {
+        let _: bool = mek_trigger_criterion(ev.player_id, MEK_TRIG_DAMAGE, 0u64, 0u32, MEK_TRIG_TAG_LASER_KILLED)
+    } else if ev.damage_type_hash == content.id_hash(MEK_NS, "radiation") {
+        let _: bool = mek_trigger_criterion(ev.player_id, MEK_TRIG_DAMAGE, 0u64, 0u32, MEK_TRIG_TAG_RADIATION_KILLED)
     }
 }
