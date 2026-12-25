@@ -100,8 +100,14 @@ pub const MEK_FALLBACK_ENERGY_TEX_PATH: str = "assets/mekanism/textures/liquid/e
 /// Canonical VFS path of the CC0 fallback `16x16` RGBA8 generic tinted liquid sprite.
 pub const MEK_FALLBACK_LIQUID_TEX_PATH: str = "assets/mekanism/textures/liquid/liquid.png"
 
+/// Canonical VFS path of the CC0 fallback `16x16` RGBA8 generic tinted flowing liquid sprite.
+pub const MEK_FALLBACK_LIQUID_FLOW_TEX_PATH: str = "assets/mekanism/textures/liquid/liquid_flow.png"
+
 /// Canonical VFS path of the CC0 fallback `16x16` RGBA8 steam sprite.
 pub const MEK_FALLBACK_STEAM_TEX_PATH: str = "assets/mekanism/textures/liquid/steam.png"
+
+/// Canonical VFS path of the CC0 fallback `16x16` RGBA8 flowing steam sprite.
+pub const MEK_FALLBACK_STEAM_FLOW_TEX_PATH: str = "assets/mekanism/textures/liquid/steam_flow.png"
 
 /// Canonical VFS path of the CC0 fallback `16x16` RGBA8 Robit entity/item sprite.
 pub const MEK_FALLBACK_ROBIT_TEX_PATH: str = "assets/mekanism/textures/entity/robit/robit.png"
@@ -118,7 +124,7 @@ pub const MEK_LANG_OVERLAY_PATH: str = "assets/mekanism_marrow/lang/en_us.json"
 /// (33 module items, 7 machine upgrade items, 5 legacy-only items, and 1 keybind category).
 pub const MEK_LANG_OVERLAY_KEY_COUNT: u32 = 46u32
 
-priv const MPB_BLOCKS_ATLAS_JSON: str = r##"{"sources":[{"type":"minecraft:single","resource":"mekanism:liquid/energy"},{"type":"minecraft:single","resource":"mekanism:liquid/liquid"},{"type":"minecraft:single","resource":"mekanism:liquid/steam"},{"type":"minecraft:single","resource":"mekanism:entity/robit/robit"}]}"##
+priv const MPB_BLOCKS_ATLAS_JSON: str = r##"{"sources":[{"type":"minecraft:single","resource":"mekanism:liquid/energy"},{"type":"minecraft:single","resource":"mekanism:liquid/liquid"},{"type":"minecraft:single","resource":"mekanism:liquid/liquid_flow"},{"type":"minecraft:single","resource":"mekanism:liquid/steam"},{"type":"minecraft:single","resource":"mekanism:liquid/steam_flow"},{"type":"minecraft:single","resource":"mekanism:entity/robit/robit"}]}"##
 
 priv const MPB_FLUID_TANK_FALLBACK_MODEL: str = r##"{"parent":"minecraft:block/block","textures":{"side":"mekanism:block/models/fluid_tank","top":"mekanism:block/models/fluid_tank_top","particle":"mekanism:block/models/fluid_tank"},"elements":[{"from":[2,0,2],"to":[14,16,14],"faces":{"down":{"uv":[2,2,14,14],"texture":"#top"},"up":{"uv":[2,2,14,14],"texture":"#top"},"north":{"uv":[2,0,14,16],"texture":"#side"},"south":{"uv":[2,0,14,16],"texture":"#side"},"west":{"uv":[2,0,14,16],"texture":"#side"},"east":{"uv":[2,0,14,16],"texture":"#side"}}}]}"##
 
@@ -1321,7 +1327,9 @@ priv fn mpb_add_fallback_atlas_models_and_textures(mut clot: pack.ClotBuilder) {
     let xp_png: Vec<u8> = mpb_make_xp_upgrade_tex_16x16()
     clot.add_asset(MEK_FALLBACK_ENERGY_TEX_PATH, energy_png.view_of())
     clot.add_asset(MEK_FALLBACK_LIQUID_TEX_PATH, liquid_png.view_of())
+    clot.add_asset(MEK_FALLBACK_LIQUID_FLOW_TEX_PATH, liquid_png.view_of())
     clot.add_asset(MEK_FALLBACK_STEAM_TEX_PATH, steam_png.view_of())
+    clot.add_asset(MEK_FALLBACK_STEAM_FLOW_TEX_PATH, steam_png.view_of())
     clot.add_asset(MEK_FALLBACK_ROBIT_TEX_PATH, robit_png.view_of())
     clot.add_asset(MEK_FALLBACK_XP_UPGRADE_TEX_PATH, xp_png.view_of())
 
@@ -1889,7 +1897,7 @@ priv fn mpb_build_mcnt_clot_builder(mcnt_view: [u8]) -> pack.ClotBuilder {
 ///
 /// Includes:
 /// - `SECT_CONTENT_DEFS` (`10`): strict upstream `MCNT` catalog from `register_mekanism_upstream_content`
-///   (`228` blocks, `414` items, `22` fluids, `67` chemicals, `2` entities), the
+///   (`228` blocks, `414` items, `22` fluids with `MFLX` sprite extras, `67` chemicals, `2` entities), the
 ///   `MEK_MCNT_SHAPE_COUNT` (`62`) sparse `MSHP` boxes, `MEK_MSH2_ENTRY_COUNT` (`4,815`)
 ///   multi-box rotated/per-mask `MSH2` shapes, and sanitized `MBSP` `TBL_STATE_PROP` linkage
 ///   (canonical 6-way `facing` instead of `facing_6`, no `tier` on tier-prefixed blocks, `mode`

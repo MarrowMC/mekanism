@@ -1169,9 +1169,35 @@ priv fn md_register_chemicals(mut b: content.ContentPackBuilder) {
     }
 }
 
+priv const MD_FLUID_TEX_LIQUID_STILL: str = "mekanism:liquid/liquid"
+priv const MD_FLUID_TEX_LIQUID_FLOW: str = "mekanism:liquid/liquid_flow"
+priv const MD_FLUID_TEX_STEAM_STILL: str = "mekanism:liquid/steam"
+priv const MD_FLUID_TEX_STEAM_FLOW: str = "mekanism:liquid/steam_flow"
+priv const MD_FLUID_TEX_WATER_STILL: str = "minecraft:block/water_still"
+priv const MD_FLUID_TEX_WATER_FLOW: str = "minecraft:block/water_flow"
+priv const MD_FLUID_TEX_WATER_OVERLAY: str = "minecraft:block/water_overlay"
+
+priv fn md_fluid_extras(fluid_id: u16) -> content.FluidExtras {
+    let ex: content.FluidExtras = content.fluid_extras_default()
+    ex.overlay_tex = MD_FLUID_TEX_WATER_OVERLAY
+    if fluid_id == FLUID_HEAVY_WATER {
+        ex.still_tex = MD_FLUID_TEX_WATER_STILL
+        ex.flow_tex = MD_FLUID_TEX_WATER_FLOW
+    } else if fluid_id == FLUID_STEAM {
+        ex.still_tex = MD_FLUID_TEX_STEAM_STILL
+        ex.flow_tex = MD_FLUID_TEX_STEAM_FLOW
+        ex.flags = content.MFLX_NO_TINT
+    } else {
+        ex.still_tex = MD_FLUID_TEX_LIQUID_STILL
+        ex.flow_tex = MD_FLUID_TEX_LIQUID_FLOW
+    }
+    ex
+}
+
 priv fn md_add_fluid_entry(
     mut b: content.ContentPackBuilder,
     mut st: MdState,
+    fluid_id: u16,
     ns: str,
     path: str,
     seq: u32,
@@ -1224,6 +1250,7 @@ priv fn md_add_fluid_entry(
         tex_flow_id: seq * 2u32 + 2u32
     }
     content.ContentPackBuilder.add_fluid(mut b, ns, path, fdef)
+    content.ContentPackBuilder.set_fluid_extras(mut b, ns, path, md_fluid_extras(fluid_id))
 }
 
 priv fn md_register_fluids(mut b: content.ContentPackBuilder, mut st: MdState) {
@@ -1234,7 +1261,7 @@ priv fn md_register_fluids(mut b: content.ContentPackBuilder, mut st: MdState) {
             if lookup_fluid(fid) is .Some(fm) {
                 let flags: u32 = if fm.chem_pair != CHEM_EMPTY { 1u32 } else { 0u32 }
                 md_add_fluid_entry(
-                    mut b, mut st, pair.0, pair.1, seq,
+                    mut b, mut st, fid, pair.0, pair.1, seq,
                     fm.color_rgba, fm.density, fm.viscosity, fm.temp_mk,
                     md_fluid_luminosity(fid), flags
                 )
@@ -1245,7 +1272,7 @@ priv fn md_register_fluids(mut b: content.ContentPackBuilder, mut st: MdState) {
     }
     // 22nd fluid: `mekanismgenerators:bioethanol`.
     md_add_fluid_entry(
-        mut b, mut st, MEKGEN_NS, "bioethanol", seq,
+        mut b, mut st, FLUID_DEF_BIOETHANOL, MEKGEN_NS, "bioethanol", seq,
         MD_COLOR_BIOETHANOL, 789i32, 1200u32, AMBIENT_TEMP_MK, 0u8, 0u32
     )
 }
