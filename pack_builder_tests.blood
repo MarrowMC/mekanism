@@ -87,10 +87,20 @@ priv fn mpb_t_assert_valid_json(data: [u8]) {
         assert false
         return
     }
-    let cur = std.json.Cursor.new(data)
+    let end: u64 = data.len()
+    while end > 0u64 {
+        let b: u8 = data[end - 1u64]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let trimmed: [u8] = data[0u64..end]
+    let cur = std.json.Cursor.new(trimmed)
     let ok: bool = try {
         let span = cur.raw()?
-        span.len() == data.len()
+        span.len() == trimmed.len()
     } catch {
         std.json.Bad { .. } => false,
     }
@@ -555,9 +565,10 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
     // + 1 blocks atlas + 5 fallback 16x16 PNGs + 6 fluid_tank models + 5 legacy item models
     // + 35 marrow_fallback static models (6 energy_cube block + 5 energy_cube item + 2 wind_generator + 1 atomic_disassembler + 9 gear/robit/meka_tool items + 2 personal_chest + 2 qio_redstone_adapter + 3 transmitter bases + 5 fluid_tank items)
     // + 22 marrow_fallback bucket item models
-    // + 22 pure-vanilla worldgen JSONs (11 configured_feature + 11 placed_feature) = 628.
+    // + 22 pure-vanilla worldgen JSONs (11 configured_feature + 11 placed_feature)
+    // + 1 non-colliding lang overlay (assets/mekanism_marrow/lang/en_us.json) = 629.
     let asset_n = pack.asset_count(raw).to_u64()
-    assert asset_n == 562u64 + (MEK_FLUID_DEF_COUNT.to_u64() * 2u64) + (MEK_WORLDGEN_FEATURE_COUNT.to_u64() * 2u64)
+    assert asset_n == 563u64 + (MEK_FLUID_DEF_COUNT.to_u64() * 2u64) + (MEK_WORLDGEN_FEATURE_COUNT.to_u64() * 2u64)
 
     // Standard machines are NOT shadowed (upstream `active=`/`facing=` blockstates bind directly).
     assert pack.lookup_asset(raw, "assets/mekanism/blockstates/enrichment_chamber.json").is_none()
@@ -689,6 +700,7 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
     let seen: Map<str, bool> = Map.new()
     let item_def_count: u32 = 0u32
     let bucket_overlay_png_count: u32 = 0u32
+    let lang_overlay_count: u32 = 0u32
     let idx: u64 = 0u64
     while idx < asset_n {
         let p_off = std.bytes.load_u32_le(sec, 8u64 * asset_n + idx * 4u64).to_u64()
@@ -704,7 +716,10 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
 
         assert mpb_t_starts_with(path_bytes, "assets/")
             || mpb_t_starts_with(path_bytes, "data/mekanism/worldgen/")
-        assert !mpb_t_bytes_contains(path_bytes, "/lang/")
+        if mpb_t_bytes_contains(path_bytes, "/lang/") {
+            assert std.bytes.eq(path_bytes, MEK_LANG_OVERLAY_PATH)
+            lang_overlay_count += 1u32
+        }
         if mpb_t_ends_with(path_bytes, ".png") {
             let is_bucket_overlay = mpb_t_ends_with(path_bytes, "_bucket_overlay.png")
                 && (mpb_t_starts_with(path_bytes, "assets/mekanism/textures/item/")
@@ -745,6 +760,7 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
     }
     assert item_def_count == MEK_UPSTREAM_ITEM_DEF_COUNT
     assert bucket_overlay_png_count == MEK_FLUID_DEF_COUNT
+    assert lang_overlay_count == 1u32
 
     // Verify blocks atlas overlay, fallback textures, and all 10 legacy/fluid_tank models exist.
     let .Some(atlas) = pack.lookup_asset(raw, MEK_BLOCKS_ATLAS_PATH) else { assert false; return }
@@ -1550,4 +1566,1096 @@ test "build_mekanism_mcnt_clot emits distinct precolored bucket overlays and fal
         fid += 1u16
     }
     assert seen_hashes.len() == MEK_FLUID_DEF_COUNT.to_u64()
+}
+
+// Parses a flat JSON string-to-string lang object while asserting every key is
+// strictly increasing in UTF-8 byte order (no duplicates) and every value is non-empty.
+priv fn mpb_t_parse_sorted_lang_map(raw: [u8]) -> Map<str, str> {
+    mpb_t_assert_valid_json(raw)
+    let out: Map<str, str> = Map.new<str, str>()
+    let it: std.json.Cursor = std.json.Cursor.new(raw)
+    let prev_key: str = ""
+    let has_prev: bool = false
+    while true {
+        let fld_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => {
+                assert false
+                return out
+            },
+        }
+        let .Some(fld) = fld_opt else { break }
+        let k: str = try {
+            fld.key_str()?
+        } catch {
+            std.json.Bad { .. } => {
+                assert false
+                return out
+            },
+        }
+        let v: str = try {
+            fld.value.as_str()?
+        } catch {
+            std.json.Bad { .. } => {
+                assert false
+                return out
+            },
+        }
+        assert k.len() > 0u64
+        assert v.len() > 0u64
+        if has_prev {
+            assert mpb_cmp_bytes_lex(prev_key, k) == Ordering.Less
+        }
+        assert !out.contains(k)
+        prev_key = k.clone()
+        has_prev = true
+        out.insert(move k, move v)
+    }
+    out
+}
+
+priv fn mpb_t_assert_lang_eq(m: Map<str, str>, key: str, expected: str) {
+    let .Some(got) = m.lookup(key) else {
+        assert false
+        return
+    }
+    assert got == expected
+}
+
+priv fn mpb_t_insert_keys(mut s: Set<str>, keys: [str]) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        assert s.insert(keys[i].clone())
+        i += 1u64
+    }
+}
+
+// Exact shared translation keys present in BOTH the shipped `10.7.19.85` asset
+// layer (`mekanism-assets-0e5abdf7.zip`) AND `import.bcfg`'s pinned
+// `mekanism/Mekanism` `e5545c9cf056563590287e6e4f6e0ee1d2c10919` (`26.4`)
+// across `mekanism` and `mekanismgenerators` `en_us.json` for all registered
+// def families: `block.*` (228), `item.*` (168), `module.*_unit` (33),
+// `chemical.*` (68), and `entity.*` / `death.attack.*` / `constants.*.mod_name` /
+// `key.mekanism.*` / `sound_event.*` / `advancements.mekanism.root.*` (67)
+// = 564 shared keys.
+priv fn mpb_t_shared_upstream_en_us_keys() -> Set<str> {
+    let s: Set<str> = Set.new<str>()
+    let block_keys: [str; 228] = [
+        "block.mekanism.advanced_bin",
+        "block.mekanism.advanced_chemical_tank",
+        "block.mekanism.advanced_combining_factory",
+        "block.mekanism.advanced_compressing_factory",
+        "block.mekanism.advanced_crushing_factory",
+        "block.mekanism.advanced_energy_cube",
+        "block.mekanism.advanced_enriching_factory",
+        "block.mekanism.advanced_fluid_tank",
+        "block.mekanism.advanced_induction_cell",
+        "block.mekanism.advanced_induction_provider",
+        "block.mekanism.advanced_infusing_factory",
+        "block.mekanism.advanced_injecting_factory",
+        "block.mekanism.advanced_logistical_transporter",
+        "block.mekanism.advanced_mechanical_pipe",
+        "block.mekanism.advanced_pressurized_tube",
+        "block.mekanism.advanced_purifying_factory",
+        "block.mekanism.advanced_sawing_factory",
+        "block.mekanism.advanced_smelting_factory",
+        "block.mekanism.advanced_thermodynamic_conductor",
+        "block.mekanism.advanced_universal_cable",
+        "block.mekanism.antiprotonic_nucleosynthesizer",
+        "block.mekanism.basic_bin",
+        "block.mekanism.basic_chemical_tank",
+        "block.mekanism.basic_combining_factory",
+        "block.mekanism.basic_compressing_factory",
+        "block.mekanism.basic_crushing_factory",
+        "block.mekanism.basic_energy_cube",
+        "block.mekanism.basic_enriching_factory",
+        "block.mekanism.basic_fluid_tank",
+        "block.mekanism.basic_induction_cell",
+        "block.mekanism.basic_induction_provider",
+        "block.mekanism.basic_infusing_factory",
+        "block.mekanism.basic_injecting_factory",
+        "block.mekanism.basic_logistical_transporter",
+        "block.mekanism.basic_mechanical_pipe",
+        "block.mekanism.basic_pressurized_tube",
+        "block.mekanism.basic_purifying_factory",
+        "block.mekanism.basic_sawing_factory",
+        "block.mekanism.basic_smelting_factory",
+        "block.mekanism.basic_thermodynamic_conductor",
+        "block.mekanism.basic_universal_cable",
+        "block.mekanism.block_bio_fuel",
+        "block.mekanism.block_bronze",
+        "block.mekanism.block_charcoal",
+        "block.mekanism.block_fluorite",
+        "block.mekanism.block_lead",
+        "block.mekanism.block_osmium",
+        "block.mekanism.block_raw_lead",
+        "block.mekanism.block_raw_osmium",
+        "block.mekanism.block_raw_tin",
+        "block.mekanism.block_raw_uranium",
+        "block.mekanism.block_refined_glowstone",
+        "block.mekanism.block_refined_obsidian",
+        "block.mekanism.block_salt",
+        "block.mekanism.block_steel",
+        "block.mekanism.block_tin",
+        "block.mekanism.block_uranium",
+        "block.mekanism.boiler_casing",
+        "block.mekanism.boiler_valve",
+        "block.mekanism.bounding_block",
+        "block.mekanism.brine",
+        "block.mekanism.cardboard_box",
+        "block.mekanism.chargepad",
+        "block.mekanism.chemical_crystallizer",
+        "block.mekanism.chemical_dissolution_chamber",
+        "block.mekanism.chemical_infuser",
+        "block.mekanism.chemical_injection_chamber",
+        "block.mekanism.chemical_oxidizer",
+        "block.mekanism.chemical_washer",
+        "block.mekanism.chlorine",
+        "block.mekanism.combiner",
+        "block.mekanism.creative_bin",
+        "block.mekanism.creative_chemical_tank",
+        "block.mekanism.creative_energy_cube",
+        "block.mekanism.creative_fluid_tank",
+        "block.mekanism.crusher",
+        "block.mekanism.deepslate_fluorite_ore",
+        "block.mekanism.deepslate_lead_ore",
+        "block.mekanism.deepslate_osmium_ore",
+        "block.mekanism.deepslate_tin_ore",
+        "block.mekanism.deepslate_uranium_ore",
+        "block.mekanism.digital_miner",
+        "block.mekanism.dimensional_stabilizer",
+        "block.mekanism.diversion_transporter",
+        "block.mekanism.dynamic_tank",
+        "block.mekanism.dynamic_valve",
+        "block.mekanism.electric_pump",
+        "block.mekanism.electrolytic_separator",
+        "block.mekanism.elite_bin",
+        "block.mekanism.elite_chemical_tank",
+        "block.mekanism.elite_combining_factory",
+        "block.mekanism.elite_compressing_factory",
+        "block.mekanism.elite_crushing_factory",
+        "block.mekanism.elite_energy_cube",
+        "block.mekanism.elite_enriching_factory",
+        "block.mekanism.elite_fluid_tank",
+        "block.mekanism.elite_induction_cell",
+        "block.mekanism.elite_induction_provider",
+        "block.mekanism.elite_infusing_factory",
+        "block.mekanism.elite_injecting_factory",
+        "block.mekanism.elite_logistical_transporter",
+        "block.mekanism.elite_mechanical_pipe",
+        "block.mekanism.elite_pressurized_tube",
+        "block.mekanism.elite_purifying_factory",
+        "block.mekanism.elite_sawing_factory",
+        "block.mekanism.elite_smelting_factory",
+        "block.mekanism.elite_thermodynamic_conductor",
+        "block.mekanism.elite_universal_cable",
+        "block.mekanism.energized_smelter",
+        "block.mekanism.enrichment_chamber",
+        "block.mekanism.ethene",
+        "block.mekanism.fluidic_plenisher",
+        "block.mekanism.fluorite_ore",
+        "block.mekanism.formulaic_assemblicator",
+        "block.mekanism.fuelwood_heater",
+        "block.mekanism.heavy_water",
+        "block.mekanism.hydrofluoric_acid",
+        "block.mekanism.hydrogen",
+        "block.mekanism.hydrogen_chloride",
+        "block.mekanism.induction_casing",
+        "block.mekanism.induction_port",
+        "block.mekanism.industrial_alarm",
+        "block.mekanism.isotopic_centrifuge",
+        "block.mekanism.laser",
+        "block.mekanism.laser_amplifier",
+        "block.mekanism.laser_tractor_beam",
+        "block.mekanism.lead_ore",
+        "block.mekanism.lithium",
+        "block.mekanism.logistical_sorter",
+        "block.mekanism.metallurgic_infuser",
+        "block.mekanism.modification_station",
+        "block.mekanism.nutritional_liquifier",
+        "block.mekanism.nutritional_paste",
+        "block.mekanism.oredictionificator",
+        "block.mekanism.osmium_compressor",
+        "block.mekanism.osmium_ore",
+        "block.mekanism.oxygen",
+        "block.mekanism.painting_machine",
+        "block.mekanism.personal_barrel",
+        "block.mekanism.personal_chest",
+        "block.mekanism.pigment_extractor",
+        "block.mekanism.pigment_mixer",
+        "block.mekanism.precision_sawmill",
+        "block.mekanism.pressure_disperser",
+        "block.mekanism.pressurized_reaction_chamber",
+        "block.mekanism.purification_chamber",
+        "block.mekanism.qio_dashboard",
+        "block.mekanism.qio_drive_array",
+        "block.mekanism.qio_exporter",
+        "block.mekanism.qio_importer",
+        "block.mekanism.qio_redstone_adapter",
+        "block.mekanism.quantum_entangloporter",
+        "block.mekanism.radioactive_waste_barrel",
+        "block.mekanism.resistive_heater",
+        "block.mekanism.restrictive_transporter",
+        "block.mekanism.rotary_condensentrator",
+        "block.mekanism.security_desk",
+        "block.mekanism.seismic_vibrator",
+        "block.mekanism.sodium",
+        "block.mekanism.solar_neutron_activator",
+        "block.mekanism.sps_casing",
+        "block.mekanism.sps_port",
+        "block.mekanism.steam",
+        "block.mekanism.steel_casing",
+        "block.mekanism.structural_glass",
+        "block.mekanism.sulfur_dioxide",
+        "block.mekanism.sulfur_trioxide",
+        "block.mekanism.sulfuric_acid",
+        "block.mekanism.supercharged_coil",
+        "block.mekanism.superheated_sodium",
+        "block.mekanism.superheating_element",
+        "block.mekanism.teleporter",
+        "block.mekanism.teleporter_frame",
+        "block.mekanism.thermal_evaporation_block",
+        "block.mekanism.thermal_evaporation_controller",
+        "block.mekanism.thermal_evaporation_valve",
+        "block.mekanism.tin_ore",
+        "block.mekanism.ultimate_bin",
+        "block.mekanism.ultimate_chemical_tank",
+        "block.mekanism.ultimate_combining_factory",
+        "block.mekanism.ultimate_compressing_factory",
+        "block.mekanism.ultimate_crushing_factory",
+        "block.mekanism.ultimate_energy_cube",
+        "block.mekanism.ultimate_enriching_factory",
+        "block.mekanism.ultimate_fluid_tank",
+        "block.mekanism.ultimate_induction_cell",
+        "block.mekanism.ultimate_induction_provider",
+        "block.mekanism.ultimate_infusing_factory",
+        "block.mekanism.ultimate_injecting_factory",
+        "block.mekanism.ultimate_logistical_transporter",
+        "block.mekanism.ultimate_mechanical_pipe",
+        "block.mekanism.ultimate_pressurized_tube",
+        "block.mekanism.ultimate_purifying_factory",
+        "block.mekanism.ultimate_sawing_factory",
+        "block.mekanism.ultimate_smelting_factory",
+        "block.mekanism.ultimate_thermodynamic_conductor",
+        "block.mekanism.ultimate_universal_cable",
+        "block.mekanism.uranium_hexafluoride",
+        "block.mekanism.uranium_ore",
+        "block.mekanism.uranium_oxide",
+        "block.mekanismgenerators.advanced_solar_generator",
+        "block.mekanismgenerators.bio_generator",
+        "block.mekanismgenerators.bioethanol",
+        "block.mekanismgenerators.control_rod_assembly",
+        "block.mekanismgenerators.deuterium",
+        "block.mekanismgenerators.electromagnetic_coil",
+        "block.mekanismgenerators.fission_fuel_assembly",
+        "block.mekanismgenerators.fission_reactor_casing",
+        "block.mekanismgenerators.fission_reactor_logic_adapter",
+        "block.mekanismgenerators.fission_reactor_port",
+        "block.mekanismgenerators.fusion_fuel",
+        "block.mekanismgenerators.fusion_reactor_controller",
+        "block.mekanismgenerators.fusion_reactor_frame",
+        "block.mekanismgenerators.fusion_reactor_logic_adapter",
+        "block.mekanismgenerators.fusion_reactor_port",
+        "block.mekanismgenerators.gas_burning_generator",
+        "block.mekanismgenerators.heat_generator",
+        "block.mekanismgenerators.laser_focus_matrix",
+        "block.mekanismgenerators.reactor_glass",
+        "block.mekanismgenerators.rotational_complex",
+        "block.mekanismgenerators.saturating_condenser",
+        "block.mekanismgenerators.solar_generator",
+        "block.mekanismgenerators.tritium",
+        "block.mekanismgenerators.turbine_casing",
+        "block.mekanismgenerators.turbine_rotor",
+        "block.mekanismgenerators.turbine_valve",
+        "block.mekanismgenerators.turbine_vent",
+        "block.mekanismgenerators.wind_generator",
+    ]
+    let item_keys: [str; 168] = [
+        "item.mekanism.advanced_control_circuit",
+        "item.mekanism.advanced_tier_installer",
+        "item.mekanism.alloy_atomic",
+        "item.mekanism.alloy_infused",
+        "item.mekanism.alloy_reinforced",
+        "item.mekanism.atomic_disassembler",
+        "item.mekanism.basic_control_circuit",
+        "item.mekanism.basic_tier_installer",
+        "item.mekanism.bio_fuel",
+        "item.mekanism.brine_bucket",
+        "item.mekanism.canteen",
+        "item.mekanism.chlorine_bucket",
+        "item.mekanism.clump_copper",
+        "item.mekanism.clump_gold",
+        "item.mekanism.clump_iron",
+        "item.mekanism.clump_lead",
+        "item.mekanism.clump_osmium",
+        "item.mekanism.clump_tin",
+        "item.mekanism.clump_uranium",
+        "item.mekanism.configuration_card",
+        "item.mekanism.configurator",
+        "item.mekanism.crafting_formula",
+        "item.mekanism.crystal_copper",
+        "item.mekanism.crystal_gold",
+        "item.mekanism.crystal_iron",
+        "item.mekanism.crystal_lead",
+        "item.mekanism.crystal_osmium",
+        "item.mekanism.crystal_tin",
+        "item.mekanism.crystal_uranium",
+        "item.mekanism.dictionary",
+        "item.mekanism.dirty_dust_copper",
+        "item.mekanism.dirty_dust_gold",
+        "item.mekanism.dirty_dust_iron",
+        "item.mekanism.dirty_dust_lead",
+        "item.mekanism.dirty_dust_osmium",
+        "item.mekanism.dirty_dust_tin",
+        "item.mekanism.dirty_dust_uranium",
+        "item.mekanism.dirty_netherite_scrap",
+        "item.mekanism.dosimeter",
+        "item.mekanism.dust_bronze",
+        "item.mekanism.dust_charcoal",
+        "item.mekanism.dust_coal",
+        "item.mekanism.dust_copper",
+        "item.mekanism.dust_diamond",
+        "item.mekanism.dust_emerald",
+        "item.mekanism.dust_fluorite",
+        "item.mekanism.dust_gold",
+        "item.mekanism.dust_iron",
+        "item.mekanism.dust_lapis_lazuli",
+        "item.mekanism.dust_lead",
+        "item.mekanism.dust_lithium",
+        "item.mekanism.dust_netherite",
+        "item.mekanism.dust_obsidian",
+        "item.mekanism.dust_osmium",
+        "item.mekanism.dust_quartz",
+        "item.mekanism.dust_refined_obsidian",
+        "item.mekanism.dust_steel",
+        "item.mekanism.dust_sulfur",
+        "item.mekanism.dust_tin",
+        "item.mekanism.dust_uranium",
+        "item.mekanism.dye_base",
+        "item.mekanism.electric_bow",
+        "item.mekanism.electrolytic_core",
+        "item.mekanism.elite_control_circuit",
+        "item.mekanism.elite_tier_installer",
+        "item.mekanism.energy_tablet",
+        "item.mekanism.enriched_carbon",
+        "item.mekanism.enriched_diamond",
+        "item.mekanism.enriched_gold",
+        "item.mekanism.enriched_iron",
+        "item.mekanism.enriched_redstone",
+        "item.mekanism.enriched_refined_obsidian",
+        "item.mekanism.enriched_tin",
+        "item.mekanism.ethene_bucket",
+        "item.mekanism.flamethrower",
+        "item.mekanism.fluorite_gem",
+        "item.mekanism.free_runners",
+        "item.mekanism.free_runners_armored",
+        "item.mekanism.gauge_dropper",
+        "item.mekanism.geiger_counter",
+        "item.mekanism.hazmat_boots",
+        "item.mekanism.hazmat_gown",
+        "item.mekanism.hazmat_mask",
+        "item.mekanism.hazmat_pants",
+        "item.mekanism.hdpe_elytra",
+        "item.mekanism.hdpe_pellet",
+        "item.mekanism.hdpe_rod",
+        "item.mekanism.hdpe_sheet",
+        "item.mekanism.hdpe_stick",
+        "item.mekanism.heavy_water_bucket",
+        "item.mekanism.hydrofluoric_acid_bucket",
+        "item.mekanism.hydrogen_bucket",
+        "item.mekanism.hydrogen_chloride_bucket",
+        "item.mekanism.ingot_bronze",
+        "item.mekanism.ingot_lead",
+        "item.mekanism.ingot_osmium",
+        "item.mekanism.ingot_refined_glowstone",
+        "item.mekanism.ingot_refined_obsidian",
+        "item.mekanism.ingot_steel",
+        "item.mekanism.ingot_tin",
+        "item.mekanism.ingot_uranium",
+        "item.mekanism.jetpack",
+        "item.mekanism.jetpack_armored",
+        "item.mekanism.lithium_bucket",
+        "item.mekanism.meka_tool",
+        "item.mekanism.mekasuit_bodyarmor",
+        "item.mekanism.mekasuit_boots",
+        "item.mekanism.mekasuit_helmet",
+        "item.mekanism.mekasuit_pants",
+        "item.mekanism.module_base",
+        "item.mekanism.network_reader",
+        "item.mekanism.nugget_bronze",
+        "item.mekanism.nugget_lead",
+        "item.mekanism.nugget_osmium",
+        "item.mekanism.nugget_refined_glowstone",
+        "item.mekanism.nugget_refined_obsidian",
+        "item.mekanism.nugget_steel",
+        "item.mekanism.nugget_tin",
+        "item.mekanism.nugget_uranium",
+        "item.mekanism.nutritional_paste_bucket",
+        "item.mekanism.oxygen_bucket",
+        "item.mekanism.pellet_antimatter",
+        "item.mekanism.pellet_plutonium",
+        "item.mekanism.pellet_polonium",
+        "item.mekanism.portable_qio_dashboard",
+        "item.mekanism.portable_teleporter",
+        "item.mekanism.qio_drive_base",
+        "item.mekanism.qio_drive_hyper_dense",
+        "item.mekanism.qio_drive_supermassive",
+        "item.mekanism.qio_drive_time_dilating",
+        "item.mekanism.raw_lead",
+        "item.mekanism.raw_osmium",
+        "item.mekanism.raw_tin",
+        "item.mekanism.raw_uranium",
+        "item.mekanism.reprocessed_fissile_fragment",
+        "item.mekanism.robit",
+        "item.mekanism.salt",
+        "item.mekanism.sawdust",
+        "item.mekanism.scuba_mask",
+        "item.mekanism.scuba_tank",
+        "item.mekanism.seismic_reader",
+        "item.mekanism.shard_copper",
+        "item.mekanism.shard_gold",
+        "item.mekanism.shard_iron",
+        "item.mekanism.shard_lead",
+        "item.mekanism.shard_osmium",
+        "item.mekanism.shard_tin",
+        "item.mekanism.shard_uranium",
+        "item.mekanism.sodium_bucket",
+        "item.mekanism.steam_bucket",
+        "item.mekanism.substrate",
+        "item.mekanism.sulfur_dioxide_bucket",
+        "item.mekanism.sulfur_trioxide_bucket",
+        "item.mekanism.sulfuric_acid_bucket",
+        "item.mekanism.superheated_sodium_bucket",
+        "item.mekanism.teleportation_core",
+        "item.mekanism.ultimate_control_circuit",
+        "item.mekanism.ultimate_tier_installer",
+        "item.mekanism.uranium_hexafluoride_bucket",
+        "item.mekanism.uranium_oxide_bucket",
+        "item.mekanism.yellow_cake_uranium",
+        "item.mekanismgenerators.bioethanol_bucket",
+        "item.mekanismgenerators.deuterium_bucket",
+        "item.mekanismgenerators.fusion_fuel_bucket",
+        "item.mekanismgenerators.hohlraum",
+        "item.mekanismgenerators.solar_panel",
+        "item.mekanismgenerators.tritium_bucket",
+        "item.mekanismgenerators.turbine_blade",
+    ]
+    let module_keys: [str; 33] = [
+        "module.mekanism.attack_amplification_unit",
+        "module.mekanism.blasting_unit",
+        "module.mekanism.charge_distribution_unit",
+        "module.mekanism.color_modulation_unit",
+        "module.mekanism.dosimeter_unit",
+        "module.mekanism.electrolytic_breathing_unit",
+        "module.mekanism.elytra_unit",
+        "module.mekanism.energy_unit",
+        "module.mekanism.excavation_escalation_unit",
+        "module.mekanism.farming_unit",
+        "module.mekanism.fortune_unit",
+        "module.mekanism.frost_walker_unit",
+        "module.mekanism.geiger_unit",
+        "module.mekanism.gravitational_modulating_unit",
+        "module.mekanism.gyroscopic_stabilization_unit",
+        "module.mekanism.hydraulic_propulsion_unit",
+        "module.mekanism.hydrostatic_repulsor_unit",
+        "module.mekanism.inhalation_purification_unit",
+        "module.mekanism.jetpack_unit",
+        "module.mekanism.laser_dissipation_unit",
+        "module.mekanism.locomotive_boosting_unit",
+        "module.mekanism.magnetic_attraction_unit",
+        "module.mekanism.motorized_servo_unit",
+        "module.mekanism.nutritional_injection_unit",
+        "module.mekanism.radiation_shielding_unit",
+        "module.mekanism.shearing_unit",
+        "module.mekanism.silk_touch_unit",
+        "module.mekanism.soul_surfer_unit",
+        "module.mekanism.teleportation_unit",
+        "module.mekanism.vein_mining_unit",
+        "module.mekanism.vision_enhancement_unit",
+        "module.mekanismgenerators.geothermal_generator_unit",
+        "module.mekanismgenerators.solar_recharging_unit",
+    ]
+    let chem_keys: [str; 68] = [
+        "chemical.mekanism.antimatter",
+        "chemical.mekanism.aqua",
+        "chemical.mekanism.bio",
+        "chemical.mekanism.black",
+        "chemical.mekanism.blue",
+        "chemical.mekanism.brine",
+        "chemical.mekanism.brown",
+        "chemical.mekanism.carbon",
+        "chemical.mekanism.chlorine",
+        "chemical.mekanism.clean_copper",
+        "chemical.mekanism.clean_gold",
+        "chemical.mekanism.clean_iron",
+        "chemical.mekanism.clean_lead",
+        "chemical.mekanism.clean_osmium",
+        "chemical.mekanism.clean_tin",
+        "chemical.mekanism.clean_uranium",
+        "chemical.mekanism.cyan",
+        "chemical.mekanism.dark_red",
+        "chemical.mekanism.diamond",
+        "chemical.mekanism.dirty_copper",
+        "chemical.mekanism.dirty_gold",
+        "chemical.mekanism.dirty_iron",
+        "chemical.mekanism.dirty_lead",
+        "chemical.mekanism.dirty_osmium",
+        "chemical.mekanism.dirty_tin",
+        "chemical.mekanism.dirty_uranium",
+        "chemical.mekanism.empty",
+        "chemical.mekanism.ethene",
+        "chemical.mekanism.fissile_fuel",
+        "chemical.mekanism.fungi",
+        "chemical.mekanism.gold",
+        "chemical.mekanism.gray",
+        "chemical.mekanism.green",
+        "chemical.mekanism.hydrofluoric_acid",
+        "chemical.mekanism.hydrogen",
+        "chemical.mekanism.hydrogen_chloride",
+        "chemical.mekanism.light_blue",
+        "chemical.mekanism.light_gray",
+        "chemical.mekanism.lime",
+        "chemical.mekanism.lithium",
+        "chemical.mekanism.magenta",
+        "chemical.mekanism.nuclear_waste",
+        "chemical.mekanism.orange",
+        "chemical.mekanism.osmium",
+        "chemical.mekanism.oxygen",
+        "chemical.mekanism.pink",
+        "chemical.mekanism.plutonium",
+        "chemical.mekanism.polonium",
+        "chemical.mekanism.purple",
+        "chemical.mekanism.red",
+        "chemical.mekanism.redstone",
+        "chemical.mekanism.refined_obsidian",
+        "chemical.mekanism.sodium",
+        "chemical.mekanism.spent_nuclear_waste",
+        "chemical.mekanism.steam",
+        "chemical.mekanism.sulfur_dioxide",
+        "chemical.mekanism.sulfur_trioxide",
+        "chemical.mekanism.sulfuric_acid",
+        "chemical.mekanism.superheated_sodium",
+        "chemical.mekanism.tin",
+        "chemical.mekanism.uranium_hexafluoride",
+        "chemical.mekanism.uranium_oxide",
+        "chemical.mekanism.water_vapor",
+        "chemical.mekanism.white",
+        "chemical.mekanism.yellow",
+        "chemical.mekanismgenerators.deuterium",
+        "chemical.mekanismgenerators.fusion_fuel",
+        "chemical.mekanismgenerators.tritium",
+    ]
+    let meta_keys: [str; 67] = [
+        "advancements.mekanism.root.description",
+        "advancements.mekanism.root.title",
+        "constants.mekanism.mod_name",
+        "constants.mekanismgenerators.mod_name",
+        "death.attack.mekanism.flamethrower",
+        "death.attack.mekanism.laser",
+        "death.attack.mekanism.radiation",
+        "death.attack.mekanism.sps",
+        "death.attack.mekanismgenerators.fusion",
+        "entity.mekanism.flame",
+        "entity.mekanism.robit",
+        "key.mekanism.chest_mode",
+        "key.mekanism.description",
+        "key.mekanism.details",
+        "key.mekanism.feet_mode",
+        "key.mekanism.head_mode",
+        "key.mekanism.key_boost",
+        "key.mekanism.key_hud",
+        "key.mekanism.legs_mode",
+        "key.mekanism.mode",
+        "key.mekanism.module_tweaker",
+        "sound_event.mekanism.item.flamethrower.active",
+        "sound_event.mekanism.item.flamethrower.idle",
+        "sound_event.mekanism.item.geiger_elevated",
+        "sound_event.mekanism.item.geiger_fast",
+        "sound_event.mekanism.item.geiger_medium",
+        "sound_event.mekanism.item.geiger_slow",
+        "sound_event.mekanism.item.gravitational_modulation_unit",
+        "sound_event.mekanism.item.hydraulic",
+        "sound_event.mekanism.item.jetpack",
+        "sound_event.mekanism.item.scuba_mask",
+        "sound_event.mekanism.tile.machine.antiprotonic_nucleosynthesizer",
+        "sound_event.mekanism.tile.machine.chargepad",
+        "sound_event.mekanism.tile.machine.chemical_crystallizer",
+        "sound_event.mekanism.tile.machine.chemical_dissolution_chamber",
+        "sound_event.mekanism.tile.machine.chemical_infuser",
+        "sound_event.mekanism.tile.machine.chemical_injection_chamber",
+        "sound_event.mekanism.tile.machine.chemical_oxidizer",
+        "sound_event.mekanism.tile.machine.chemical_washer",
+        "sound_event.mekanism.tile.machine.combiner",
+        "sound_event.mekanism.tile.machine.compressor",
+        "sound_event.mekanism.tile.machine.crusher",
+        "sound_event.mekanism.tile.machine.electrolytic_separator",
+        "sound_event.mekanism.tile.machine.energized_smelter",
+        "sound_event.mekanism.tile.machine.enrichment_chamber",
+        "sound_event.mekanism.tile.machine.industrial_alarm",
+        "sound_event.mekanism.tile.machine.isotopic_centrifuge",
+        "sound_event.mekanism.tile.machine.laser",
+        "sound_event.mekanism.tile.machine.logistical_sorter",
+        "sound_event.mekanism.tile.machine.metallurgic_infuser",
+        "sound_event.mekanism.tile.machine.nutritional_liquifier",
+        "sound_event.mekanism.tile.machine.painting_machine",
+        "sound_event.mekanism.tile.machine.pigment_extractor",
+        "sound_event.mekanism.tile.machine.pigment_mixer",
+        "sound_event.mekanism.tile.machine.precision_sawmill",
+        "sound_event.mekanism.tile.machine.pressurized_reaction_chamber",
+        "sound_event.mekanism.tile.machine.purification_chamber",
+        "sound_event.mekanism.tile.machine.resistive_heater",
+        "sound_event.mekanism.tile.machine.rotary_condensentrator",
+        "sound_event.mekanism.tile.machine.sps",
+        "sound_event.mekanismgenerators.tile.generator.bio",
+        "sound_event.mekanismgenerators.tile.generator.gas",
+        "sound_event.mekanismgenerators.tile.generator.heat",
+        "sound_event.mekanismgenerators.tile.generator.solar",
+        "sound_event.mekanismgenerators.tile.generator.wind",
+        "sound_event.mekanismgenerators.tile.machine.fission_reactor",
+        "sound_event.mekanismgenerators.tile.machine.fusion_reactor",
+    ]
+    mpb_t_insert_keys(mut s, block_keys)
+    mpb_t_insert_keys(mut s, item_keys)
+    mpb_t_insert_keys(mut s, module_keys)
+    mpb_t_insert_keys(mut s, chem_keys)
+    mpb_t_insert_keys(mut s, meta_keys)
+    assert s.len() == 564u64
+    s
+}
+
+// Formats `<prefix>.<ns>.<path>` from a canonical `ns:path` `MCNT` name slice,
+// replacing `/` in `path` with `.` to match Minecraft `Identifier.toLanguageKey`.
+priv fn mpb_t_lang_key_for_id(prefix: str, full: [u8]) -> str {
+    let .Some(col) = mpb_find_colon(full) else {
+        assert false
+        return ""
+    }
+    assert col > 0u64 && col + 1u64 < full.len()
+    let ns: str = std.text.from_utf8_lossy(full[0u64..col])
+    let path: str = std.text.from_utf8_lossy(full[col + 1u64..full.len()]).replace("/", ".")
+    "${prefix}.${ns}.${path}"
+}
+
+// Mirrors `McntDefs.parseKeybindCategory` + `Identifier.toLanguageKey("key.category")`
+// for `key.category.<ns>.<path>` and bare/namespaced categories on Minecraft 26.4.1.
+priv fn mpb_t_keybind_category_lang_key(full_id: [u8], raw_cat: [u8]) -> str {
+    let cat: str = std.text.from_utf8_lossy(raw_cat)
+    assert !cat.is_empty()
+    if cat.starts_with("key.category.") {
+        return cat
+    }
+    let .Some(col) = mpb_find_colon(full_id) else {
+        assert false
+        return ""
+    }
+    let ns: str = std.text.from_utf8_lossy(full_id[0u64..col])
+    "key.category.${ns}.${cat}"
+}
+
+priv fn mpb_t_assert_pack_lang_coverage(mcnt: [u8], upstream: Set<str>, overlay: Map<str, str>) {
+    let .Ok(view) = content.ContentPackView.open(mcnt) else {
+        assert false
+        return
+    }
+
+    // Every registered BlockDef (placeable + fluid blocks) resolves `block.<ns>.<path>`.
+    let bc: u32 = content.count_of(mcnt, content.TBL_BLOCK)
+    let bi: u32 = 0u32
+    while bi < bc {
+        let .Some(blk) = content.block_at(mcnt, bi) else { assert false; return }
+        let full: [u8] = content.read_str(mcnt, blk.name_off, blk.name_len)
+        let key: str = mpb_t_lang_key_for_id("block", full)
+        assert upstream.contains(key) || overlay.contains(key)
+        bi += 1u32
+    }
+
+    // Every registered ItemDef resolves both its default key (for direct callers and
+    // registry-swap) and any explicit `ItemExtras.desc_key` override.
+    let ic: u32 = content.count_of(mcnt, content.TBL_ITEM)
+    let ii: u32 = 0u32
+    while ii < ic {
+        let .Some(it) = content.item_at(mcnt, ii) else { assert false; return }
+        let full: [u8] = content.read_str(mcnt, it.name_off, it.name_len)
+        let prefix: str = if it.category == content.ITEM_BLOCK_ITEM { "block" } else { "item" }
+        let default_key: str = mpb_t_lang_key_for_id(prefix, full)
+        assert upstream.contains(default_key) || overlay.contains(default_key)
+        if view.item_extras(mcnt, ii) is .Some(ie) {
+            let ex: content.ItemExtras = view.decode_item_extras(mcnt, ie)
+            if !ex.desc_key.is_empty() {
+                assert upstream.contains(ex.desc_key) || overlay.contains(ex.desc_key)
+            }
+        }
+        ii += 1u32
+    }
+
+    // Every registered FluidDef resolves its fluid block and bucket item keys.
+    let fc: u32 = content.count_of(mcnt, content.TBL_FLUID)
+    let fi: u32 = 0u32
+    while fi < fc {
+        let .Some(fl) = content.fluid_at(mcnt, fi) else { assert false; return }
+        let full: [u8] = content.read_str(mcnt, fl.name_off, fl.name_len)
+        let bkey: str = mpb_t_lang_key_for_id("block", full)
+        let ibase: str = mpb_t_lang_key_for_id("item", full)
+        let ikey: str = "${ibase}_bucket"
+        assert upstream.contains(bkey) || overlay.contains(bkey)
+        assert upstream.contains(ikey) || overlay.contains(ikey)
+        fi += 1u32
+    }
+
+    // Every registered ChemicalDef resolves `chemical.<ns>.<path>`.
+    let cc: u32 = content.count_of(mcnt, content.TBL_CHEMICAL)
+    let ci: u32 = 0u32
+    while ci < cc {
+        let .Some(ch) = content.chemical_at(mcnt, ci) else { assert false; return }
+        let full: [u8] = content.read_str(mcnt, ch.name_off, ch.name_len)
+        let key: str = mpb_t_lang_key_for_id("chemical", full)
+        assert upstream.contains(key) || overlay.contains(key)
+        ci += 1u32
+    }
+
+    // Every registered EntityDef resolves `entity.<ns>.<path>`.
+    let ec: u32 = content.count_of(mcnt, content.TBL_ENTITY)
+    let ei: u32 = 0u32
+    while ei < ec {
+        let .Some(en) = content.entity_at(mcnt, ei) else { assert false; return }
+        let full: [u8] = content.read_str(mcnt, en.name_off, en.name_len)
+        let key: str = mpb_t_lang_key_for_id("entity", full)
+        assert upstream.contains(key) || overlay.contains(key)
+        ei += 1u32
+    }
+
+    // Every registered DamageTypeDef resolves `death.attack.<ns>.<path>`.
+    let dc: u32 = content.count_of(mcnt, content.TBL_DAMAGE_TYPE)
+    let di: u32 = 0u32
+    while di < dc {
+        let .Some(dt) = content.damage_type_at(mcnt, di) else { assert false; return }
+        let full: [u8] = content.read_str(mcnt, dt.name_off, dt.name_len)
+        let key: str = mpb_t_lang_key_for_id("death.attack", full)
+        assert upstream.contains(key) || overlay.contains(key)
+        di += 1u32
+    }
+
+    // Every registered CreativeTabDef title key resolves.
+    let tc: u32 = content.count_of(mcnt, content.TBL_CREATIVE_TAB)
+    let ti: u32 = 0u32
+    while ti < tc {
+        let .Some(ct) = content.creative_tab_at(mcnt, ti) else { assert false; return }
+        let title_key: str = std.text.from_utf8_lossy(content.read_str(mcnt, ct.title_off, ct.title_len))
+        assert upstream.contains(title_key) || overlay.contains(title_key)
+        ti += 1u32
+    }
+
+    // Every registered KeybindDef name key and 26.4.1 category key resolve.
+    let kc: u32 = content.count_of(mcnt, content.TBL_KEYBIND)
+    let ki: u32 = 0u32
+    while ki < kc {
+        let .Some(kb) = content.keybind_at(mcnt, ki) else { assert false; return }
+        let full: [u8] = content.read_str(mcnt, kb.name_off, kb.name_len)
+        let name_key: str = mpb_t_lang_key_for_id("key", full)
+        let cat_raw: [u8] = content.read_str(mcnt, kb.category_off, kb.category_len)
+        let cat_key: str = mpb_t_keybind_category_lang_key(full, cat_raw)
+        assert cat_key == MEK_KEYBIND_CATEGORY
+        assert upstream.contains(name_key) || overlay.contains(name_key)
+        assert upstream.contains(cat_key) || overlay.contains(cat_key)
+        ki += 1u32
+    }
+}
+
+priv fn mpb_t_assert_item_desc_key_only(
+    mcnt: [u8],
+    view: content.ContentPackView,
+    ns: str,
+    path: str,
+    want_desc_key: str,
+) {
+    let .Some(idx) = content.find_index(mcnt, content.TBL_ITEM, content.id_hash(ns, path)) else {
+        assert false
+        return
+    }
+    let .Some(ie) = view.item_extras(mcnt, idx) else {
+        assert false
+        return
+    }
+    let ex: content.ItemExtras = view.decode_item_extras(mcnt, ie)
+    assert ex.desc_key == want_desc_key
+    assert ex.flags == 0u32
+    assert ex.consume_seconds == 0.0f32
+    assert ex.fuel_burn_ticks == 0u32
+    assert ex.continuous_use_ticks == 0u32
+    assert ex.compost_chance_bps == 0u16
+    assert ex.use_anim == content.USE_ANIM_NONE
+    assert ex.villager_food == 0u8
+    assert ex.tool_damage_per_block == 0u8
+    assert ex.weapon_damage_per_attack == 0u8
+    assert ex.use_remainder.is_empty()
+    assert ex.craft_remainder.is_empty()
+    assert ex.repair_id.is_empty()
+    assert ex.mineable_tag.is_empty()
+    assert ex.block_id.is_empty()
+    assert ex.dispense_behavior.is_empty()
+    assert ex.equip_asset.is_empty()
+    assert ex.equip_sound.is_empty()
+    assert ex.consume_effects.is_empty()
+    assert ex.stew_effects.is_empty()
+}
+
+priv fn mpb_t_assert_no_item_extras(mcnt: [u8], view: content.ContentPackView, ns: str, path: str) {
+    let .Some(idx) = content.find_index(mcnt, content.TBL_ITEM, content.id_hash(ns, path)) else {
+        assert false
+        return
+    }
+    assert view.item_extras(mcnt, idx) is .None
+}
+
+test "build_mekanism_lang_overlay_en_us is sorted, MLOC-valid, and non-shadowing" {
+    let clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let raw: [u8] = clot.view_of()
+    assert pack.lookup_asset(raw, "assets/mekanism/lang/en_us.json") is .None
+    assert pack.lookup_asset(raw, "assets/mekanismgenerators/lang/en_us.json") is .None
+    assert content.clot_localization(raw).len() == 0u64
+
+    let .Some(lang_raw) = pack.lookup_asset(raw, MEK_LANG_OVERLAY_PATH) else {
+        assert false
+        return
+    }
+    let generated: str = build_mekanism_lang_overlay_en_us()
+    assert std.bytes.eq(lang_raw, generated)
+    assert generated.ends_with("\n}\n")
+    assert !generated.contains("\r")
+
+    let overlay: Map<str, str> = mpb_t_parse_sorted_lang_map(lang_raw)
+    assert MEK_LANG_OVERLAY_KEY_COUNT == 46u32
+    assert overlay.len() == MEK_LANG_OVERLAY_KEY_COUNT.to_u64()
+
+    // `marrow fuse` compiles every entry cleanly via `text.parse_mc_lang_json`.
+    let mloc: Vec<u8> = text.parse_mc_lang_json(generated).finish()
+    assert text.verify_mloc(mloc.view_of())
+    assert text.locale_count(mloc.view_of()) == MEK_LANG_OVERLAY_KEY_COUNT
+
+    // Spot-check exact upstream display names, including `module_fortune_unit` -> "Ore Refinement Unit".
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.module_energy_unit", "Energy Unit")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.module_fortune_unit", "Ore Refinement Unit")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.module_soul_surfer_unit", "Soul Surfer Unit")
+    mpb_t_assert_lang_eq(overlay, "item.mekanismgenerators.module_geothermal_generator_unit", "Geothermal Generator Unit")
+    mpb_t_assert_lang_eq(overlay, "item.mekanismgenerators.module_solar_recharging_unit", "Solar Recharging Unit")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.enriched_obsidian", "Enriched Obsidian")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.plutonium_pellet", "Plutonium Pellet")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.polonium_pellet", "Polonium Pellet")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.antimatter_pellet", "Antimatter Pellet")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.upgrade_xp_containment", "XP Containment Upgrade")
+    mpb_t_assert_lang_eq(overlay, "key.category.mekanism.main", "Mekanism")
+
+    // JSON string escaping handles quotes, backslashes, and control bytes.
+    let esc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let raw_ctrl: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_ctrl.push_str("a\"b\\c\n\r\t")
+    raw_ctrl.push_byte(0x01u8)
+    raw_ctrl.push_byte(0x08u8)
+    raw_ctrl.push_byte(0x0Cu8)
+    raw_ctrl.push_byte(0x1Fu8)
+    let ctrl_s: str = std.text.from_utf8_lossy(raw_ctrl.view_of())
+    mpb_push_json_str(mut esc, ctrl_s)
+    assert std.bytes.eq(esc.view_of(), "\"a\\\"b\\\\c\\n\\r\\t\\u0001\\b\\f\\u001f\"")
+    let dec_c: std.json.Cursor = std.json.Cursor.new(esc.view_of())
+    let dec_s: str = try { dec_c.as_str()? } catch { std.json.Bad { .. } => "" }
+    assert dec_s == ctrl_s
+}
+
+test "all registered Mekanism defs, keybinds, and subtitles have translation keys" {
+    let lang_s: str = build_mekanism_lang_overlay_en_us()
+    let overlay: Map<str, str> = mpb_t_parse_sorted_lang_map(lang_s)
+    let shared: Set<str> = mpb_t_shared_upstream_en_us_keys()
+
+    // Strictly disjoint from every key shared by 10.7.19.85 (`0e5abdf7`) and `e5545c9c` (`26.4`).
+    let ov_keys: [str] = overlay.keys_view()
+    let oi: u64 = 0u64
+    while oi < ov_keys.len() {
+        assert !shared.contains(ov_keys[oi])
+        oi += 1u64
+    }
+
+    // The only 7 keys also in 10.7.19.85 (`0e5abdf7`) are the 7 machine upgrades removed in
+    // 26.4 `e5545c9c`, and every value must stay byte-identical to 10.7.19.85.
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.upgrade_anchor", "Anchor Upgrade")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.upgrade_chemical", "Chemical Upgrade")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.upgrade_energy", "Energy Upgrade")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.upgrade_filter", "Filter Upgrade")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.upgrade_muffling", "Muffling Upgrade")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.upgrade_speed", "Speed Upgrade")
+    mpb_t_assert_lang_eq(overlay, "item.mekanism.upgrade_stone_generator", "Stone Generator Upgrade")
+
+    // The only key also in `e5545c9c` is `key.category.mekanism.main` (absent from 10.7.19.85),
+    // and its value matches `e5545c9c` verbatim; `e5545c9c`-only merged item keys are excluded.
+    mpb_t_assert_lang_eq(overlay, "key.category.mekanism.main", "Mekanism")
+    assert !overlay.contains("item.mekanism.upgrade")
+    assert !overlay.contains("item.mekanism.module")
+    assert !overlay.contains("death.attack.mekanism.disassembling")
+
+    // 100% coverage against the shared upstream intersection implies 100% coverage against
+    // BOTH `mekanism-assets-0e5abdf7.zip` (10.7.19.85) and `mekanism/Mekanism@e5545c9c` (26.4).
+    let def_pack: Vec<u8> = build_mekanism_content_pack()
+    mpb_t_assert_pack_lang_coverage(def_pack.view_of(), shared, overlay)
+    let up_pack: Vec<u8> = build_mekanism_upstream_content_pack()
+    mpb_t_assert_pack_lang_coverage(up_pack.view_of(), shared, overlay)
+    let clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let clot_mcnt: [u8] = content.clot_content_defs(clot.view_of())
+    mpb_t_assert_pack_lang_coverage(clot_mcnt, shared, overlay)
+
+    // All 46 unique subtitle keys referenced across 51 subtitled entries in
+    // `assets/{mekanism,mekanismgenerators}/sounds.json` resolve in shared upstream `en_us.json`.
+    let subtitles: [str; 46] = [
+        "sound_event.mekanism.item.flamethrower.active",
+        "sound_event.mekanism.item.flamethrower.idle",
+        "sound_event.mekanism.item.geiger_elevated",
+        "sound_event.mekanism.item.geiger_fast",
+        "sound_event.mekanism.item.geiger_medium",
+        "sound_event.mekanism.item.geiger_slow",
+        "sound_event.mekanism.item.gravitational_modulation_unit",
+        "sound_event.mekanism.item.hydraulic",
+        "sound_event.mekanism.item.jetpack",
+        "sound_event.mekanism.item.scuba_mask",
+        "sound_event.mekanism.tile.machine.antiprotonic_nucleosynthesizer",
+        "sound_event.mekanism.tile.machine.chargepad",
+        "sound_event.mekanism.tile.machine.chemical_crystallizer",
+        "sound_event.mekanism.tile.machine.chemical_dissolution_chamber",
+        "sound_event.mekanism.tile.machine.chemical_infuser",
+        "sound_event.mekanism.tile.machine.chemical_injection_chamber",
+        "sound_event.mekanism.tile.machine.chemical_oxidizer",
+        "sound_event.mekanism.tile.machine.chemical_washer",
+        "sound_event.mekanism.tile.machine.combiner",
+        "sound_event.mekanism.tile.machine.compressor",
+        "sound_event.mekanism.tile.machine.crusher",
+        "sound_event.mekanism.tile.machine.electrolytic_separator",
+        "sound_event.mekanism.tile.machine.energized_smelter",
+        "sound_event.mekanism.tile.machine.enrichment_chamber",
+        "sound_event.mekanism.tile.machine.industrial_alarm",
+        "sound_event.mekanism.tile.machine.isotopic_centrifuge",
+        "sound_event.mekanism.tile.machine.laser",
+        "sound_event.mekanism.tile.machine.logistical_sorter",
+        "sound_event.mekanism.tile.machine.metallurgic_infuser",
+        "sound_event.mekanism.tile.machine.nutritional_liquifier",
+        "sound_event.mekanism.tile.machine.painting_machine",
+        "sound_event.mekanism.tile.machine.pigment_extractor",
+        "sound_event.mekanism.tile.machine.pigment_mixer",
+        "sound_event.mekanism.tile.machine.precision_sawmill",
+        "sound_event.mekanism.tile.machine.pressurized_reaction_chamber",
+        "sound_event.mekanism.tile.machine.purification_chamber",
+        "sound_event.mekanism.tile.machine.resistive_heater",
+        "sound_event.mekanism.tile.machine.rotary_condensentrator",
+        "sound_event.mekanism.tile.machine.sps",
+        "sound_event.mekanismgenerators.tile.generator.bio",
+        "sound_event.mekanismgenerators.tile.generator.gas",
+        "sound_event.mekanismgenerators.tile.generator.heat",
+        "sound_event.mekanismgenerators.tile.generator.solar",
+        "sound_event.mekanismgenerators.tile.generator.wind",
+        "sound_event.mekanismgenerators.tile.machine.fission_reactor",
+        "sound_event.mekanismgenerators.tile.machine.fusion_reactor",
+    ]
+    let si: u64 = 0u64
+    while si < 46u64 {
+        assert shared.contains(subtitles[si]) || overlay.contains(subtitles[si])
+        si += 1u64
+    }
+
+    // Repo-owned `data/mekanism/advancement/root.json` translation keys resolve.
+    assert shared.contains("advancements.mekanism.root.title")
+    assert shared.contains("advancements.mekanism.root.description")
+}
+
+test "module and legacy alias ItemExtras desc_key survive clot export and strict merge" {
+    let shared: Set<str> = mpb_t_shared_upstream_en_us_keys()
+    let base_modules: [str; 30] = [
+        "attack_amplification_unit", "blasting_unit", "charge_distribution_unit",
+        "color_modulation_unit", "dosimeter_unit", "electrolytic_breathing_unit",
+        "elytra_unit", "energy_unit", "excavation_escalation_unit",
+        "farming_unit", "fortune_unit", "frost_walker_unit",
+        "geiger_unit", "gravitational_modulating_unit", "gyroscopic_stabilization_unit",
+        "hydraulic_propulsion_unit", "hydrostatic_repulsor_unit", "inhalation_purification_unit",
+        "jetpack_unit", "laser_dissipation_unit", "locomotive_boosting_unit",
+        "magnetic_attraction_unit", "motorized_servo_unit", "nutritional_injection_unit",
+        "radiation_shielding_unit", "shearing_unit", "silk_touch_unit",
+        "teleportation_unit", "vein_mining_unit", "vision_enhancement_unit",
+    ]
+    let upgrades: [str; 7] = [
+        "upgrade_speed", "upgrade_energy", "upgrade_chemical", "upgrade_filter",
+        "upgrade_muffling", "upgrade_anchor", "upgrade_stone_generator",
+    ]
+
+    // Default (legacy) pack: 30 mekanism modules + 2 generator modules + 4 legacy aliases = 36 MITX.
+    let def_pack: Vec<u8> = build_mekanism_content_pack()
+    let dr: [u8] = def_pack.view_of()
+    let .Ok(dv) = content.ContentPackView.open(dr) else { assert false; return }
+    assert dv.item_extras_count() == 36u32
+    let mi: u64 = 0u64
+    while mi < 30u64 {
+        let dk: str = "module.mekanism.${base_modules[mi]}"
+        assert shared.contains(dk)
+        mpb_t_assert_item_desc_key_only(dr, dv, MEK_NS, "module_${base_modules[mi]}", dk)
+        mi += 1u64
+    }
+    mpb_t_assert_item_desc_key_only(dr, dv, MEKGEN_NS, "module_geothermal_generator_unit", "module.mekanismgenerators.geothermal_generator_unit")
+    mpb_t_assert_item_desc_key_only(dr, dv, MEKGEN_NS, "module_solar_recharging_unit", "module.mekanismgenerators.solar_recharging_unit")
+    mpb_t_assert_item_desc_key_only(dr, dv, MEK_NS, MEK_ITEM_PATH_ENRICHED_OBSIDIAN, "item.mekanism.enriched_refined_obsidian")
+    mpb_t_assert_item_desc_key_only(dr, dv, MEK_NS, MEK_ITEM_PATH_PLUTONIUM_PELLET, "item.mekanism.pellet_plutonium")
+    mpb_t_assert_item_desc_key_only(dr, dv, MEK_NS, MEK_ITEM_PATH_POLONIUM_PELLET, "item.mekanism.pellet_polonium")
+    mpb_t_assert_item_desc_key_only(dr, dv, MEK_NS, MEK_ITEM_PATH_ANTIMATTER_PELLET, "item.mekanism.pellet_antimatter")
+    // Upgrades keep default `item.mekanism.upgrade_*` keys (never short `upgrade.mekanism.*` GUI labels).
+    let ui: u64 = 0u64
+    while ui < 7u64 {
+        mpb_t_assert_no_item_extras(dr, dv, MEK_NS, upgrades[ui])
+        ui += 1u64
+    }
+    mpb_t_assert_no_item_extras(dr, dv, MEK_NS, "upgrade_xp_containment")
+    mpb_t_assert_no_item_extras(dr, dv, MEK_NS, "module_base")
+
+    // Upstream pack and exported `.clot` MCNT (after in-place state_bits sanitization):
+    // 31 mekanism modules + 2 generator modules = 33 MITX.
+    let clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let cr: [u8] = content.clot_content_defs(clot.view_of())
+    assert content.verify_digest(cr).is_ok()
+    let .Ok(cv) = content.ContentPackView.open(cr) else { assert false; return }
+    assert cv.item_extras_count() == 33u32
+    mi = 0u64
+    while mi < 30u64 {
+        mpb_t_assert_item_desc_key_only(cr, cv, MEK_NS, "module_${base_modules[mi]}", "module.mekanism.${base_modules[mi]}")
+        mi += 1u64
+    }
+    mpb_t_assert_item_desc_key_only(cr, cv, MEK_NS, "module_soul_surfer_unit", "module.mekanism.soul_surfer_unit")
+    mpb_t_assert_item_desc_key_only(cr, cv, MEKGEN_NS, "module_geothermal_generator_unit", "module.mekanismgenerators.geothermal_generator_unit")
+    mpb_t_assert_item_desc_key_only(cr, cv, MEKGEN_NS, "module_solar_recharging_unit", "module.mekanismgenerators.solar_recharging_unit")
+    ui = 0u64
+    while ui < 7u64 {
+        mpb_t_assert_no_item_extras(cr, cv, MEK_NS, upgrades[ui])
+        ui += 1u64
+    }
+    mpb_t_assert_no_item_extras(cr, cv, MEK_NS, MEK_ITEM_PATH_ENRICHED_REFINED_OBSIDIAN)
+    mpb_t_assert_no_item_extras(cr, cv, MEK_NS, MEK_ITEM_PATH_PELLET_ANTIMATTER)
+
+    // Strict multi-pack merge preserves and remaps every `MITX` `desc_key` entry.
+    let dummy: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let d_def: content.ItemDef = md_base_item(64u16, content.RARITY_COMMON, content.ITEM_PLAIN, 1u32)
+    content.ContentPackBuilder.add_item(mut dummy, "dummy", "probe_a", d_def)
+    content.ContentPackBuilder.add_item(mut dummy, "dummy", "probe_b", d_def)
+    let d_ex: content.ItemExtras = content.item_extras_empty()
+    d_ex.desc_key = "item.dummy.probe_override"
+    assert content.ContentPackBuilder.set_item_extras(mut dummy, "dummy", "probe_a", d_ex)
+    let dummy_pack: Vec<u8> = content.ContentPackBuilder.finish(move dummy)
+    let up_pack: Vec<u8> = build_mekanism_upstream_content_pack()
+    let packs: Vec<Vec<u8>> = [dummy_pack, up_pack]
+    let .Ok(merged) = content.merge_content_packs_strict(packs.view_of()) else {
+        assert false
+        return
+    }
+    let mr: [u8] = merged.view_of()
+    assert content.verify_digest(mr).is_ok()
+    let .Ok(mv) = content.ContentPackView.open(mr) else { assert false; return }
+    assert mv.item_extras_count() == 34u32
+    mpb_t_assert_item_desc_key_only(mr, mv, "dummy", "probe_a", "item.dummy.probe_override")
+    mpb_t_assert_no_item_extras(mr, mv, "dummy", "probe_b")
+    mpb_t_assert_item_desc_key_only(mr, mv, MEK_NS, "module_energy_unit", "module.mekanism.energy_unit")
+    mpb_t_assert_item_desc_key_only(mr, mv, MEK_NS, "module_fortune_unit", "module.mekanism.fortune_unit")
+    mpb_t_assert_item_desc_key_only(mr, mv, MEK_NS, "module_soul_surfer_unit", "module.mekanism.soul_surfer_unit")
+    mpb_t_assert_item_desc_key_only(mr, mv, MEKGEN_NS, "module_solar_recharging_unit", "module.mekanismgenerators.solar_recharging_unit")
+    mpb_t_assert_no_item_extras(mr, mv, MEK_NS, "upgrade_speed")
 }

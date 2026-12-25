@@ -102,6 +102,10 @@ pub const MEK_STATE_PROP_COUNT: u32 = 5u32
 /// Exact count of keybinds registered in `TBL_KEYBIND` matching upstream Mekanism 10.7.19.85.
 pub const MEK_KEYBIND_DEF_COUNT: u32 = 10u32
 
+/// Canonical Minecraft 26.4.1 keybind category key for all Mekanism `TBL_KEYBIND` entries
+/// (resolves to `KeyMapping.Category` `mekanism:main`, matching upstream `e5545c9c`).
+pub const MEK_KEYBIND_CATEGORY: str = "key.category.mekanism.main"
+
 /// Exact count of placeable blocks linked to `TBL_STATE_PROP` via the trailing `MBSP` table.
 pub const MEK_MBSP_LINKED_BLOCK_COUNT: u32 = 171u32
 
@@ -449,6 +453,25 @@ priv fn md_add_upgrade_item(
 ) {
     let id: content.ItemDef = md_base_item(max_stack, rarity, content.ITEM_UPGRADE, 0u32)
     md_add_custom_item(mut b, mut st, ns, path, id)
+}
+
+priv fn md_set_item_desc_key(mut b: content.ContentPackBuilder, ns: str, path: str, desc_key: str) {
+    let ex: content.ItemExtras = content.item_extras_empty()
+    ex.desc_key = desc_key.clone()
+    let _: bool = content.ContentPackBuilder.set_item_extras(mut b, ns, path, ex)
+}
+
+priv fn md_add_module_item(
+    mut b: content.ContentPackBuilder,
+    mut st: MdState,
+    ns: str,
+    path: str,
+    desc_key: str,
+    max_stack: u16,
+    rarity: u8
+) {
+    md_add_upgrade_item(mut b, mut st, ns, path, max_stack, rarity)
+    md_set_item_desc_key(mut b, ns, path, desc_key)
 }
 
 priv fn md_solid_block(hardness: f32, blast_res: f32, min_tier: u8, map_color: u32) -> content.BlockDef {
@@ -1324,6 +1347,13 @@ priv fn md_register_materials_and_ore_chain(mut b: content.ContentPackBuilder, m
     anti.flags = content.ITEM_GLINT | content.ITEM_FIREPROOF
     let anti_path: str = if include_legacy { MEK_ITEM_PATH_ANTIMATTER_PELLET } else { MEK_ITEM_PATH_PELLET_ANTIMATTER }
     md_add_custom_item(mut b, mut st, MEK_NS, anti_path, anti)
+    if include_legacy {
+        // Point legacy item aliases at their canonical upstream keys so non-English locales apply.
+        md_set_item_desc_key(mut b, MEK_NS, MEK_ITEM_PATH_ENRICHED_OBSIDIAN, "item.mekanism.enriched_refined_obsidian")
+        md_set_item_desc_key(mut b, MEK_NS, MEK_ITEM_PATH_PLUTONIUM_PELLET, "item.mekanism.pellet_plutonium")
+        md_set_item_desc_key(mut b, MEK_NS, MEK_ITEM_PATH_POLONIUM_PELLET, "item.mekanism.pellet_polonium")
+        md_set_item_desc_key(mut b, MEK_NS, MEK_ITEM_PATH_ANTIMATTER_PELLET, "item.mekanism.pellet_antimatter")
+    }
 }
 
 priv fn md_add_powered_item(
@@ -1363,6 +1393,10 @@ priv fn md_add_armor_item(
 
 priv fn md_register_upgrades_and_modules(mut b: content.ContentPackBuilder, mut st: MdState, include_legacy: bool) {
     // 7 upstream machine upgrades (Mekanism 10.7.19.85); upgrade_muffling max_stack is 1 upstream (4 in legacy compat pack).
+    // Leave `ItemExtras.desc_key` unset: upstream `upgrade.mekanism.<name>` is the short GUI label
+    // (for example "Speed", not "Speed Upgrade"), whereas 10.7.19.85 ships full localized
+    // `item.mekanism.upgrade_<name>` keys across all 80 locales and `assets/mekanism_marrow/lang/en_us.json`
+    // supplies the matching English names when importing 26.4 `e5545c9c` assets (which merged them into `item.mekanism.upgrade`).
     let s8: u16 = MAX_STACK_UPGRADE.to_u16()
     let s_muffle: u16 = if include_legacy { 4u16 } else { MAX_MUFFLING_UPGRADE.to_u16() }
     let s1: u16 = MAX_SINGLE_UPGRADE.to_u16()
@@ -1375,47 +1409,50 @@ priv fn md_register_upgrades_and_modules(mut b: content.ContentPackBuilder, mut 
     md_add_upgrade_item(mut b, mut st, MEK_NS, "upgrade_stone_generator", s1, content.RARITY_COMMON)
     if include_legacy {
         // Legacy phantom upgrade absent from upstream 10.7.19.85; kept for untouched defs_tests/recipes_pack_tests.
+        // Localized via `item.mekanism.upgrade_xp_containment` in `assets/mekanism_marrow/lang/en_us.json`.
         md_add_upgrade_item(mut b, mut st, MEK_NS, "upgrade_xp_containment", s1, content.RARITY_UNCOMMON)
     }
 
-    // 30 Mekanism MekaSuit / MekaTool modular gear units.
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_energy_unit", 8u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_color_modulation_unit", 1u16, content.RARITY_COMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_laser_dissipation_unit", 4u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_radiation_shielding_unit", 4u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_excavation_escalation_unit", 4u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_attack_amplification_unit", 4u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_farming_unit", 4u16, content.RARITY_COMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_shearing_unit", 1u16, content.RARITY_COMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_silk_touch_unit", 1u16, content.RARITY_RARE)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_fortune_unit", 3u16, content.RARITY_RARE)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_blasting_unit", 4u16, content.RARITY_RARE)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_vein_mining_unit", 4u16, content.RARITY_RARE)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_teleportation_unit", 1u16, content.RARITY_EPIC)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_electrolytic_breathing_unit", 4u16, content.RARITY_COMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_inhalation_purification_unit", 1u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_vision_enhancement_unit", 1u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_nutritional_injection_unit", 1u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_dosimeter_unit", 1u16, content.RARITY_COMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_geiger_unit", 1u16, content.RARITY_COMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_jetpack_unit", 1u16, content.RARITY_RARE)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_charge_distribution_unit", 1u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_gravitational_modulating_unit", 1u16, content.RARITY_EPIC)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_elytra_unit", 1u16, content.RARITY_EPIC)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_locomotive_boosting_unit", 4u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_gyroscopic_stabilization_unit", 1u16, content.RARITY_COMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_hydrostatic_repulsor_unit", 4u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_motorized_servo_unit", 4u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_hydraulic_propulsion_unit", 4u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_magnetic_attraction_unit", 4u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEK_NS, "module_frost_walker_unit", 2u16, content.RARITY_UNCOMMON)
+    // 30 Mekanism MekaSuit / MekaTool modular gear units (31 in the upstream pack with soul_surfer_unit).
+    // Upstream defines `module.<ns>.<name>` (full item name, translated across locales) instead of
+    // `item.<ns>.module_<name>`, so set `ItemExtras.desc_key` alongside the `mekanism_marrow` overlay.
+    md_add_module_item(mut b, mut st, MEK_NS, "module_energy_unit", "module.mekanism.energy_unit", 8u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_color_modulation_unit", "module.mekanism.color_modulation_unit", 1u16, content.RARITY_COMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_laser_dissipation_unit", "module.mekanism.laser_dissipation_unit", 4u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_radiation_shielding_unit", "module.mekanism.radiation_shielding_unit", 4u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_excavation_escalation_unit", "module.mekanism.excavation_escalation_unit", 4u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_attack_amplification_unit", "module.mekanism.attack_amplification_unit", 4u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_farming_unit", "module.mekanism.farming_unit", 4u16, content.RARITY_COMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_shearing_unit", "module.mekanism.shearing_unit", 1u16, content.RARITY_COMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_silk_touch_unit", "module.mekanism.silk_touch_unit", 1u16, content.RARITY_RARE)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_fortune_unit", "module.mekanism.fortune_unit", 3u16, content.RARITY_RARE)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_blasting_unit", "module.mekanism.blasting_unit", 4u16, content.RARITY_RARE)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_vein_mining_unit", "module.mekanism.vein_mining_unit", 4u16, content.RARITY_RARE)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_teleportation_unit", "module.mekanism.teleportation_unit", 1u16, content.RARITY_EPIC)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_electrolytic_breathing_unit", "module.mekanism.electrolytic_breathing_unit", 4u16, content.RARITY_COMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_inhalation_purification_unit", "module.mekanism.inhalation_purification_unit", 1u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_vision_enhancement_unit", "module.mekanism.vision_enhancement_unit", 1u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_nutritional_injection_unit", "module.mekanism.nutritional_injection_unit", 1u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_dosimeter_unit", "module.mekanism.dosimeter_unit", 1u16, content.RARITY_COMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_geiger_unit", "module.mekanism.geiger_unit", 1u16, content.RARITY_COMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_jetpack_unit", "module.mekanism.jetpack_unit", 1u16, content.RARITY_RARE)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_charge_distribution_unit", "module.mekanism.charge_distribution_unit", 1u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_gravitational_modulating_unit", "module.mekanism.gravitational_modulating_unit", 1u16, content.RARITY_EPIC)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_elytra_unit", "module.mekanism.elytra_unit", 1u16, content.RARITY_EPIC)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_locomotive_boosting_unit", "module.mekanism.locomotive_boosting_unit", 4u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_gyroscopic_stabilization_unit", "module.mekanism.gyroscopic_stabilization_unit", 1u16, content.RARITY_COMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_hydrostatic_repulsor_unit", "module.mekanism.hydrostatic_repulsor_unit", 4u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_motorized_servo_unit", "module.mekanism.motorized_servo_unit", 4u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_hydraulic_propulsion_unit", "module.mekanism.hydraulic_propulsion_unit", 4u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_magnetic_attraction_unit", "module.mekanism.magnetic_attraction_unit", 4u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEK_NS, "module_frost_walker_unit", "module.mekanism.frost_walker_unit", 2u16, content.RARITY_UNCOMMON)
     if !include_legacy {
-        md_add_upgrade_item(mut b, mut st, MEK_NS, "module_soul_surfer_unit", 3u16, content.RARITY_RARE)
+        md_add_module_item(mut b, mut st, MEK_NS, "module_soul_surfer_unit", "module.mekanism.soul_surfer_unit", 3u16, content.RARITY_RARE)
     }
 
     // 2 Mekanism Generators modular gear units.
-    md_add_upgrade_item(mut b, mut st, MEKGEN_NS, "module_geothermal_generator_unit", 8u16, content.RARITY_UNCOMMON)
-    md_add_upgrade_item(mut b, mut st, MEKGEN_NS, "module_solar_recharging_unit", 8u16, content.RARITY_RARE)
+    md_add_module_item(mut b, mut st, MEKGEN_NS, "module_geothermal_generator_unit", "module.mekanismgenerators.geothermal_generator_unit", 8u16, content.RARITY_UNCOMMON)
+    md_add_module_item(mut b, mut st, MEKGEN_NS, "module_solar_recharging_unit", "module.mekanismgenerators.solar_recharging_unit", 8u16, content.RARITY_RARE)
 }
 
 priv fn md_register_gear_and_tools(mut b: content.ContentPackBuilder, mut st: MdState, include_upstream_items: bool) {
@@ -1696,7 +1733,7 @@ priv fn md_add_keybind(
         mut b,
         MEK_NS,
         path,
-        "constants.mekanism.mod_name",
+        MEK_KEYBIND_CATEGORY,
         content.KeybindDef {
             id_hash: 0u64
             name_off: 0u32
