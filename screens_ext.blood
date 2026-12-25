@@ -509,37 +509,24 @@ pub fn mek_ext_apply_marrow_slot_action(
     let is_creative: bool = opts.is_creative
     let can_reach: bool = opts.can_reach
     let sid: i32 = slot_id.to_i32()
-    match act {
-        .None => storage.ClickResult {
-            status: .NoChange
-            changed: false
-            carried_changed: false
-            dirty_count: 0u32
-            dropped: storage.SlotStack.empty()
-            new_rev: sess.screen_rev
-        },
-        .PickupAll => storage.apply_click(mut sess, rev, sid, .PickupLeft, 0i32, is_creative, can_reach),
-        .PlaceAll => storage.apply_click(mut sess, rev, sid, .PickupLeft, 0i32, is_creative, can_reach),
-        .PickupHalf => storage.apply_click(mut sess, rev, sid, .PickupRight, 0i32, is_creative, can_reach),
-        .PlaceOne => storage.apply_click(mut sess, rev, sid, .PickupRight, 0i32, is_creative, can_reach),
-        .QuickMove => storage.apply_click(mut sess, rev, sid, .QuickMove, 0i32, is_creative, can_reach),
-        .HotbarSwap { bar_slot } => storage.apply_click(mut sess, rev, sid, .SwapHotbar, bar_slot.to_i32(), is_creative, can_reach),
-        .Drop { full_stack } => storage.apply_click(
-            mut sess,
-            rev,
-            sid,
-            if full_stack { .ThrowAll } else { .ThrowOne },
-            0i32,
-            is_creative,
-            can_reach,
-        ),
-        .Clone => storage.apply_click(mut sess, rev, sid, .CloneCreative, 0i32, is_creative, can_reach),
-        .PickupAllMatching => {
-            let eff: storage.SlotAction = mmh_resolve_pickup_all(sess, sid)
-            storage.apply_click(mut sess, rev, sid, eff, 0i32, is_creative, can_reach)
-        },
-        .QuickCraft { drag_mode, .. } => storage.apply_click(mut sess, rev, sid, .QuickCraft, drag_mode.to_i32(), is_creative, can_reach),
+    let mapped: Option<(storage.SlotAction, i32)> = match act {
+        .None => .None,
+        .PickupAll | .PlaceAll => .Some((.PickupLeft, 0i32)),
+        .PickupHalf | .PlaceOne => .Some((.PickupRight, 0i32)),
+        .QuickMove => .Some((.QuickMove, 0i32)),
+        .HotbarSwap { bar_slot } => .Some((.SwapHotbar, bar_slot.to_i32())),
+        .Drop { full_stack } => .Some((if full_stack { .ThrowAll } else { .ThrowOne }, 0i32)),
+        .Clone => .Some((.CloneCreative, 0i32)),
+        .PickupAllMatching => .Some((mmh_resolve_pickup_all(sess, sid), 0i32)),
+        .QuickCraft { drag_mode, .. } => .Some((.QuickCraft, drag_mode.to_i32())),
     }
+    let .Some((sa, param)) = mapped else {
+        return mmh_click_no_change(sess.screen_rev)
+    }
+    if can_reach && mmh_session_click_touches_invalid_meta(sess, sid, sa, param) {
+        return mmh_click_no_change(sess.screen_rev)
+    }
+    storage.apply_click(mut sess, rev, sid, sa, param, is_creative, can_reach)
 }
 
 priv fn mse_tank_gauge(

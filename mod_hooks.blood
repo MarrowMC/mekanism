@@ -632,10 +632,14 @@ pub struct MekUiState {
     priv stale_details_mask: u64,
     /// Last host-observed or host-committed item keys aligned with UI indices `0..36`.
     priv host_inv_keys: [u64; 36],
+    /// Last host-observed or host-committed item counts aligned with UI indices `0..36`.
+    priv host_inv_amounts: [i64; 36],
     /// Last host-observed or host-committed `meta_id` values aligned with UI indices `0..36`.
     priv host_inv_metas: [u32; 36],
     /// Last host-committed cursor item key for `stale_details_mask` bit `41`.
     priv host_carried_key: u64,
+    /// Last host-committed cursor item count for debit-before-credit flush ordering.
+    priv host_carried_amount: i64,
     /// Last host-committed cursor `meta_id` for `stale_details_mask` bit `41`.
     priv host_carried_meta: u32,
     /// Bitmask of `0..36` player inventory slots modified locally since the last host sync/write.
@@ -766,8 +770,10 @@ pub fn MekUiState.new() -> MekUiState {
         item_max_stacks: Map.new<u64, (u64, u32, i32)>(),
         stale_details_mask: 0u64,
         host_inv_keys: [0u64; 36],
+        host_inv_amounts: [0i64; 36],
         host_inv_metas: [0u32; 36],
         host_carried_key: 0u64,
+        host_carried_amount: 0i64,
         host_carried_meta: 0u32,
         player_inv_dirty_mask: 0u64,
         pending_carried_overflow: Vec.new<storage.SlotStack>(),
@@ -971,6 +977,7 @@ pub struct MekModState {
     /// Cached redstone output strength (`0..=15`) aligned with `qio_nodes` for `QioRedstoneAdapter`.
     pub qio_adapter_signals: Vec<u8>,
     priv canonical_item_hashes: Map<u32, u64>,
+    priv canonical_seeded_ids: Set<u32>,
     priv canonical_item_hashes_seeded: bool,
 }
 
@@ -1016,17 +1023,44 @@ priv fn mmh_is_raw_canonical_hash(resource_hash: u64, meta_id: u32) -> bool {
     id28 == 0u32
 }
 
-priv fn mmh_record_canonical_item_hash(mut map: Map<u32, u64>, raw_hash: u64) {
+priv fn mmh_try_record_canonical_item_hash(mut map: Map<u32, u64>, raw_hash: u64) -> bool {
     if raw_hash == 0u64 {
-        return
+        return false
     }
     let id28: u32 = content.canonical_fold_id28(raw_hash)
-    if map.lookup(id28) != .Some(raw_hash) {
-        map.insert(id28, raw_hash)
+    match map.lookup(id28) {
+        // First writer wins: never overwrite an occupied id28 with a distinct 64-bit hash,
+        // or stored 28-bit ResourceKeys would silently transmute on read or drop.
+        .Some(existing) => existing == raw_hash,
+        .None => {
+            map.insert(id28, raw_hash)
+            true
+        },
     }
 }
 
-priv fn mmh_record_canonical_mcnt(mut map: Map<u32, u64>, raw: [u8]) {
+priv fn mmh_record_canonical_item_hash(mut map: Map<u32, u64>, raw_hash: u64) {
+    let _: bool = mmh_try_record_canonical_item_hash(mut map, raw_hash)
+}
+
+priv fn mmh_record_seeded_canonical_item_hash(
+    mut map: Map<u32, u64>,
+    mut seeded: Set<u32>,
+    raw_hash: u64,
+) {
+    if raw_hash == 0u64 {
+        return
+    }
+    if mmh_try_record_canonical_item_hash(mut map, raw_hash) {
+        let _: bool = seeded.insert(content.canonical_fold_id28(raw_hash))
+    }
+}
+
+priv fn mmh_record_canonical_mcnt_seeded(
+    mut map: Map<u32, u64>,
+    mut seeded: Set<u32>,
+    raw: [u8],
+) {
     if raw.len() == 0u64 {
         return
     }
@@ -1034,7 +1068,7 @@ priv fn mmh_record_canonical_mcnt(mut map: Map<u32, u64>, raw: [u8]) {
     let i: u32 = 0u32
     while i < ic {
         if content.item_at(raw, i) is .Some(idef) {
-            mmh_record_canonical_item_hash(mut map, idef.id_hash)
+            mmh_record_seeded_canonical_item_hash(mut map, mut seeded, idef.id_hash)
         }
         i += 1u32
     }
@@ -1042,7 +1076,7 @@ priv fn mmh_record_canonical_mcnt(mut map: Map<u32, u64>, raw: [u8]) {
     let b: u32 = 0u32
     while b < bc {
         if content.block_at(raw, b) is .Some(bdef) {
-            mmh_record_canonical_item_hash(mut map, bdef.id_hash)
+            mmh_record_seeded_canonical_item_hash(mut map, mut seeded, bdef.id_hash)
         }
         b += 1u32
     }
@@ -1054,23 +1088,68 @@ priv fn mmh_seed_canonical_item_hashes(mut st: MekModState) {
     }
     st.canonical_item_hashes_seeded = true
     let pack_bytes: Vec<u8> = build_mekanism_content_pack()
-    mmh_record_canonical_mcnt(mut st.canonical_item_hashes, pack_bytes.view_of())
+    mmh_record_canonical_mcnt_seeded(mut st.canonical_item_hashes, mut st.canonical_seeded_ids, pack_bytes.view_of())
     let i: u64 = 0u64
     while i < MMH_CANONICAL_VANILLA_ITEMS.len() {
-        mmh_record_canonical_item_hash(
+        mmh_record_seeded_canonical_item_hash(
             mut st.canonical_item_hashes,
+            mut st.canonical_seeded_ids,
             content.id_hash(MC_NS, MMH_CANONICAL_VANILLA_ITEMS[i]),
         )
         i += 1u64
     }
 }
 
-priv fn mmh_state_record_canonical_item_hash(mut st: MekModState, raw_hash: u64) {
-    mmh_record_canonical_item_hash(mut st.canonical_item_hashes, raw_hash)
+priv fn mmh_state_can_fold_item(mut st: MekModState, item_hash: u64, meta_id: u32) -> bool {
+    if item_hash == 0u64 || !mmh_is_raw_canonical_hash(item_hash, meta_id) {
+        return true
+    }
+    mmh_seed_canonical_item_hashes(mut st)
+    let id28: u32 = content.canonical_fold_id28(item_hash)
+    match st.canonical_item_hashes.lookup(id28) {
+        .Some(existing) => existing == item_hash,
+        .None => {
+            let dyn_len: u64 = if st.canonical_item_hashes.len() >= st.canonical_seeded_ids.len() {
+                st.canonical_item_hashes.len() - st.canonical_seeded_ids.len()
+            } else {
+                0u64
+            }
+            dyn_len < MEK_SAVE_MAX_LIST_LEN.to_u64()
+        },
+    }
+}
+
+priv fn mmh_state_try_bind_item(mut st: MekModState, item_hash: u64, meta_id: u32) -> bool {
+    if item_hash == 0u64 || !mmh_is_raw_canonical_hash(item_hash, meta_id) {
+        return true
+    }
+    if !mmh_state_can_fold_item(mut st, item_hash, meta_id) {
+        return false
+    }
+    mmh_try_record_canonical_item_hash(mut st.canonical_item_hashes, item_hash)
+}
+
+priv fn mmh_copy_seeded_canonical_hashes(
+    src_map: Map<u32, u64>,
+    src_seeded: Set<u32>,
+    mut dst_map: Map<u32, u64>,
+    mut dst_seeded: Set<u32>,
+) {
+    let ids: [u32] = src_seeded.items_view()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id28: u32 = ids[i]
+        if src_map.lookup(id28) is .Some(raw_h) {
+            if mmh_try_record_canonical_item_hash(mut dst_map, raw_h) {
+                let _: bool = dst_seeded.insert(id28)
+            }
+        }
+        i += 1u64
+    }
 }
 
 priv fn mmh_state_record_canonical_mcnt(mut st: MekModState, raw: [u8]) {
-    mmh_record_canonical_mcnt(mut st.canonical_item_hashes, raw)
+    mmh_record_canonical_mcnt_seeded(mut st.canonical_item_hashes, mut st.canonical_seeded_ids, raw)
 }
 
 priv fn mmh_state_lookup_canonical_item_bits(st: MekModState, key: resource.ResourceKey) -> u64 {
@@ -1804,6 +1883,7 @@ pub fn MekModState.new() -> MekModState {
         miner_drop_keys: Vec.new<u64>(),
         qio_adapter_signals: Vec.new<u8>(),
         canonical_item_hashes: Map.new<u32, u64>(),
+        canonical_seeded_ids: Set.new<u32>(),
         canonical_item_hashes_seeded: false,
     }
 }
@@ -5350,6 +5430,7 @@ pub fn mek_on_world_load(mut st: MekModState, raw: [u8]) -> Result<MekSaveSummar
     let kept_has_clot: bool = st.recipe_index_has_clot
     let kept_pending_clot: Vec<u8> = std.mem.replace(mut st.pending_recipe_clot, Vec.new<u8>())
     let kept_canon: Map<u32, u64> = std.mem.replace(mut st.canonical_item_hashes, Map.new<u32, u64>())
+    let kept_seeded_ids: Set<u32> = std.mem.replace(mut st.canonical_seeded_ids, Set.new<u32>())
     let kept_canon_seeded: bool = st.canonical_item_hashes_seeded
     let from_mtlv: bool = schema_hash == save.world_save_schema_hash(MEK_NS)
     let res: Result<MekSaveSummary, str> = if from_mtlv {
@@ -5362,11 +5443,31 @@ pub fn mek_on_world_load(mut st: MekModState, raw: [u8]) -> Result<MekSaveSummar
     st.recipe_index = move kept_ridx
     st.recipe_index_has_clot = kept_has_clot
     st.pending_recipe_clot = move kept_pending_clot
-    st.canonical_item_hashes = move kept_canon
-    st.canonical_item_hashes_seeded = kept_canon_seeded
     let summary: MekSaveSummary = match res {
         .Ok { value } => move value,
-        .Err { error } => return .Err(error),
+        .Err { error } => {
+            st.canonical_item_hashes = move kept_canon
+            st.canonical_seeded_ids = move kept_seeded_ids
+            st.canonical_item_hashes_seeded = kept_canon_seeded
+            return .Err(error)
+        },
+    }
+    // Drop transient dynamic hashes from the previous world, keep static seeded/MCNT defs,
+    // and restore only the dynamic hashes persisted inside this world's MTLV save.
+    let loaded_dyn: Map<u32, u64> = std.mem.replace(mut st.canonical_item_hashes, Map.new<u32, u64>())
+    st.canonical_seeded_ids = Set.new<u32>()
+    mmh_copy_seeded_canonical_hashes(kept_canon, kept_seeded_ids, mut st.canonical_item_hashes, mut st.canonical_seeded_ids)
+    st.canonical_item_hashes_seeded = kept_canon_seeded
+    if loaded_dyn.len() > 0u64 {
+        mmh_seed_canonical_item_hashes(mut st)
+        let dkeys: [u32] = loaded_dyn.keys_view()
+        let di: u64 = 0u64
+        while di < dkeys.len() {
+            if loaded_dyn.lookup(dkeys[di]) is .Some(raw_h) {
+                let _: bool = mmh_try_record_canonical_item_hash(mut st.canonical_item_hashes, raw_h)
+            }
+            di += 1u64
+        }
     }
     mmh_ensure_recipes(mut st)
     mek_rebuild_mb_pool_and_roots(mut st)
@@ -7409,8 +7510,35 @@ priv fn mmh_record_slot_res_stack(mut canon: Map<u32, u64>, ss: storage.SlotStac
     resource.stack_new(mhk_port_to_res_key(ss.item_hash, ss.meta_id), ss.count.to_i64())
 }
 
+priv fn mmh_slot_has_invalid_meta(ss: storage.SlotStack) -> bool {
+    !storage.SlotStack.is_empty(ss) && ss.meta_id == MMH_META_ID_INVALID
+}
+
+priv fn mmh_player_slot_is_invalid_meta(ui_st: MekUiState, ui_idx: u64) -> bool {
+    if ui_idx >= 36u64 {
+        return false
+    }
+    (ui_st.player_inv_keys[ui_idx] != 0u64
+        && ui_st.player_inv_amounts[ui_idx] > 0i64
+        && ui_st.player_inv_metas[ui_idx] == MMH_META_ID_INVALID)
+        || (ui_st.host_inv_keys[ui_idx] != 0u64
+            && ui_st.host_inv_metas[ui_idx] == MMH_META_ID_INVALID)
+}
+
+priv fn mmh_player_inv_slot_stack(ui_st: MekUiState, ui_idx: u64) -> storage.SlotStack {
+    if ui_idx >= 36u64 || ui_st.player_inv_keys[ui_idx] == 0u64 || ui_st.player_inv_amounts[ui_idx] <= 0i64 {
+        return storage.SlotStack.empty()
+    }
+    let amt: i64 = ui_st.player_inv_amounts[ui_idx]
+    let cnt: i32 = if amt > std.i32.MAX.to_i64() { std.i32.MAX } else { amt.to_i32() }
+    let ms_raw: i32 = ui_st.player_inv_max_stacks[ui_idx]
+    let max_s: i32 = if ms_raw > 0i32 { ms_raw } else if cnt > 64i32 { cnt } else { 64i32 }
+    storage.SlotStack.new(ui_st.player_inv_keys[ui_idx], cnt, max_s, ui_st.player_inv_metas[ui_idx])
+}
+
 priv fn mmh_return_stack_to_player_inv(mut st: MekModState, stack: storage.SlotStack) {
-    if storage.SlotStack.is_empty(stack) {
+    // The host permanently rejects writing or dropping META_ID_INVALID stacks.
+    if storage.SlotStack.is_empty(stack) || stack.meta_id == MMH_META_ID_INVALID {
         return
     }
     let max_s: i64 = if stack.max_stack > 0i32 { stack.max_stack.to_i64() } else { 64i64 }
@@ -7422,33 +7550,34 @@ priv fn mmh_return_stack_to_player_inv(mut st: MekModState, stack: storage.SlotS
     let max_i32: i32 = if max_s > std.i32.MAX.to_i64() { std.i32.MAX } else { max_s.to_i32() }
     let rem: i64 = stack.count.to_i64()
     let i: u64 = 0u64
-    if stack.meta_id != MMH_META_ID_INVALID {
-        while i < 36u64 && rem > 0i64 {
-            if st.ui.player_inv_keys[i] == stack.item_hash
-                && st.ui.player_inv_metas[i] == stack.meta_id
-                && st.ui.player_inv_amounts[i] > 0i64
-            {
-                let slot_max: i64 = if st.ui.player_inv_max_stacks[i] > 0i32 {
-                    st.ui.player_inv_max_stacks[i].to_i64()
-                } else {
-                    64i64
-                }
-                let eff_max: i64 = if max_s < slot_max { max_s } else { slot_max }
-                if st.ui.player_inv_amounts[i] < eff_max {
-                    let space: i64 = eff_max - st.ui.player_inv_amounts[i]
-                    let add: i64 = if rem < space { rem } else { space }
-                    st.ui.player_inv_amounts[i] = st.ui.player_inv_amounts[i] + add
-                    st.ui.player_inv_max_stacks[i] = if eff_max > std.i32.MAX.to_i64() { std.i32.MAX } else { eff_max.to_i32() }
-                    st.ui.player_inv_dirty_mask = st.ui.player_inv_dirty_mask | (1u64 << i)
-                    rem -= add
-                }
+    while i < 36u64 && rem > 0i64 {
+        if !mmh_player_slot_is_invalid_meta(st.ui, i)
+            && st.ui.player_inv_keys[i] == stack.item_hash
+            && st.ui.player_inv_metas[i] == stack.meta_id
+            && st.ui.player_inv_amounts[i] > 0i64
+        {
+            let slot_max: i64 = if st.ui.player_inv_max_stacks[i] > 0i32 {
+                st.ui.player_inv_max_stacks[i].to_i64()
+            } else {
+                64i64
             }
-            i += 1u64
+            let eff_max: i64 = if max_s < slot_max { max_s } else { slot_max }
+            if st.ui.player_inv_amounts[i] < eff_max {
+                let space: i64 = eff_max - st.ui.player_inv_amounts[i]
+                let add: i64 = if rem < space { rem } else { space }
+                st.ui.player_inv_amounts[i] = st.ui.player_inv_amounts[i] + add
+                st.ui.player_inv_max_stacks[i] = if eff_max > std.i32.MAX.to_i64() { std.i32.MAX } else { eff_max.to_i32() }
+                st.ui.player_inv_dirty_mask = st.ui.player_inv_dirty_mask | (1u64 << i)
+                rem -= add
+            }
         }
+        i += 1u64
     }
     i = 0u64
     while i < 36u64 && rem > 0i64 {
-        if st.ui.player_inv_keys[i] == 0u64 || st.ui.player_inv_amounts[i] <= 0i64 {
+        if !mmh_player_slot_is_invalid_meta(st.ui, i)
+            && (st.ui.player_inv_keys[i] == 0u64 || st.ui.player_inv_amounts[i] <= 0i64)
+        {
             let add: i64 = if rem < max_s { rem } else { max_s }
             st.ui.player_inv_keys[i] = stack.item_hash
             st.ui.player_inv_amounts[i] = add
@@ -7691,6 +7820,7 @@ priv fn mmh_pull_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
 }
 
 priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
+    mmh_seed_canonical_item_hashes(mut st)
     match scr {
         .Core(sid) => {
             if sid == .Factory {
@@ -7824,6 +7954,14 @@ priv fn mmh_push_active_player_inv_back(mut st: MekModState, base: u16) {
         } else {
             (ss.item_hash, ss.count.to_i64(), ss.meta_id, ss.max_stack)
         }
+        let next_invalid: bool = nk != 0u64 && na > 0i64 && nm == MMH_META_ID_INVALID
+        if mmh_player_slot_is_invalid_meta(st.ui, i) || next_invalid {
+            // Never mark a META_ID_INVALID slot dirty; restore the session slot to the mirrored copy.
+            let prev_ss: storage.SlotStack = mmh_player_inv_slot_stack(st.ui, i)
+            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, base + i.to_u16(), prev_ss)
+            i += 1u64
+            continue
+        }
         if st.ui.player_inv_keys[i] != nk
             || st.ui.player_inv_amounts[i] != na
             || st.ui.player_inv_metas[i] != nm
@@ -7910,8 +8048,224 @@ priv fn mmh_ensure_local_session(mut st: MekModState, scr: MekScreenRef) {
     mmh_build_local_session_and_sync(mut st, scr, st.ui.active_player_id, sid, 0i32, 0i32, 0i32, 0i32)
 }
 
+priv fn mmh_click_no_change(rev: u32) -> storage.ClickResult {
+    storage.ClickResult {
+        status: .NoChange,
+        changed: false,
+        carried_changed: false,
+        dirty_count: 0u32,
+        dropped: storage.SlotStack.empty(),
+        new_rev: rev,
+    }
+}
+
+priv fn mmh_find_swap_target(sess: storage.ContainerSession, param: i32) -> i32 {
+    let count: u64 = if sess.slots.len() < sess.defs.len() { sess.slots.len() } else { sess.defs.len() }
+    if param >= 0i32 && param <= 8i32 {
+        let seen: i32 = 0i32
+        let i: u64 = 0u64
+        while i < count {
+            if sess.defs[i].kind == .PlayerHotbar {
+                if seen == param {
+                    return i.to_i32()
+                }
+                seen += 1i32
+            }
+            i += 1u64
+        }
+        return -1i32
+    }
+    if param == storage.CONTAINER_SWAP_OFFHAND_PARAM {
+        let i: u64 = 0u64
+        while i < count {
+            if sess.defs[i].kind == .PlayerOffhand {
+                return i.to_i32()
+            }
+            i += 1u64
+        }
+    }
+    -1i32
+}
+
+priv fn mmh_session_click_touches_invalid_meta(
+    sess: storage.ContainerSession,
+    slot_id: i32,
+    action: storage.SlotAction,
+    param: i32,
+) -> bool {
+    if mmh_slot_has_invalid_meta(sess.carried) {
+        return true
+    }
+    if slot_id >= 0i32 && slot_id.to_u64() < sess.slots.len() {
+        if mmh_slot_has_invalid_meta(sess.slots[slot_id.to_u64()]) {
+            return true
+        }
+    }
+    if action == .SwapHotbar {
+        let hb: i32 = mmh_find_swap_target(sess, param)
+        if hb >= 0i32 && hb.to_u64() < sess.slots.len() {
+            if mmh_slot_has_invalid_meta(sess.slots[hb.to_u64()]) {
+                return true
+            }
+        }
+    }
+    if action == .QuickCraft && slot_id < 0i32 && sess.drag_state.active {
+        let i: u64 = 0u64
+        while i < sess.drag_state.slots.len() {
+            let su: u64 = sess.drag_state.slots[i].to_u64()
+            if su < sess.slots.len() && mmh_slot_has_invalid_meta(sess.slots[su]) {
+                return true
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn mmh_ui_slot_idx_is_invalid_meta(ui_st: MekUiState, base_opt: Option<u16>, slot_idx: u64) -> bool {
+    if slot_idx < ui_st.active_session.slots.len()
+        && mmh_slot_has_invalid_meta(ui_st.active_session.slots[slot_idx])
+    {
+        return true
+    }
+    if base_opt is .Some(base) {
+        let bu: u64 = base.to_u64()
+        if slot_idx >= bu && slot_idx - bu < 36u64 {
+            return mmh_player_slot_is_invalid_meta(ui_st, slot_idx - bu)
+        }
+    }
+    false
+}
+
+priv fn mmh_ui_click_touches_invalid_meta(
+    ui_st: MekUiState,
+    slot_id: i32,
+    action: storage.SlotAction,
+    param: i32,
+) -> bool {
+    if ui_st.host_carried_key != 0u64 && ui_st.host_carried_meta == MMH_META_ID_INVALID {
+        return true
+    }
+    if mmh_session_click_touches_invalid_meta(ui_st.active_session, slot_id, action, param) {
+        return true
+    }
+    let base_opt: Option<u16> = mmh_screen_player_inv_base(ui_st)
+    if slot_id >= 0i32 && mmh_ui_slot_idx_is_invalid_meta(ui_st, base_opt, slot_id.to_u64()) {
+        return true
+    }
+    if action == .SwapHotbar {
+        let hb: i32 = mmh_find_swap_target(ui_st.active_session, param)
+        if hb >= 0i32 && mmh_ui_slot_idx_is_invalid_meta(ui_st, base_opt, hb.to_u64()) {
+            return true
+        }
+    }
+    if action == .QuickCraft && slot_id < 0i32 && ui_st.active_session.drag_state.active {
+        let i: u64 = 0u64
+        while i < ui_st.active_session.drag_state.slots.len() {
+            let su: u64 = ui_st.active_session.drag_state.slots[i].to_u64()
+            if mmh_ui_slot_idx_is_invalid_meta(ui_st, base_opt, su) {
+                return true
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn mmh_is_session_slot_folded_backed(st: MekModState, scr: MekScreenRef, slot_id: u16) -> bool {
+    match scr {
+        .Core(sid) => {
+            if sid == .Factory {
+                let lanes: u16 = st.ui.active_session_lanes.to_u16()
+                slot_id <= lanes * 2u16
+            } else if sid == .EnergyCube {
+                let sem: MekSemanticSlots = mek_screen_semantic_slots(.EnergyCube)
+                sem.input == .Some(slot_id) || sem.output == .Some(slot_id)
+            } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
+                let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
+                sem.input == .Some(slot_id)
+                    || sem.extra == .Some(slot_id)
+                    || sem.output == .Some(slot_id)
+                    || sem.output2 == .Some(slot_id)
+                    || sem.power == .Some(slot_id)
+            } else {
+                false
+            }
+        },
+        .Ext(ek) => match ek {
+            .FormulaicAssemblicator => {
+                (slot_id >= MSE_ASM_SLOT_STOCK_START && slot_id < MSE_ASM_SLOT_STOCK_START + 18u16)
+                    || (slot_id >= MSE_ASM_SLOT_OUT_START && slot_id < MSE_ASM_SLOT_OUT_START + 6u16)
+            },
+            .Robit => slot_id >= MSE_ROBIT_SLOT_INV_START && slot_id < MSE_ROBIT_SLOT_INV_START + 27u16,
+            _ => false,
+        },
+    }
+}
+
+priv fn mmh_can_fold_stack_into_session(
+    mut st: MekModState,
+    scr: MekScreenRef,
+    ss: storage.SlotStack,
+) -> bool {
+    if storage.SlotStack.is_empty(ss) || !mmh_is_raw_canonical_hash(ss.item_hash, ss.meta_id) {
+        return true
+    }
+    if !mmh_state_can_fold_item(mut st, ss.item_hash, ss.meta_id) {
+        return false
+    }
+    let id28: u32 = content.canonical_fold_id28(ss.item_hash)
+    let n: u64 = st.ui.active_session.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if mmh_is_session_slot_folded_backed(st, scr, i.to_u16()) {
+            let cur: storage.SlotStack = st.ui.active_session.slots[i]
+            if !storage.SlotStack.is_empty(cur)
+                && cur.item_hash != ss.item_hash
+                && mmh_is_raw_canonical_hash(cur.item_hash, cur.meta_id)
+                && content.canonical_fold_id28(cur.item_hash) == id28
+            {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mmh_click_has_unfoldable_candidate(
+    mut st: MekModState,
+    scr: MekScreenRef,
+    slot_id: i32,
+    action: storage.SlotAction,
+    param: i32,
+) -> bool {
+    let carried: storage.SlotStack = st.ui.active_session.carried
+    if !mmh_can_fold_stack_into_session(mut st, scr, carried) {
+        return true
+    }
+    if slot_id >= 0i32 && slot_id.to_u64() < st.ui.active_session.slots.len() {
+        let src: storage.SlotStack = st.ui.active_session.slots[slot_id.to_u64()]
+        if !mmh_can_fold_stack_into_session(mut st, scr, src) {
+            return true
+        }
+    }
+    if action == .SwapHotbar {
+        let hb: i32 = mmh_find_swap_target(st.ui.active_session, param)
+        if hb >= 0i32 && hb.to_u64() < st.ui.active_session.slots.len() {
+            let hs: storage.SlotStack = st.ui.active_session.slots[hb.to_u64()]
+            if !mmh_can_fold_stack_into_session(mut st, scr, hs) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Applies an authoritative `storage.SlotAction` click against `st.ui.active_session`,
-/// enforcing `st.ui.can_reach` and mirroring changed player-inventory slots back into `st.ui`.
+/// enforcing `st.ui.can_reach`, refusing `META_ID_INVALID` interactions and colliding `id28`
+/// insertions into 28-bit-backed machine slots, and mirroring changed player-inventory slots
+/// back into `st.ui`.
 pub fn mek_apply_active_slot_click(
     mut st: MekModState,
     slot_id: i32,
@@ -7925,6 +8279,52 @@ pub fn mek_apply_active_slot_click(
         mmh_ensure_local_session(mut st, scr)
     }
     let rev: u32 = st.ui.active_session.screen_rev
+    if st.ui.can_reach && mmh_ui_click_touches_invalid_meta(st.ui, slot_id, action, param) {
+        if action == .QuickCraft
+            && (mmh_slot_has_invalid_meta(st.ui.active_session.carried) || slot_id < 0i32)
+        {
+            storage.DragState.clear(mut st.ui.active_session.drag_state)
+        } else if action != .QuickCraft && st.ui.active_session.drag_state.active {
+            storage.DragState.clear(mut st.ui.active_session.drag_state)
+        }
+        let nc: storage.ClickResult = mmh_click_no_change(rev)
+        st.ui.last_slot_click = .Some(nc)
+        return .Some(nc)
+    }
+    let guard_fold: bool = st.ui.can_reach
+        && mmh_screen_has_backing(st, scr)
+        && mmh_click_has_unfoldable_candidate(mut st, scr, slot_id, action, param)
+    if guard_fold
+        && action == .QuickCraft
+        && slot_id >= 0i32
+        && slot_id.to_u64() < st.ui.active_session.slots.len()
+        && mmh_is_session_slot_folded_backed(st, scr, slot_id.to_u16())
+    {
+        let nc: storage.ClickResult = mmh_click_no_change(rev)
+        st.ui.last_slot_click = .Some(nc)
+        return .Some(nc)
+    }
+    let prev_slots: Vec<storage.SlotStack> = Vec.new<storage.SlotStack>()
+    let prev_dirty: Vec<u16> = Vec.new<u16>()
+    let prev_dropped: Vec<storage.SlotStack> = Vec.new<storage.SlotStack>()
+    let prev_carried: storage.SlotStack = st.ui.active_session.carried
+    if guard_fold {
+        let si: u64 = 0u64
+        while si < st.ui.active_session.slots.len() {
+            prev_slots.push(st.ui.active_session.slots[si])
+            si += 1u64
+        }
+        let di: u64 = 0u64
+        while di < st.ui.active_session.dirty_slots.len() {
+            prev_dirty.push(st.ui.active_session.dirty_slots[di])
+            di += 1u64
+        }
+        let ri: u64 = 0u64
+        while ri < st.ui.active_session.dropped_items.len() {
+            prev_dropped.push(st.ui.active_session.dropped_items[ri])
+            ri += 1u64
+        }
+    }
     let cr: storage.ClickResult = storage.apply_click(
         mut st.ui.active_session,
         rev,
@@ -7934,6 +8334,39 @@ pub fn mek_apply_active_slot_click(
         st.ui.is_creative,
         st.ui.can_reach,
     )
+    if guard_fold && cr.changed {
+        let collided: bool = false
+        let si: u64 = 0u64
+        while si < st.ui.active_session.slots.len() {
+            if mmh_is_session_slot_folded_backed(st, scr, si.to_u16()) {
+                let after_ss: storage.SlotStack = st.ui.active_session.slots[si]
+                let before_ss: storage.SlotStack = if si < prev_slots.len() {
+                    prev_slots[si]
+                } else {
+                    storage.SlotStack.empty()
+                }
+                if after_ss != before_ss
+                    && !storage.SlotStack.is_empty(after_ss)
+                    && !mmh_can_fold_stack_into_session(mut st, scr, after_ss)
+                {
+                    collided = true
+                    break
+                }
+            }
+            si += 1u64
+        }
+        if collided {
+            st.ui.active_session.slots = move prev_slots
+            st.ui.active_session.dirty_slots = move prev_dirty
+            st.ui.active_session.dropped_items = move prev_dropped
+            st.ui.active_session.carried = prev_carried
+            st.ui.active_session.screen_rev = rev
+            storage.DragState.clear(mut st.ui.active_session.drag_state)
+            let nc: storage.ClickResult = mmh_click_no_change(rev)
+            st.ui.last_slot_click = .Some(nc)
+            return .Some(nc)
+        }
+    }
     mmh_record_slot_click(mut st, scr, .Some(cr))
     .Some(cr)
 }
