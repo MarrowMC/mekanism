@@ -299,7 +299,7 @@ priv fn mrlt_submit_zero_alloc_probe(
     mut cache: MekRenderCache,
     st: MekModState,
     t_sec: f32,
-) -> MekRenderStats needs { marrow.Gpu } {
+) -> MekRenderStats needs { marrow.Gpu, marrow.Assets } {
     mek_submit_world_render(mut cache, st, t_sec, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
 }
 

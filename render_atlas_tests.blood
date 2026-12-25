@@ -1,0 +1,667 @@
+namespace mekanism
+
+// Unit and `marrow.SimHost` tests for `render_atlas.blood` and textured `render_live.blood` meshes.
+
+priv fn mrat_put_px(mut px: [u8], w: u32, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    let o: u64 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    px[o] = r
+    px[o + 1u64] = g
+    px[o + 2u64] = b
+    px[o + 3u64] = a
+}
+
+priv fn mrat_get_px(px: [u8], w: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let o: u64 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    (px[o], px[o + 1u64], px[o + 2u64], px[o + 3u64])
+}
+
+priv fn mrat_make_pattern_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    let px: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let r: u8 = ((seed * 37u32 + x * 13u32 + y * 5u32) & 0xFFu32).to_u8()
+            let g: u8 = ((seed * 73u32 + x * 7u32 + y * 19u32) & 0xFFu32).to_u8()
+            let b: u8 = ((seed * 109u32 + x * 23u32 + y * 11u32) & 0xFFu32).to_u8()
+            mrat_put_px(mut px.view_of_mut(), w, x, y, r, g, b, 255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    image.encode_png_rgba8(w, h, px.view_of(), false)
+}
+
+priv fn mrat_insert_asset(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, path: str, move data: Vec<u8>) {
+    let h: u64 = std.hash.xxh64(path, 0u64)
+    let _ = std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let copy: Vec<u8> = data.clone()
+        st.assets.insert(h, move copy)
+    })
+}
+
+priv fn mrat_tier_corner_rgb(t: u32) -> (u8, u8, u8) {
+    match t {
+        0u32 => (0x27u8, 0xFFu8, 0xA1u8),
+        1u32 => (0xE8u8, 0x64u8, 0x4Du8),
+        2u32 => (0x2Au8, 0xDBu8, 0xE1u8),
+        3u32 => (0xABu8, 0x5Au8, 0xAFu8),
+        _ => (0x7Cu8, 0x7Cu8, 0x7Cu8),
+    }
+}
+
+priv fn mrat_seed_all_62_pngs(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    // 0: energy_cube.png (16x16, steel corner border at [10..13, 0..3] with transparent center (11,1)).
+    let ec: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let x: u32 = 0u32
+        while x < 16u32 {
+            let v: u8 = (0x28u32 + ((x * 5u32 + y * 3u32) & 0x1Fu32)).to_u8()
+            if (x < 10u32 && y < 6u32) || (x < 12u32 && y >= 6u32) {
+                mrat_put_px(mut ec.view_of_mut(), 16u32, x, y, v, v, v, 255u8)
+            } else if x >= 10u32 && x < 13u32 && y < 3u32 && !(x == 11u32 && y == 1u32) {
+                mrat_put_px(mut ec.view_of_mut(), 16u32, x, y, 0x46u8, 0x48u8, 0x4Au8, 255u8)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    mrat_insert_asset(s, mek_render_atlas_source_path(0u32), image.encode_png_rgba8(16u32, 16u32, ec.view_of(), false))
+
+    // 1..5: energy_cube_<tier>_corner.png (16x16 transparent except (1,1), (4,1), (1,4)).
+    let t: u32 = 0u32
+    while t < 5u32 {
+        let ov: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+        let (cr, cg, cb) = mrat_tier_corner_rgb(t)
+        mrat_put_px(mut ov.view_of_mut(), 16u32, 1u32, 1u32, cr, cg, cb, 255u8)
+        mrat_put_px(mut ov.view_of_mut(), 16u32, 4u32, 1u32, cr, cg, cb, 255u8)
+        mrat_put_px(mut ov.view_of_mut(), 16u32, 1u32, 4u32, cr, cg, cb, 255u8)
+        mrat_insert_asset(s, mek_render_atlas_source_path(1u32 + t), image.encode_png_rgba8(16u32, 16u32, ov.view_of(), false))
+        t += 1u32
+    }
+
+    // 6: energy_core.png (32x32 grayscale with semi-transparent fill and opaque circuit pixels).
+    let core: Vec<u8> = Vec.filled<u8>(32u64 * 32u64 * 4u64, 0u8)
+    let cy: u32 = 0u32
+    while cy < 32u32 {
+        let cx: u32 = 0u32
+        while cx < 32u32 {
+            if ((cx + cy) & 3u32) == 0u32 {
+                mrat_put_px(mut core.view_of_mut(), 32u32, cx, cy, 0xA4u8, 0xA3u8, 0xA3u8, 0xFFu8)
+            } else {
+                mrat_put_px(mut core.view_of_mut(), 32u32, cx, cy, 0xF0u8, 0xEFu8, 0xEFu8, 0x33u8)
+            }
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+    mrat_insert_asset(s, mek_render_atlas_source_path(6u32), image.encode_png_rgba8(32u32, 32u32, core.view_of(), false))
+
+    // 7: ports.png (16x16, [0..8, 0..8] has transparent 1px ring at x/y in {1,6}).
+    let ports: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    let py: u32 = 0u32
+    while py < 16u32 {
+        let px_i: u32 = 0u32
+        while px_i < 16u32 {
+            if px_i < 8u32 && py < 8u32 {
+                let ring: bool = (px_i == 1u32 || px_i == 6u32 || py == 1u32 || py == 6u32)
+                    && px_i >= 1u32 && px_i <= 6u32 && py >= 1u32 && py <= 6u32
+                if !ring {
+                    let v: u8 = if px_i >= 2u32 && px_i <= 5u32 && py >= 2u32 && py <= 5u32 { 0x22u8 } else { 0x38u8 }
+                    mrat_put_px(mut ports.view_of_mut(), 16u32, px_i, py, v, v, v, 255u8)
+                }
+            } else if px_i >= 8u32 && py < 8u32 {
+                mrat_put_px(mut ports.view_of_mut(), 16u32, px_i, py, 0x34u8, 0x34u8, 0x34u8, 255u8)
+            } else if px_i < 8u32 && py >= 8u32 {
+                mrat_put_px(mut ports.view_of_mut(), 16u32, px_i, py, 0x26u8, 0x26u8, 0x26u8, 255u8)
+            }
+            px_i += 1u32
+        }
+        py += 1u32
+    }
+    mrat_insert_asset(s, mek_render_atlas_source_path(7u32), image.encode_png_rgba8(16u32, 16u32, ports.view_of(), false))
+
+    // 8: ports_led.png (16x16, cyan ring in [0..8, 8..16], green ring in [8..16, 8..16]).
+    let pled: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    let ly: u32 = 1u32
+    while ly <= 6u32 {
+        let lx: u32 = 1u32
+        while lx <= 6u32 {
+            if lx == 1u32 || lx == 6u32 || ly == 1u32 || ly == 6u32 {
+                mrat_put_px(mut pled.view_of_mut(), 16u32, lx, 8u32 + ly, 0x64u8, 0xD1u8, 0xC7u8, 255u8)
+                mrat_put_px(mut pled.view_of_mut(), 16u32, 8u32 + lx, 8u32 + ly, 0x64u8, 0xD1u8, 0x7Du8, 255u8)
+            }
+            lx += 1u32
+        }
+        ly += 1u32
+    }
+    mrat_insert_asset(s, mek_render_atlas_source_path(8u32), image.encode_png_rgba8(16u32, 16u32, pled.view_of(), false))
+
+    // 9: leds.png (16x16)
+    mrat_insert_asset(s, mek_render_atlas_source_path(9u32), mrat_make_pattern_png(16u32, 16u32, 9u32))
+    // 10: wind_generator.png (128x128, also exercises >8 KiB scratch growth on uncompressed PNG).
+    mrat_insert_asset(s, mek_render_atlas_source_path(10u32), mrat_make_pattern_png(128u32, 128u32, 10u32))
+    // 11: solar_generator.png (32x32, with one A=254 pixel matching upstream).
+    let sg: Vec<u8> = Vec.filled<u8>(32u64 * 32u64 * 4u64, 255u8)
+    let sy: u32 = 0u32
+    while sy < 32u32 {
+        let sx: u32 = 0u32
+        while sx < 32u32 {
+            let a: u8 = if sx == 4u32 && sy == 3u32 { 254u8 } else { 255u8 }
+            mrat_put_px(mut sg.view_of_mut(), 32u32, sx, sy, (0x18u32 + sx).to_u8(), (0x30u32 + sy).to_u8(), 0x60u8, a)
+            sx += 1u32
+        }
+        sy += 1u32
+    }
+    mrat_insert_asset(s, mek_render_atlas_source_path(11u32), image.encode_png_rgba8(32u32, 32u32, sg.view_of(), false))
+    // 12..17: adv solar (64), digital miner (64), el1 (32), el2 (32), screen_hello (128), block_tin (16).
+    mrat_insert_asset(s, mek_render_atlas_source_path(12u32), mrat_make_pattern_png(64u32, 64u32, 12u32))
+    mrat_insert_asset(s, mek_render_atlas_source_path(13u32), mrat_make_pattern_png(64u32, 64u32, 13u32))
+    mrat_insert_asset(s, mek_render_atlas_source_path(14u32), mrat_make_pattern_png(32u32, 32u32, 14u32))
+    mrat_insert_asset(s, mek_render_atlas_source_path(15u32), mrat_make_pattern_png(32u32, 32u32, 15u32))
+    mrat_insert_asset(s, mek_render_atlas_source_path(16u32), mrat_make_pattern_png(128u32, 128u32, 16u32))
+    mrat_insert_asset(s, mek_render_atlas_source_path(17u32), mrat_make_pattern_png(16u32, 16u32, 17u32))
+
+    // 18..61: all 22 transmitter center + side PNGs (32x32 small, 16x16 large).
+    let v: u8 = 0u8
+    while v < 22u8 {
+        let dim: u32 = if mrl_tx_is_large_variant(v) { 16u32 } else { 32u32 }
+        mrat_insert_asset(s, mek_tx_center_png_path(v), mrat_make_pattern_png(dim, dim, 100u32 + v.to_u32()))
+        mrat_insert_asset(s, mek_tx_side_png_path(v), mrat_make_pattern_png(dim, dim, 200u32 + v.to_u32()))
+        v += 1u8
+    }
+}
+
+priv fn mrat_padded_overlap(a: MekAtlasRect, b: MekAtlasRect) -> bool {
+    let ax0: u32 = a.x.to_u32() - 1u32
+    let ay0: u32 = a.y.to_u32() - 1u32
+    let ax1: u32 = a.x.to_u32() + a.w.to_u32() + 1u32
+    let ay1: u32 = a.y.to_u32() + a.h.to_u32() + 1u32
+    let bx0: u32 = b.x.to_u32() - 1u32
+    let by0: u32 = b.y.to_u32() - 1u32
+    let bx1: u32 = b.x.to_u32() + b.w.to_u32() + 1u32
+    let by1: u32 = b.y.to_u32() + b.h.to_u32() + 1u32
+    ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+}
+
+priv fn mrat_uv_in_rect(u: f32, v: f32, r: MekAtlasRect, aw: u32, ah: u32) -> bool {
+    let px: f32 = u * aw.to_f32()
+    let py: f32 = v * ah.to_f32()
+    px >= r.x.to_f32() - 0.5f32
+        && px <= (r.x.to_u32() + r.w.to_u32()).to_f32() + 0.5f32
+        && py >= r.y.to_f32() - 0.5f32
+        && py <= (r.y.to_u32() + r.h.to_u32()).to_f32() + 0.5f32
+}
+
+priv fn mrat_find_mesh_verts(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mesh_id: u32) -> (Vec<u8>, u32) {
+    std.sync.Shared.with_mutex<marrow.SimState, (Vec<u8>, u32)>(s, |mut st: marrow.SimState| -> (Vec<u8>, u32) {
+        let i: u64 = 0u64
+        while i < st.mesh_uploads.len() {
+            if st.mesh_uploads[i].mesh_id == mesh_id {
+                return (st.mesh_uploads[i].verts_32b.clone(), st.mesh_uploads[i].flags)
+            }
+            i += 1u64
+        }
+        (Vec.new<u8>(), 0u32)
+    })
+}
+
+priv fn mrat_first_uv_for_mat(verts: [u8], mat_id: u8) -> (u16, u16) {
+    let n: u64 = verts.len() / 32u64
+    let i: u64 = 0u64
+    while i < n {
+        let o: u64 = i * 32u64
+        if verts[o + 25u64] == mat_id {
+            return (wire.get_u16_le(verts, o + 20u64), wire.get_u16_le(verts, o + 22u64))
+        }
+        i += 1u64
+    }
+    (0u16, 0u16)
+}
+
+test "mek_render_atlas_source_paths_unique_and_canonical" {
+    assert mek_render_atlas_source_path(MEK_ATLAS_SOURCE_COUNT).len() == 0u64
+    let hashes: Set<u64> = Set.new<u64>()
+    let i: u32 = 0u32
+    while i < MEK_ATLAS_SOURCE_COUNT {
+        let p: str = mek_render_atlas_source_path(i)
+        assert p.starts_with("assets/mekanism/") || p.starts_with("assets/mekanismgenerators/")
+        assert p.ends_with(".png")
+        let h: u64 = std.hash.xxh64(p, 0u64)
+        assert h != 0u64
+        assert hashes.insert(h)
+        i += 1u32
+    }
+    assert hashes.len() == MEK_ATLAS_SOURCE_COUNT.to_u64()
+}
+
+test "mek_render_atlas_stitches_all_64_slots_padded_no_overlap_and_composites" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mrat_seed_all_62_pngs(sim)
+
+    let built: MekAtlasBuild = provide { marrow.SimHost(sim) } {
+        mek_build_render_atlas()
+    }
+    let m: MekRenderAtlas = built.meta
+    let aw: u32 = m.width
+    let ah: u32 = m.height
+    assert aw == MEK_RENDER_ATLAS_DEFAULT_W && ah == MEK_RENDER_ATLAS_DEFAULT_H
+    assert m.loaded_count == 64u32
+    assert m.loaded_mask == std.u64.MAX
+    assert m.source_pngs_loaded == MEK_ATLAS_SOURCE_COUNT
+    assert built.rgba.len() == aw.to_u64() * ah.to_u64() * 4u64
+
+    // Collect all 80 packed rects (64 sprites + 16 fallback swatches) and check bounds + zero overlap.
+    let all: Vec<MekAtlasRect> = Vec.with_capacity<MekAtlasRect>(80u64)
+    let i: u64 = 0u64
+    while i < MEK_ATLAS_SPR_COUNT {
+        assert MekRenderAtlas.has(m, i.to_u32())
+        all.push(m.rects[i])
+        i += 1u64
+    }
+    let p: u64 = 0u64
+    while p < 16u64 {
+        all.push(m.pal_rects[p])
+        p += 1u64
+    }
+    let a: u64 = 0u64
+    while a < all.len() {
+        let ra: MekAtlasRect = all[a]
+        assert ra.w > 0u16 && ra.h > 0u16
+        assert ra.x.to_u32() >= MEK_ATLAS_PAD_PX && ra.y.to_u32() >= MEK_ATLAS_PAD_PX
+        assert ra.x.to_u32() + ra.w.to_u32() + MEK_ATLAS_PAD_PX <= aw
+        assert ra.y.to_u32() + ra.h.to_u32() + MEK_ATLAS_PAD_PX <= ah
+        let b: u64 = a + 1u64
+        while b < all.len() {
+            assert !mrat_padded_overlap(ra, all[b])
+            b += 1u64
+        }
+        a += 1u64
+    }
+
+    // Verify 1px extruded borders match adjacent edge pixels, non-flat sprite pixels, and valid UVs.
+    let px: [u8] = built.rgba.view_of()
+    let s: u32 = 0u32
+    while s < 64u32 {
+        let r: MekAtlasRect = MekRenderAtlas.rect(m, s)
+        let rx: u32 = r.x.to_u32()
+        let ry: u32 = r.y.to_u32()
+        let rw: u32 = r.w.to_u32()
+        let rh: u32 = r.h.to_u32()
+        assert mrat_get_px(px, aw, rx - 1u32, ry - 1u32) == mrat_get_px(px, aw, rx, ry)
+        assert mrat_get_px(px, aw, rx + rw, ry - 1u32) == mrat_get_px(px, aw, rx + rw - 1u32, ry)
+        assert mrat_get_px(px, aw, rx - 1u32, ry + rh) == mrat_get_px(px, aw, rx, ry + rh - 1u32)
+        assert mrat_get_px(px, aw, rx + rw, ry + rh) == mrat_get_px(px, aw, rx + rw - 1u32, ry + rh - 1u32)
+        let x: u32 = 0u32
+        while x < rw {
+            assert mrat_get_px(px, aw, rx + x, ry - 1u32) == mrat_get_px(px, aw, rx + x, ry)
+            assert mrat_get_px(px, aw, rx + x, ry + rh) == mrat_get_px(px, aw, rx + x, ry + rh - 1u32)
+            x += 1u32
+        }
+        let y: u32 = 0u32
+        while y < rh {
+            assert mrat_get_px(px, aw, rx - 1u32, ry + y) == mrat_get_px(px, aw, rx, ry + y)
+            assert mrat_get_px(px, aw, rx + rw, ry + y) == mrat_get_px(px, aw, rx + rw - 1u32, ry + y)
+            y += 1u32
+        }
+        let first = mrat_get_px(px, aw, rx, ry)
+        let varied: bool = false
+        let vy: u32 = 0u32
+        while vy < rh && !varied {
+            let vx: u32 = 0u32
+            while vx < rw {
+                if mrat_get_px(px, aw, rx + vx, ry + vy) != first {
+                    varied = true
+                    break
+                }
+                vx += 1u32
+            }
+            vy += 1u32
+        }
+        assert varied
+        let uv: mesh.SpriteUv = MekRenderAtlas.sprite_uv_or_pal(m, s, MRL_PAL_WHITE)
+        assert !uv.is_empty()
+        assert uv.u0 >= 0.0f32 && uv.u0 < uv.u1 && uv.u1 <= 1.0f32
+        assert uv.v0 >= 0.0f32 && uv.v0 < uv.v1 && uv.v1 <= 1.0f32
+        s += 1u32
+    }
+
+    // Verify exact compositing and cropping.
+    let t: u32 = 0u32
+    while t < 5u32 {
+        let cr: MekAtlasRect = MekRenderAtlas.rect(m, MEK_ATLAS_SPR_EC_CORNER_BASE + t)
+        assert cr.w == 3u16 && cr.h == 3u16
+        assert mrat_get_px(px, aw, cr.x.to_u32(), cr.y.to_u32()) == (0x46u8, 0x48u8, 0x4Au8, 255u8)
+        let (tr, tg, tb) = mrat_tier_corner_rgb(t)
+        assert mrat_get_px(px, aw, cr.x.to_u32() + 1u32, cr.y.to_u32() + 1u32) == (tr, tg, tb, 255u8)
+        t += 1u32
+    }
+    let po: MekAtlasRect = MekRenderAtlas.rect(m, MEK_ATLAS_SPR_PORT_OUT)
+    let pi: MekAtlasRect = MekRenderAtlas.rect(m, MEK_ATLAS_SPR_PORT_IN)
+    assert po.w == 8u16 && po.h == 8u16 && pi.w == 8u16 && pi.h == 8u16
+    assert mrat_get_px(px, aw, po.x.to_u32(), po.y.to_u32()) == (0x38u8, 0x38u8, 0x38u8, 255u8)
+    assert mrat_get_px(px, aw, po.x.to_u32() + 1u32, po.y.to_u32() + 1u32) == (0x64u8, 0xD1u8, 0x7Du8, 255u8)
+    assert mrat_get_px(px, aw, po.x.to_u32() + 3u32, po.y.to_u32() + 3u32) == (0x22u8, 0x22u8, 0x22u8, 255u8)
+    assert mrat_get_px(px, aw, pi.x.to_u32() + 1u32, pi.y.to_u32() + 1u32) == (0x64u8, 0xD1u8, 0xC7u8, 255u8)
+
+    let rc: MekAtlasRect = MekRenderAtlas.rect(m, MEK_ATLAS_SPR_EC_CORE)
+    let rcc: MekAtlasRect = MekRenderAtlas.rect(m, MEK_ATLAS_SPR_EC_CORE_CREATIVE)
+    assert rc.w == 16u16 && rc.h == 16u16 && rcc.w == 16u16 && rcc.h == 16u16
+    let (_, _, _, ca_semi) = mrat_get_px(px, aw, rc.x.to_u32() + 1u32, rc.y.to_u32())
+    assert ca_semi == 0x33u8
+    let (ccr, ccg, ccb, cca) = mrat_get_px(px, aw, rcc.x.to_u32(), rcc.y.to_u32())
+    assert cca == 255u8 && ccr > ccb && ccg > ccb
+
+    let rsg: MekAtlasRect = MekRenderAtlas.rect(m, MEK_ATLAS_SPR_SOLAR_GEN)
+    let (_, _, _, sga) = mrat_get_px(px, aw, rsg.x.to_u32() + 4u32, rsg.y.to_u32() + 3u32)
+    assert sga == 255u8
+
+    let rwg: MekAtlasRect = MekRenderAtlas.rect(m, MEK_ATLAS_SPR_WIND_GEN)
+    assert rwg.w == 84u16 && rwg.h == 84u16
+    let rds: MekAtlasRect = MekRenderAtlas.rect(m, MEK_ATLAS_SPR_DM_SCREEN)
+    assert rds.w == 96u16 && rds.h == 64u16
+}
+
+test "mek_render_live_atlas_wires_all_meshes_tints_orientations_and_warm_zero_alloc" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mrat_seed_all_62_pngs(sim)
+
+    let st: MekModState = MekModState.new()
+    // All 5 Energy Cube tiers (filled so core renders).
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, -4i32)
+    assert mek_on_block_place(mut st, "mekanism:advanced_energy_cube", 0i32, 2i32, 64i32, -4i32)
+    assert mek_on_block_place(mut st, "mekanism:elite_energy_cube", 0i32, 4i32, 64i32, -4i32)
+    assert mek_on_block_place(mut st, "mekanism:ultimate_energy_cube", 0i32, 6i32, 64i32, -4i32)
+    assert mek_on_block_place(mut st, "mekanism:creative_energy_cube", 0i32, 8i32, 64i32, -4i32)
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        st.energy_cubes.cubes[ci].energy = st.energy_cubes.cubes[ci].capacity / 2i64
+        ci += 1u64
+    }
+    // All 22 isolated transmitter variants.
+    let v: u8 = 0u8
+    while v < 22u8 {
+        assert mek_on_block_place(mut st, mrlt_tx_block_id(v), 0i32, v.to_i32() * 2i32, 64i32, 0i32)
+        v += 1u8
+    }
+    // Connected basic_universal_cable cross (X, Y, Z arms) with push and pull flanges.
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 0i32, 64i32, 6i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 1i32, 64i32, 6i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 0i32, 65i32, 6i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 0i32, 64i32, 7i32)
+    let .Some(hub_n) = graph.GridManager.node_at(st.transmitters.gm, 0i32, graph.pack_pos(0i32, 64i32, 6i32)) else {
+        assert false
+        return
+    }
+    assert TransmitterGrid.set_face_mode(mut st.transmitters, hub_n, graph.DIR_WEST, TX_FACE_PULL)
+    assert TransmitterGrid.set_face_mode(mut st.transmitters, hub_n, graph.DIR_NORTH, TX_FACE_PUSH)
+
+    // Wind, Solar, Advanced Solar, and running Digital Miner.
+    assert mek_on_block_place(mut st, "mekanismgenerators:wind_generator", 0i32, -6i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanismgenerators:solar_generator", 0i32, -6i32, 64i32, 4i32)
+    assert mek_on_block_place(mut st, "mekanismgenerators:advanced_solar_generator", 0i32, -10i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, -10i32, 64i32, 6i32)
+    st.miners[0u64].running = true
+
+    let cache: MekRenderCache = MekRenderCache.new()
+    let stats: MekRenderStats = provide { marrow.SimHost(sim) } {
+        mek_submit_world_render(mut cache, st, 0.25f32, 0.0f32, 64.0f32, 0.0f32, 128.0f32)
+    }
+    assert stats.energy_cubes_drawn == 5u32
+    assert stats.transmitters_drawn == 26u32
+    assert stats.wind_gens_drawn == 1u32
+    assert stats.solar_gens_drawn == 1u32
+    assert stats.adv_solar_gens_drawn == 1u32
+    assert stats.digital_miners_drawn == 1u32
+
+    let atid: u32 = MekRenderCache.atlas_tex_handle(cache)
+    assert atid != 0u32
+    assert MekRenderCache.atlas_loaded_count(cache) == 64u32
+    let (aw, ah) = MekRenderCache.atlas_dims(cache)
+    assert aw == 512u32 && ah == 256u32
+
+    // Exactly 1 custom texture (the 512x256 NEAREST atlas); every uploaded mesh binds it and
+    // emits real multi-texel UVs strictly outside the 16 fallback palette swatches.
+    let pal_rects: [MekAtlasRect; 16] = cache.atlas.pal_rects
+    let (tex_ok, meshes_ok, tints_ok): (bool, bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool, bool)>(
+        sim,
+        |mut ss: marrow.SimState| -> (bool, bool, bool) {
+            let tok: bool = ss.custom_tex_ids.len() == 1u64
+                && ss.textures.len() == 1u64
+                && ss.textures[0u64].id == atid
+                && ss.textures[0u64].width == 512u32
+                && ss.textures[0u64].height == 256u32
+                && ss.textures[0u64].flags == marrow.TEX_FLAG_NEAREST
+            let mok: bool = ss.mesh_uploads.len() > 0u64
+                && ss.mesh_textures.len() == ss.mesh_uploads.len()
+            let bi: u64 = 0u64
+            while bi < ss.mesh_textures.len() {
+                if ss.mesh_textures[bi].tex_id != atid {
+                    mok = false
+                }
+                bi += 1u64
+            }
+            let mi: u64 = 0u64
+            while mi < ss.mesh_uploads.len() {
+                let vb: [u8] = ss.mesh_uploads[mi].verts_32b.view_of()
+                let vn: u64 = vb.len() / 32u64
+                let umin: f32 = 1.0f32
+                let umax: f32 = 0.0f32
+                let vmin: f32 = 1.0f32
+                let vmax: f32 = 0.0f32
+                let vi: u64 = 0u64
+                while vi < vn {
+                    let o: u64 = vi * 32u64
+                    let u: f32 = wire.get_u16_le(vb, o + 20u64).to_f32() / 65_535.0f32
+                    let vf: f32 = wire.get_u16_le(vb, o + 22u64).to_f32() / 65_535.0f32
+                    if u < umin { umin = u }
+                    if u > umax { umax = u }
+                    if vf < vmin { vmin = vf }
+                    if vf > vmax { vmax = vf }
+                    let pi: u64 = 0u64
+                    while pi < 16u64 {
+                        if mrat_uv_in_rect(u, vf, pal_rects[pi], aw, ah) {
+                            mok = false
+                        }
+                        pi += 1u64
+                    }
+                    vi += 1u64
+                }
+                // Must span more than a 1x1 swatch pixel in both axes.
+                if (umax - umin) * aw.to_f32() < 1.5f32 || (vmax - vmin) * ah.to_f32() < 1.5f32 {
+                    mok = false
+                }
+                mi += 1u64
+            }
+            let white_le: u32 = mek_pack_rgba_le(MRL_COLOR_WHITE)
+            let cok: bool = true
+            let di: u64 = 0u64
+            while di < ss.mesh_draws.len() {
+                let ji: u64 = 0u64
+                while ji < ss.mesh_draws[di].instances.len() {
+                    let inst: marrow.MeshInstance = ss.mesh_draws[di].instances[ji]
+                    let tag: u16 = inst.meta[3u64]
+                    if tag == MEK_PART_ENERGY_CUBE_FRAME
+                        || tag == MEK_PART_ENERGY_CUBE_IO_PLATE
+                        || tag == MEK_PART_TRANSMITTER
+                        || tag == MEK_PART_WIND_BASE
+                        || tag == MEK_PART_WIND_ROTOR
+                        || tag == MEK_PART_DIGITAL_MINER
+                    {
+                        if inst.rgba_le != white_le {
+                            cok = false
+                        }
+                    } else if tag == MEK_PART_ENERGY_CUBE_CORE {
+                        if (inst.meta[2u64] & (MRL_MESH_FLAG_UNSHADED | MRL_MESH_FLAG_TRANSLUCENT))
+                            != (MRL_MESH_FLAG_UNSHADED | MRL_MESH_FLAG_TRANSLUCENT)
+                        {
+                            cok = false
+                        }
+                        if tier_from_u8(inst.meta[1u64].to_u8()) is .Some(tr) {
+                            if inst.rgba_le != mek_pack_rgba_le(tier_led_rgba(tr)) {
+                                cok = false
+                            }
+                        }
+                    }
+                    ji += 1u64
+                }
+                di += 1u64
+            }
+            (tok, mok, cok)
+        },
+    )
+    assert tex_ok && meshes_ok && tints_ok
+
+    // Core mesh upload flags include UNSHADED | TRANSLUCENT.
+    let (_, core_flags) = mrat_find_mesh_verts(sim, cache.energy_cube_core_id)
+    assert (core_flags & (MRL_MESH_FLAG_UNSHADED | MRL_MESH_FLAG_TRANSLUCENT).to_u32())
+        == (MRL_MESH_FLAG_UNSHADED | MRL_MESH_FLAG_TRANSLUCENT).to_u32()
+
+    // All 5 Energy Cube tier frames have distinct corner UVs.
+    let ec_uvs: Set<u32> = Set.new<u32>()
+    let ti: u64 = 0u64
+    while ti < 5u64 {
+        let (ev, _) = mrat_find_mesh_verts(sim, cache.energy_cube_frame_ids[ti])
+        let (u, vf) = mrat_first_uv_for_mat(ev.view_of(), MEK_MAT_TIER_ACCENT)
+        assert ec_uvs.insert((u.to_u32() << 16u32) | vf.to_u32())
+        ti += 1u64
+    }
+    // Energy Cube frame1 (quad 24, first quad after 24 corner quads) is an X-axis 10x3 bar:
+    // its first edge p0->p1 has constant u and varying v, so it must span along X (10/16 = 0.625).
+    let (ec0_v, _) = mrat_find_mesh_verts(sim, cache.energy_cube_frame_ids[0u64])
+    let q24: u64 = 24u64 * 4u64 * 32u64
+    let dx01: f32 = std.f32.abs(wire.get_f32_le(ec0_v.view_of(), q24 + 32u64) - wire.get_f32_le(ec0_v.view_of(), q24))
+    let du01: u16 = wire.get_u16_le(ec0_v.view_of(), q24 + 20u64)
+    let du01b: u16 = wire.get_u16_le(ec0_v.view_of(), q24 + 52u64)
+    let dv01: f32 = std.f32.abs(wire.get_u16_le(ec0_v.view_of(), q24 + 54u64).to_f32() - wire.get_u16_le(ec0_v.view_of(), q24 + 22u64).to_f32())
+    assert dx01 > 0.6f32 && du01 == du01b && dv01 > 100.0f32
+
+    // All 22 isolated transmitter variants have distinct hub UVs.
+    let tx_uvs: Set<u32> = Set.new<u32>()
+    let tv: u64 = 0u64
+    while tv < 22u64 {
+        let mid: u32 = cache.tx_mesh_ids[tv * MEK_RENDER_TX_MASK_COUNT]
+        assert mid != 0u32
+        let (mv, _) = mrat_find_mesh_verts(sim, mid)
+        let (u, vf) = mrat_first_uv_for_mat(mv.view_of(), MEK_MAT_FRAME)
+        assert tx_uvs.insert((u.to_u32() << 16u32) | vf.to_u32())
+        tv += 1u64
+    }
+
+    // Connected transmitter cross (UP | SOUTH | EAST): verify arm-shaft lateral quads align `v` along each arm axis.
+    let cross_mask: u8 = graph.dir_bit(graph.DIR_UP) | graph.dir_bit(graph.DIR_SOUTH) | graph.dir_bit(graph.DIR_EAST)
+    let cross_id: u32 = MekRenderCache.transmitter_mesh_id(cache, .UniversalCable, .Basic, 0u8, cross_mask)
+    assert cross_id != 0u32
+    let (cv, _) = mrat_find_mesh_verts(sim, cross_id)
+    let cv_s: [u8] = cv.view_of()
+    let seen_x: bool = false
+    let seen_y: bool = false
+    let seen_z: bool = false
+    let qn: u64 = cv_s.len() / 128u64
+    let qi: u64 = 0u64
+    while qi < qn {
+        let o0: u64 = qi * 128u64
+        let o1: u64 = o0 + 32u64
+        if cv_s[o0 + 25u64] == MEK_MAT_FRAME {
+            let x0: f32 = wire.get_f32_le(cv_s, o0)
+            let y0: f32 = wire.get_f32_le(cv_s, o0 + 4u64)
+            let z0: f32 = wire.get_f32_le(cv_s, o0 + 8u64)
+            let x1: f32 = wire.get_f32_le(cv_s, o1)
+            let y1: f32 = wire.get_f32_le(cv_s, o1 + 4u64)
+            let z1: f32 = wire.get_f32_le(cv_s, o1 + 8u64)
+            let same_u: bool = wire.get_u16_le(cv_s, o0 + 20u64) == wire.get_u16_le(cv_s, o1 + 20u64)
+            let diff_v: bool = wire.get_u16_le(cv_s, o0 + 22u64) != wire.get_u16_le(cv_s, o1 + 22u64)
+            // Arm shaft spans 11.75/16..16/16 (length 4.25/16 = 0.265625) on the connected axis.
+            if (x0 > 0.99f32 || x1 > 0.99f32) && std.f32.abs(x1 - x0) > 0.25f32 && same_u && diff_v { seen_x = true }
+            if (y0 > 0.99f32 || y1 > 0.99f32) && std.f32.abs(y1 - y0) > 0.25f32 && same_u && diff_v { seen_y = true }
+            if (z0 > 0.99f32 || z1 > 0.99f32) && std.f32.abs(z1 - z0) > 0.25f32 && same_u && diff_v { seen_z = true }
+        }
+        qi += 1u64
+    }
+    assert seen_x && seen_y && seen_z
+
+    // Warm frame: zero new mesh/texture uploads and zero heap allocations under @budget.
+    let counts = std.sync.Shared.new_mutex<MrltGpuCounts>(mrlt_counts_new(false))
+    defer std.sync.Shared.release_mutex(move counts)
+    let warm: MekRenderStats = provide { marrow.SimHost(sim), MrltCountingGpu(counts) } {
+        mrlt_submit_zero_alloc_probe(mut cache, st, 0.5f32)
+    }
+    assert warm.meshes_registered == 0u32
+    assert mrlt_read_counts(counts).upload_calls == 0u32
+    assert marrow.sim_live_custom_tex_count(sim) == 1u32
+
+    // invalidate + release_gpu_handles frees the atlas texture cleanly.
+    provide { marrow.SimHost(sim) } {
+        MekRenderCache.invalidate(mut cache)
+        assert MekRenderCache.atlas_tex_handle(cache) == 0u32
+        assert MekRenderCache.atlas_loaded_count(cache) == 0u32
+        MekRenderCache.release_gpu_handles(mut cache)
+    }
+    assert marrow.sim_live_custom_tex_count(sim) == 0u32
+}
+
+test "mek_render_live_atlas_empty_and_partial_and_corrupt_fallback" {
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    st.energy_cubes.cubes[0u64].energy = 1000i64
+    assert mek_on_block_place(mut st, "mekanismgenerators:wind_generator", 0i32, 4i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, -4i32, 64i32, 0i32)
+    st.miners[0u64].running = true
+
+    // 1. Empty SimHost: falls back to 16x1 palette + 1x1 white and keeps fallback tints.
+    let empty_sim = marrow.sim_new()
+    defer marrow.sim_close(move empty_sim)
+    let c0: MekRenderCache = MekRenderCache.new()
+    provide { marrow.SimHost(empty_sim) } {
+        let _ = mek_submit_world_render(mut c0, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+    }
+    assert MekRenderCache.atlas_tex_handle(c0) == 0u32
+    assert MekRenderCache.atlas_loaded_count(c0) == 0u32
+    assert marrow.sim_live_custom_tex_count(empty_sim) == 2u32
+    let .Some(dm_fb) = mrlt_find_first_part(empty_sim, MEK_PART_DIGITAL_MINER) else { assert false; return }
+    assert dm_fb.rgba_le == mek_pack_rgba_le(MRL_COLOR_MINER_BODY_RUN)
+    let .Some(pl_fb) = mrlt_find_first_part(empty_sim, MEK_PART_ENERGY_CUBE_IO_PLATE) else { assert false; return }
+    assert pl_fb.rgba_le != mek_pack_rgba_le(MRL_COLOR_WHITE)
+
+    // 2. Partial SimHost: valid energy_cube.png + corrupt wind_generator.png; missing sprites use
+    //    embedded fallback swatches inside the same atlas without uploading the 16x1 palette.
+    let part_sim = marrow.sim_new()
+    defer marrow.sim_close(move part_sim)
+    mrat_insert_asset(part_sim, mek_render_atlas_source_path(0u32), mrat_make_pattern_png(16u32, 16u32, 1u32))
+    let bad_png: Vec<u8> = std.bytes.of_str("not-a-valid-png-payload")
+    mrat_insert_asset(part_sim, mek_render_atlas_source_path(10u32), move bad_png)
+
+    let c1: MekRenderCache = MekRenderCache.new()
+    provide { marrow.SimHost(part_sim) } {
+        let _ = mek_submit_world_render(mut c1, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+    }
+    let atid: u32 = MekRenderCache.atlas_tex_handle(c1)
+    assert atid != 0u32
+    assert c1.atlas.source_pngs_loaded == 1u32
+    assert MekRenderAtlas.has(c1.atlas, MEK_ATLAS_SPR_EC_FRAME)
+    assert !MekRenderAtlas.has(c1.atlas, MEK_ATLAS_SPR_WIND_GEN)
+    assert c1.palette_tex_id == 0u32
+    // Atlas (for frame, wind, miner) + 1x1 white (for missing core and IO plates) = 2 textures.
+    assert marrow.sim_live_custom_tex_count(part_sim) == 2u32
+    assert marrow.sim_mesh_texture(part_sim, c1.wind_gen_base_id) == atid
+    assert marrow.sim_mesh_texture(part_sim, c1.energy_cube_frame_ids[0u64]) == atid
+    let (wv, _) = mrat_find_mesh_verts(part_sim, c1.wind_gen_base_id)
+    let wu: f32 = wire.get_u16_le(wv.view_of(), 20u64).to_f32() / 65_535.0f32
+    let wvf: f32 = wire.get_u16_le(wv.view_of(), 22u64).to_f32() / 65_535.0f32
+    let in_pal: bool = false
+    let pi: u64 = 0u64
+    while pi < 16u64 {
+        if mrat_uv_in_rect(wu, wvf, c1.atlas.pal_rects[pi], c1.atlas.width, c1.atlas.height) {
+            in_pal = true
+        }
+        pi += 1u64
+    }
+    assert in_pal
+    provide { marrow.SimHost(part_sim) } {
+        MekRenderCache.release_gpu_handles(mut c1)
+    }
+    assert marrow.sim_live_custom_tex_count(part_sim) == 0u32
+}

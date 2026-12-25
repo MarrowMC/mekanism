@@ -1822,14 +1822,106 @@ priv fn mpb_finish_mesh(move vb: mesh.Vertex32Builder, quad_count: u32) -> MekTr
     }
 }
 
-priv fn mpb_emit_axis_box(
+priv const MPB_INV16: f32 = 0.0625f32
+
+// Emits one outward CCW quad with texture UV rotated clockwise by `rot * 90` degrees
+// (`0..=3`) via cyclic corner shift, matching Minecraft block-model `"rotation"`.
+priv fn mpb_emit_quad_rot(
+    mut vb: mesh.Vertex32Builder,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    nrm: [f32; 3],
+    uv: mesh.SpriteUv,
+    rot: u8,
+    mat_id: u8,
+    bone_id: u8,
+) -> u32 {
+    let r: u8 = rot & 3u8
+    if r == 1u8 {
+        vb.emit_quad(p3, p0, p1, p2, nrm, uv, mat_id, bone_id)
+    } else if r == 2u8 {
+        vb.emit_quad(p2, p3, p0, p1, nrm, uv, mat_id, bone_id)
+    } else if r == 3u8 {
+        vb.emit_quad(p1, p2, p3, p0, nrm, uv, mat_id, bone_id)
+    } else {
+        vb.emit_quad(p0, p1, p2, p3, nrm, uv, mat_id, bone_id)
+    }
+}
+
+priv fn mpb_emit_box_px_rot(
+    mut vb: mesh.Vertex32Builder,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    face_uvs: mesh.FaceUvs,
+    rots: [u8; 6],
+    face_mask: u8,
+    mat_id: u8,
+    bone_id: u8,
+) -> u32 {
+    let bx0: f32 = x0 * MPB_INV16
+    let by0: f32 = y0 * MPB_INV16
+    let bz0: f32 = z0 * MPB_INV16
+    let bx1: f32 = x1 * MPB_INV16
+    let by1: f32 = y1 * MPB_INV16
+    let bz1: f32 = z1 * MPB_INV16
+    let q: u32 = 0u32
+    if (face_mask & mesh.FACE_MASK_DOWN) != 0u8 {
+        q += mpb_emit_quad_rot(
+            mut vb, [bx0, by0, bz1], [bx0, by0, bz0], [bx1, by0, bz0], [bx1, by0, bz1],
+            [0.0f32, -1.0f32, 0.0f32], face_uvs.faces[0u64], rots[0u64], mat_id, bone_id,
+        )
+    }
+    if (face_mask & mesh.FACE_MASK_UP) != 0u8 {
+        q += mpb_emit_quad_rot(
+            mut vb, [bx0, by1, bz0], [bx0, by1, bz1], [bx1, by1, bz1], [bx1, by1, bz0],
+            [0.0f32, 1.0f32, 0.0f32], face_uvs.faces[1u64], rots[1u64], mat_id, bone_id,
+        )
+    }
+    if (face_mask & mesh.FACE_MASK_NORTH) != 0u8 {
+        q += mpb_emit_quad_rot(
+            mut vb, [bx1, by1, bz0], [bx1, by0, bz0], [bx0, by0, bz0], [bx0, by1, bz0],
+            [0.0f32, 0.0f32, -1.0f32], face_uvs.faces[2u64], rots[2u64], mat_id, bone_id,
+        )
+    }
+    if (face_mask & mesh.FACE_MASK_SOUTH) != 0u8 {
+        q += mpb_emit_quad_rot(
+            mut vb, [bx0, by1, bz1], [bx0, by0, bz1], [bx1, by0, bz1], [bx1, by1, bz1],
+            [0.0f32, 0.0f32, 1.0f32], face_uvs.faces[3u64], rots[3u64], mat_id, bone_id,
+        )
+    }
+    if (face_mask & mesh.FACE_MASK_WEST) != 0u8 {
+        q += mpb_emit_quad_rot(
+            mut vb, [bx0, by1, bz0], [bx0, by0, bz0], [bx0, by0, bz1], [bx0, by1, bz1],
+            [-1.0f32, 0.0f32, 0.0f32], face_uvs.faces[4u64], rots[4u64], mat_id, bone_id,
+        )
+    }
+    if (face_mask & mesh.FACE_MASK_EAST) != 0u8 {
+        q += mpb_emit_quad_rot(
+            mut vb, [bx1, by1, bz1], [bx1, by0, bz1], [bx1, by0, bz0], [bx1, by1, bz0],
+            [1.0f32, 0.0f32, 0.0f32], face_uvs.faces[5u64], rots[5u64], mat_id, bone_id,
+        )
+    }
+    q
+}
+
+// Emits a centered box along cardinal axis `dir` (`dist0..dist1` from block center `8`)
+// with `side_uv` oriented so `v` runs along `dir` and `u` runs across the box width,
+// and `end_uv` mapped onto the `dir` and opposite end faces.
+priv fn mpb_emit_axis_box_aligned(
     mut vb: mesh.Vertex32Builder,
     dir: u8,
     dist0: f32,
     dist1: f32,
     half_u: f32,
     half_v: f32,
-    uv: mesh.SpriteUv,
+    side_uv: mesh.SpriteUv,
+    end_uv: mesh.SpriteUv,
     face_mask: u8,
     mat_id: u8,
     bone_id: u8,
@@ -1838,19 +1930,28 @@ priv fn mpb_emit_axis_box(
     let u1: f32 = 8.0f32 + half_u
     let v0: f32 = 8.0f32 - half_v
     let v1: f32 = 8.0f32 + half_v
-    let fuv = mesh.FaceUvs.uniform(uv)
     if dir == graph.DIR_DOWN {
-        vb.emit_box_px_auto_uv(u0, 8.0f32 - dist1, v0, u1, 8.0f32 - dist0, v1, fuv, face_mask, mat_id, bone_id)
+        let fuv = mesh.FaceUvs { faces: [end_uv, end_uv, side_uv, side_uv, side_uv, side_uv] }
+        mpb_emit_box_px_rot(mut vb, u0, 8.0f32 - dist1, v0, u1, 8.0f32 - dist0, v1, fuv, [0u8; 6], face_mask, mat_id, bone_id)
     } else if dir == graph.DIR_UP {
-        vb.emit_box_px_auto_uv(u0, 8.0f32 + dist0, v0, u1, 8.0f32 + dist1, v1, fuv, face_mask, mat_id, bone_id)
+        let fuv = mesh.FaceUvs { faces: [end_uv, end_uv, side_uv, side_uv, side_uv, side_uv] }
+        mpb_emit_box_px_rot(mut vb, u0, 8.0f32 + dist0, v0, u1, 8.0f32 + dist1, v1, fuv, [0u8; 6], face_mask, mat_id, bone_id)
     } else if dir == graph.DIR_NORTH {
-        vb.emit_box_px_auto_uv(u0, v0, 8.0f32 - dist1, u1, v1, 8.0f32 - dist0, fuv, face_mask, mat_id, bone_id)
+        let fuv = mesh.FaceUvs { faces: [side_uv, side_uv, end_uv, end_uv, side_uv, side_uv] }
+        let rots: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 1u8, 1u8]
+        mpb_emit_box_px_rot(mut vb, u0, v0, 8.0f32 - dist1, u1, v1, 8.0f32 - dist0, fuv, rots, face_mask, mat_id, bone_id)
     } else if dir == graph.DIR_SOUTH {
-        vb.emit_box_px_auto_uv(u0, v0, 8.0f32 + dist0, u1, v1, 8.0f32 + dist1, fuv, face_mask, mat_id, bone_id)
+        let fuv = mesh.FaceUvs { faces: [side_uv, side_uv, end_uv, end_uv, side_uv, side_uv] }
+        let rots: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 1u8, 1u8]
+        mpb_emit_box_px_rot(mut vb, u0, v0, 8.0f32 + dist0, u1, v1, 8.0f32 + dist1, fuv, rots, face_mask, mat_id, bone_id)
     } else if dir == graph.DIR_WEST {
-        vb.emit_box_px_auto_uv(8.0f32 - dist1, v0, u0, 8.0f32 - dist0, v1, u1, fuv, face_mask, mat_id, bone_id)
+        let fuv = mesh.FaceUvs { faces: [side_uv, side_uv, side_uv, side_uv, end_uv, end_uv] }
+        let rots: [u8; 6] = [1u8, 1u8, 1u8, 1u8, 0u8, 0u8]
+        mpb_emit_box_px_rot(mut vb, 8.0f32 - dist1, v0, u0, 8.0f32 - dist0, v1, u1, fuv, rots, face_mask, mat_id, bone_id)
     } else {
-        vb.emit_box_px_auto_uv(8.0f32 + dist0, v0, u0, 8.0f32 + dist1, v1, u1, fuv, face_mask, mat_id, bone_id)
+        let fuv = mesh.FaceUvs { faces: [side_uv, side_uv, side_uv, side_uv, end_uv, end_uv] }
+        let rots: [u8; 6] = [1u8, 1u8, 1u8, 1u8, 0u8, 0u8]
+        mpb_emit_box_px_rot(mut vb, 8.0f32 + dist0, v0, u0, 8.0f32 + dist1, v1, u1, fuv, rots, face_mask, mat_id, bone_id)
     }
 }
 
@@ -1870,17 +1971,17 @@ priv fn mpb_emit_axis_offset_box(
 ) -> u32 {
     let fuv = mesh.FaceUvs.uniform(uv)
     if dir == graph.DIR_DOWN {
-        vb.emit_box_px_auto_uv(u0, 8.0f32 - dist1, v0, u1, 8.0f32 - dist0, v1, fuv, face_mask, mat_id, bone_id)
+        vb.emit_box_px(u0, 8.0f32 - dist1, v0, u1, 8.0f32 - dist0, v1, fuv, face_mask, mat_id, bone_id)
     } else if dir == graph.DIR_UP {
-        vb.emit_box_px_auto_uv(u0, 8.0f32 + dist0, v0, u1, 8.0f32 + dist1, v1, fuv, face_mask, mat_id, bone_id)
+        vb.emit_box_px(u0, 8.0f32 + dist0, v0, u1, 8.0f32 + dist1, v1, fuv, face_mask, mat_id, bone_id)
     } else if dir == graph.DIR_NORTH {
-        vb.emit_box_px_auto_uv(u0, v0, 8.0f32 - dist1, u1, v1, 8.0f32 - dist0, fuv, face_mask, mat_id, bone_id)
+        vb.emit_box_px(u0, v0, 8.0f32 - dist1, u1, v1, 8.0f32 - dist0, fuv, face_mask, mat_id, bone_id)
     } else if dir == graph.DIR_SOUTH {
-        vb.emit_box_px_auto_uv(u0, v0, 8.0f32 + dist0, u1, v1, 8.0f32 + dist1, fuv, face_mask, mat_id, bone_id)
+        vb.emit_box_px(u0, v0, 8.0f32 + dist0, u1, v1, 8.0f32 + dist1, fuv, face_mask, mat_id, bone_id)
     } else if dir == graph.DIR_WEST {
-        vb.emit_box_px_auto_uv(8.0f32 - dist1, v0, u0, 8.0f32 - dist0, v1, u1, fuv, face_mask, mat_id, bone_id)
+        vb.emit_box_px(8.0f32 - dist1, v0, u0, 8.0f32 - dist0, v1, u1, fuv, face_mask, mat_id, bone_id)
     } else {
-        vb.emit_box_px_auto_uv(8.0f32 + dist0, v0, u0, 8.0f32 + dist1, v1, u1, fuv, face_mask, mat_id, bone_id)
+        vb.emit_box_px(8.0f32 + dist0, v0, u0, 8.0f32 + dist1, v1, u1, fuv, face_mask, mat_id, bone_id)
     }
 }
 
@@ -1901,20 +2002,14 @@ pub fn mek_transmitter_quad_count(_kind: TxKind, conn_mask_6: u8) -> u32 {
     36u32 + 17u32 * mpb_popcount_6(conn_mask_6)
 }
 
-/// Appends a 1:1 3D MIT-textured, tier-accented 6-way transmitter mesh into `vb` using
-/// `mesh.Vertex32Builder.emit_tube_6way_px_tagged`, per-arm tier stripe bands, configurable
-/// push/pull/neutral connector flanges, and disconnected fluid/chemical tint window caps.
-///
-/// Small transmitters (`UniversalCable`, `PressurizedTube`, `ThermodynamicConductor`) span
-/// `[5,5,5]..[11,11,11]` and large transmitters (`MechanicalPipe`, `LogisticalTransporter`) span
-/// `[4,4,4]..[12,12,12]`, extending to `[0,16]` on every connected cardinal axis.
-pub fn mek_emit_transmitter_mesh_v32(
+priv fn mpb_emit_transmitter_mesh_v32_inner(
     mut vb: mesh.Vertex32Builder,
     kind: TxKind,
     tier: TxTier,
     conn_mask_6: u8,
     face_modes: [u8; 6],
     uvs: MekTransmitterUvs,
+    hub_cap_uv: mesh.SpriteUv,
 ) -> u32 {
     let mask: u8 = conn_mask_6 & MEK_TX_CONN_MASK_ALL
     let large = mpb_tx_is_large(kind)
@@ -1929,16 +2024,14 @@ pub fn mek_emit_transmitter_mesh_v32(
         .ThermodynamicConductor => false,
     }
     let cap_mat: u8 = if has_window { MEK_MAT_TX_WINDOW } else { MEK_MAT_TX_TIER_STRIPE }
-    let cap_uv: mesh.SpriteUv = if has_window { uvs.window } else { uvs.stripe }
 
-    let quads: u32 = vb.emit_tube_6way_px_tagged(
-        cr,
-        ar,
-        mask,
-        uvs.center,
-        uvs.side,
-        uvs.cap,
-        uvs.collar,
+    // Hub maps the full `uvs.center` sprite (matching upstream `transmitter_*.obj` `*NONE` [0,1]^2).
+    let hub_lo: f32 = 8.0f32 - cr
+    let hub_hi: f32 = 8.0f32 + cr
+    let quads: u32 = vb.emit_box_px(
+        hub_lo, hub_lo, hub_lo, hub_hi, hub_hi, hub_hi,
+        mesh.FaceUvs.uniform(uvs.center),
+        mesh.FACE_MASK_ALL,
         MEK_MAT_FRAME,
         tier_u8,
     )
@@ -1948,20 +2041,25 @@ pub fn mek_emit_transmitter_mesh_v32(
         let bit = graph.dir_bit(dir)
         let opp_bit = graph.dir_bit(graph.dir_opposite(dir))
         if (mask & bit) != 0u8 {
-            // Tier-colored center accent stripe strictly between hub collar and outer flange.
-            quads += mpb_emit_axis_box(
-                mut vb,
-                dir,
-                5.0f32,
-                5.75f32,
-                ar + 0.35f32,
-                ar + 0.35f32,
-                uvs.stripe,
-                mesh.FACE_MASK_ALL,
-                MEK_MAT_TX_TIER_STRIPE,
-                tier_u8,
+            // Hub-to-arm collar (`cr..cr+1.0`, radius `ar+0.5`, 5 quads).
+            quads += mpb_emit_axis_box_aligned(
+                mut vb, dir, cr, cr + 1.0f32, ar + 0.5f32, ar + 0.5f32,
+                uvs.collar, uvs.collar, mesh.FACE_MASK_ALL & ~opp_bit,
+                MEK_MAT_FRAME, tier_u8,
             )
-            // Outer connector flange tagged by `TX_FACE_PUSH` / `TX_FACE_PULL` / neutral.
+            // Arm shaft (`cr+1.0..8.0`, radius `ar`, 5 quads) with `*_vertical.png` aligned along `dir`.
+            quads += mpb_emit_axis_box_aligned(
+                mut vb, dir, cr + 1.0f32, 8.0f32, ar, ar,
+                uvs.side, uvs.cap, mesh.FACE_MASK_ALL & ~opp_bit,
+                MEK_MAT_FRAME, tier_u8,
+            )
+            // Tier-colored center accent stripe strictly between hub collar and outer flange (6 quads).
+            quads += mpb_emit_axis_box_aligned(
+                mut vb, dir, 5.0f32, 5.75f32, ar + 0.35f32, ar + 0.35f32,
+                uvs.stripe, uvs.stripe, mesh.FACE_MASK_ALL,
+                MEK_MAT_TX_TIER_STRIPE, tier_u8,
+            )
+            // Outer connector flange tagged by `TX_FACE_PUSH` / `TX_FACE_PULL` / neutral (6 quads).
             let mode = face_modes[dir.to_u64()]
             let flange_mat: u8 = if mode == TX_FACE_PUSH {
                 MEK_MAT_TX_PUSH
@@ -1970,36 +2068,45 @@ pub fn mek_emit_transmitter_mesh_v32(
             } else {
                 MEK_MAT_TX_COLLAR
             }
-            quads += mpb_emit_axis_box(
-                mut vb,
-                dir,
-                6.25f32,
-                7.25f32,
-                ar + 0.75f32,
-                ar + 0.75f32,
-                uvs.collar,
-                mesh.FACE_MASK_ALL,
-                flange_mat,
-                tier_u8,
+            quads += mpb_emit_axis_box_aligned(
+                mut vb, dir, 6.25f32, 7.25f32, ar + 0.75f32, ar + 0.75f32,
+                uvs.collar, uvs.collar, mesh.FACE_MASK_ALL,
+                flange_mat, tier_u8,
             )
         } else {
-            // Disconnected hub face window/tier cap reaching exact `[5..11]` or `[4..12]`.
-            quads += mpb_emit_axis_box(
-                mut vb,
-                dir,
-                cr,
-                cr + 0.25f32,
-                ar,
-                ar,
-                cap_uv,
-                mesh.FACE_MASK_ALL & ~opp_bit,
-                cap_mat,
-                tier_u8,
+            // Disconnected hub face window/tier cap reaching exact `[5..11]` or `[4..12]` (5 quads).
+            quads += mpb_emit_axis_box_aligned(
+                mut vb, dir, cr, cr + 0.25f32, ar, ar,
+                uvs.collar, hub_cap_uv, mesh.FACE_MASK_ALL & ~opp_bit,
+                cap_mat, tier_u8,
             )
         }
         dir += 1u8
     }
     quads
+}
+
+/// Appends a 1:1 3D MIT-textured, tier-accented 6-way transmitter mesh into `vb` with full-face
+/// hub UVs, axis-aligned vertical-arm UVs, per-arm tier stripe bands, configurable
+/// push/pull/neutral connector flanges, and disconnected fluid/chemical window caps.
+///
+/// Small transmitters (`UniversalCable`, `PressurizedTube`, `ThermodynamicConductor`) span
+/// `[5,5,5]..[11,11,11]` and large transmitters (`MechanicalPipe`, `LogisticalTransporter`) span
+/// `[4,4,4]..[12,12,12]`, extending to `[0,16]` on every connected cardinal axis.
+pub fn mek_emit_transmitter_mesh_v32(
+    mut vb: mesh.Vertex32Builder,
+    kind: TxKind,
+    tier: TxTier,
+    conn_mask_6: u8,
+    face_modes: [u8; 6],
+    uvs: MekTransmitterUvs,
+) -> u32 {
+    let has_window: bool = match kind {
+        .MechanicalPipe | .PressurizedTube | .LogisticalTransporter => true,
+        .UniversalCable | .ThermodynamicConductor => false,
+    }
+    let hub_cap_uv: mesh.SpriteUv = if has_window { uvs.window } else { uvs.stripe }
+    mpb_emit_transmitter_mesh_v32_inner(mut vb, kind, tier, conn_mask_6, face_modes, uvs, hub_cap_uv)
 }
 
 /// Builds a packed `MekTransmitterMesh` for `(kind, tier, conn_mask_6, face_modes)` using full
@@ -2075,7 +2182,6 @@ pub fn mek_emit_energy_cube_mesh_v32(
     uvs: MekEnergyCubeUvs,
 ) -> u32 {
     let tier_u8: u8 = tier_to_u8(tier)
-    let f_frame = mesh.FaceUvs.uniform(uvs.frame)
     let f_corner = mesh.FaceUvs.uniform(uvs.corner)
     let quads: u32 = 0u32
 
@@ -2092,7 +2198,7 @@ pub fn mek_emit_energy_cube_mesh_v32(
             while cz < 2u8 {
                 let z0: f32 = if cz == 0u8 { 0.0f32 } else { 13.0f32 }
                 let zm: u8 = if cz == 0u8 { mesh.FACE_MASK_NORTH } else { mesh.FACE_MASK_SOUTH }
-                quads += vb.emit_box_px_auto_uv(
+                quads += vb.emit_box_px(
                     x0, y0, z0, x0 + 3.0f32, y0 + 3.0f32, z0 + 3.0f32,
                     f_corner, xm | ym | zm, MEK_MAT_TIER_ACCENT, tier_u8,
                 )
@@ -2104,22 +2210,43 @@ pub fn mek_emit_energy_cube_mesh_v32(
     }
 
     // 12 frame edge bars (3x3x10 px), internal corner-touching faces culled (`12 * 4 = 48` quads).
+    // Uses exact `3x10` strips and face rotations from upstream `models/block/energy_cube/base.json`,
+    // inset by 0.02 px inside `uvs.frame` so `unorm16` rounding cannot sample transparent `x >= 12`.
+    let b0: mesh.SpriteUv = mesh.SpriteUv.sub_px(uvs.frame, 0.02f32, 6.02f32, 2.98f32, 15.98f32)
+    let b1: mesh.SpriteUv = mesh.SpriteUv.sub_px(uvs.frame, 3.02f32, 6.02f32, 5.98f32, 15.98f32)
+    let b2: mesh.SpriteUv = mesh.SpriteUv.sub_px(uvs.frame, 6.02f32, 6.02f32, 8.98f32, 15.98f32)
+    let b3: mesh.SpriteUv = mesh.SpriteUv.sub_px(uvs.frame, 9.02f32, 6.02f32, 11.98f32, 15.98f32)
+    let conn_uv: mesh.SpriteUv = mesh.SpriteUv.sub_px(uvs.frame, 0.02f32, 0.02f32, 9.98f32, 5.98f32)
     let mx: u8 = mesh.FACE_MASK_ALL & ~(mesh.FACE_MASK_WEST | mesh.FACE_MASK_EAST)
     let my: u8 = mesh.FACE_MASK_ALL & ~(mesh.FACE_MASK_DOWN | mesh.FACE_MASK_UP)
     let mz: u8 = mesh.FACE_MASK_ALL & ~(mesh.FACE_MASK_NORTH | mesh.FACE_MASK_SOUTH)
-    let a: u8 = 0u8
-    while a < 2u8 {
-        let a0: f32 = if a == 0u8 { 0.0f32 } else { 13.0f32 }
-        let b: u8 = 0u8
-        while b < 2u8 {
-            let b0: f32 = if b == 0u8 { 0.0f32 } else { 13.0f32 }
-            quads += vb.emit_box_px_auto_uv(3.0f32, a0, b0, 13.0f32, a0 + 3.0f32, b0 + 3.0f32, f_frame, mx, MEK_MAT_FRAME, tier_u8)
-            quads += vb.emit_box_px_auto_uv(a0, 3.0f32, b0, a0 + 3.0f32, 13.0f32, b0 + 3.0f32, f_frame, my, MEK_MAT_FRAME, tier_u8)
-            quads += vb.emit_box_px_auto_uv(a0, b0, 3.0f32, a0 + 3.0f32, b0 + 3.0f32, 13.0f32, f_frame, mz, MEK_MAT_FRAME, tier_u8)
-            b += 1u8
-        }
-        a += 1u8
-    }
+    // X-axis bars: frame1, frame7, frame8, frame10.
+    quads += mpb_emit_box_px_rot(mut vb, 3.0f32, 13.0f32, 0.0f32, 13.0f32, 16.0f32, 3.0f32,
+        mesh.FaceUvs { faces: [b2, b0, b1, b3, b0, b0] }, [1u8, 1u8, 1u8, 1u8, 0u8, 0u8], mx, MEK_MAT_FRAME, tier_u8)
+    quads += mpb_emit_box_px_rot(mut vb, 3.0f32, 0.0f32, 0.0f32, 13.0f32, 3.0f32, 3.0f32,
+        mesh.FaceUvs { faces: [b0, b2, b3, b1, b0, b0] }, [3u8, 3u8, 3u8, 3u8, 0u8, 0u8], mx, MEK_MAT_FRAME, tier_u8)
+    quads += mpb_emit_box_px_rot(mut vb, 3.0f32, 13.0f32, 13.0f32, 13.0f32, 16.0f32, 16.0f32,
+        mesh.FaceUvs { faces: [b2, b0, b3, b1, b0, b0] }, [3u8, 3u8, 3u8, 3u8, 0u8, 0u8], mx, MEK_MAT_FRAME, tier_u8)
+    quads += mpb_emit_box_px_rot(mut vb, 3.0f32, 0.0f32, 13.0f32, 13.0f32, 3.0f32, 16.0f32,
+        mesh.FaceUvs { faces: [b0, b2, b1, b3, b0, b0] }, [1u8, 1u8, 1u8, 1u8, 0u8, 0u8], mx, MEK_MAT_FRAME, tier_u8)
+    // Y-axis bars: frame5, frame6, frame11, frame12.
+    quads += mpb_emit_box_px_rot(mut vb, 13.0f32, 3.0f32, 0.0f32, 16.0f32, 13.0f32, 3.0f32,
+        mesh.FaceUvs { faces: [b0, b0, b0, b2, b3, b1] }, [0u8; 6], my, MEK_MAT_FRAME, tier_u8)
+    quads += mpb_emit_box_px_rot(mut vb, 0.0f32, 3.0f32, 13.0f32, 3.0f32, 13.0f32, 16.0f32,
+        mesh.FaceUvs { faces: [b0, b0, b2, b0, b1, b3] }, [0u8; 6], my, MEK_MAT_FRAME, tier_u8)
+    quads += mpb_emit_box_px_rot(mut vb, 0.0f32, 3.0f32, 0.0f32, 3.0f32, 13.0f32, 3.0f32,
+        mesh.FaceUvs { faces: [b0, b0, b1, b3, b0, b2] }, [0u8; 6], my, MEK_MAT_FRAME, tier_u8)
+    quads += mpb_emit_box_px_rot(mut vb, 13.0f32, 3.0f32, 13.0f32, 16.0f32, 13.0f32, 16.0f32,
+        mesh.FaceUvs { faces: [b0, b0, b3, b1, b2, b0] }, [0u8; 6], my, MEK_MAT_FRAME, tier_u8)
+    // Z-axis bars: frame2, frame3, frame4, frame9.
+    quads += mpb_emit_box_px_rot(mut vb, 13.0f32, 13.0f32, 3.0f32, 16.0f32, 16.0f32, 13.0f32,
+        mesh.FaceUvs { faces: [b2, b0, b0, b0, b3, b1] }, [2u8, 2u8, 0u8, 0u8, 3u8, 3u8], mz, MEK_MAT_FRAME, tier_u8)
+    quads += mpb_emit_box_px_rot(mut vb, 13.0f32, 0.0f32, 3.0f32, 16.0f32, 3.0f32, 13.0f32,
+        mesh.FaceUvs { faces: [b0, b2, b0, b0, b1, b3] }, [0u8, 0u8, 0u8, 0u8, 1u8, 1u8], mz, MEK_MAT_FRAME, tier_u8)
+    quads += mpb_emit_box_px_rot(mut vb, 0.0f32, 13.0f32, 3.0f32, 3.0f32, 16.0f32, 13.0f32,
+        mesh.FaceUvs { faces: [b2, b0, b0, b0, b1, b3] }, [0u8, 0u8, 0u8, 0u8, 1u8, 1u8], mz, MEK_MAT_FRAME, tier_u8)
+    quads += mpb_emit_box_px_rot(mut vb, 0.0f32, 0.0f32, 3.0f32, 3.0f32, 3.0f32, 13.0f32,
+        mesh.FaceUvs { faces: [b0, b2, b0, b0, b3, b1] }, [2u8, 2u8, 0u8, 0u8, 3u8, 3u8], mz, MEK_MAT_FRAME, tier_u8)
 
     // 6 configurable side IO port plates (recessed bridge + outer plate + LED bezel).
     let dir: u8 = 0u8
@@ -2131,19 +2258,19 @@ pub fn mek_emit_energy_cube_mesh_v32(
             let is_out: bool = mode == .Output || mode == .InputOutput || mode == .Energy
             let led_mat: u8 = if is_out { MEK_MAT_PORT_OUTPUT } else { MEK_MAT_PORT_INPUT }
             // Recessed mounting bar strictly inside `[3.25..12.75]` cavity.
-            quads += mpb_emit_axis_box(
+            quads += mpb_emit_axis_box_aligned(
                 mut vb, dir, 6.0f32, 7.0f32, 4.75f32, 2.75f32,
-                uvs.frame, mesh.FACE_MASK_ALL & ~out_bit, MEK_MAT_FRAME, tier_u8,
+                conn_uv, conn_uv, mesh.FACE_MASK_ALL & ~out_bit, MEK_MAT_FRAME, tier_u8,
             )
             // Outer port housing (`[4..12]^2`, `dist 7.0..7.75`).
-            quads += mpb_emit_axis_box(
+            quads += mpb_emit_axis_box_aligned(
                 mut vb, dir, 7.0f32, 7.75f32, 4.0f32, 4.0f32,
-                uvs.port, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, tier_u8,
+                uvs.port, uvs.port, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, tier_u8,
             )
             // Raised LED mode bezel (`[6..10]^2`, `dist 7.75..8.0`).
-            quads += mpb_emit_axis_box(
+            quads += mpb_emit_axis_box_aligned(
                 mut vb, dir, 7.75f32, 8.0f32, 2.0f32, 2.0f32,
-                uvs.port_led, mesh.FACE_MASK_ALL & ~opp_bit, led_mat, tier_u8,
+                uvs.port_led, uvs.port_led, mesh.FACE_MASK_ALL & ~opp_bit, led_mat, tier_u8,
             )
             if is_out {
                 // Dual side LED pips on active output faces (matching upstream `led*1`/`led*2`).
@@ -2164,7 +2291,7 @@ pub fn mek_emit_energy_cube_mesh_v32(
     let eff: f32 = if tier == .Creative { 1.0f32 } else { mpb_clamp_unit(fill_ratio) }
     if eff > 0.0f32 {
         let r: f32 = 1.5f32 + 3.0f32 * eff
-        quads += vb.emit_box_px_auto_uv(
+        quads += vb.emit_box_px(
             8.0f32 - r, 8.0f32 - r, 8.0f32 - r,
             8.0f32 + r, 8.0f32 + r, 8.0f32 + r,
             mesh.FaceUvs.uniform(uvs.core),

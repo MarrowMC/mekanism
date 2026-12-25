@@ -12193,7 +12193,7 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
     }
 }
 
-priv fn mhk_on_world_render_instanced_body(mut live: MekLiveState, host_tick: u64) needs { marrow.Core, marrow.Gpu, marrow.Save } {
+priv fn mhk_on_world_render_instanced_body(mut live: MekLiveState, host_tick: u64) needs { marrow.Core, marrow.Assets, marrow.Gpu, marrow.Save } {
     if live.pending_gpu_release {
         live.pending_gpu_release = false
         MekRenderCache.release_gpu_handles(mut live.render_cache)
@@ -12250,7 +12250,7 @@ priv fn mhk_on_world_render_instanced_body(mut live: MekLiveState, host_tick: u6
 /// the resident `std.hot` `MekLiveState` (zero per-frame mesh rebuilds). Reads exact
 /// `(x, y, z, dim, partial_tick)` from `marrow.Gpu.camera_pose()` when `MEK_SAVE_KEY_RENDER_CAM`
 /// is absent.
-pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.Save } {
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Assets, marrow.Gpu, marrow.Save } {
     let host_tick: u64 = marrow.Core.tick()
     let h: u64 = mhk_load_handle()
     if h == 0u64 {

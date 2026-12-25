@@ -164,7 +164,7 @@ priv layer MiatNoopGpu(next_id: std.sync.Shared<std.sync.Mutex<u32>>): marrow.Gp
 }
 
 @budget(max_heap_allocs: 0)
-priv fn miat_budget_render_warm(mut cache: MekRenderCache, st: MekModState, t_sec: f32) -> u32 needs { marrow.Gpu } {
+priv fn miat_budget_render_warm(mut cache: MekRenderCache, st: MekModState, t_sec: f32) -> u32 needs { marrow.Gpu, marrow.Assets } {
     let rs: MekRenderStats = mek_submit_world_render(mut cache, st, t_sec, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     rs.meshes_registered
 }
