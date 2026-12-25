@@ -1725,6 +1725,11 @@ pub fn cardboard_unwrap(
             st.miner_drop_keys[pu] = pre_miner_dk
         }
     }
+    if mmh_standalone_energy_sink_cap(st, bk, st.world_payload[du]) > 0i64
+        && !mhk_block_has_explicit_port_cfg(st.ports, du)
+    {
+        mmh_apply_default_energy_sink_ports(mut st, dense, bk)
+    }
     true
 }
 

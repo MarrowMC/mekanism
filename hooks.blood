@@ -1172,6 +1172,16 @@ priv fn mhk_desired_endpoint(
         }
     }
 
+    if domain == marrow.PORT_DOMAIN_ENERGY {
+        let sink_cap: i64 = mmh_standalone_energy_sink_cap(st, bk, payload)
+        if sink_cap > 0i64 {
+            if pm == .Disabled || (kmask & MEK_PORT_MASK_ENERGY) == 0u8 {
+                return (marrow.PORT_ACCESS_NONE, 0i64)
+            }
+            return (mhk_port_mode_to_access(pm) & marrow.PORT_ACCESS_INSERT, sink_cap)
+        }
+    }
+
     (marrow.PORT_ACCESS_NONE, 0i64)
 }
 
@@ -1778,6 +1788,10 @@ priv fn mhk_insert_block_energy(
                 _ => 0i64,
             }
         }
+    }
+    if mmh_standalone_energy_sink_cap(st, bk, payload) > 0i64 {
+        let cap_amt: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ENERGY_FE) }
+        return mmh_standalone_energy_sink_insert(mut st, bk, payload, cap_amt, simulate)
     }
     0i64
 }

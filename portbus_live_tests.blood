@@ -966,3 +966,620 @@ test "mek_f5_canonical_xxh64_bridge_top_nibble_zero_and_storage_transfer" {
         assert !mhk_relay_transporter_item(mut live.state, tx_c, world_pool.DimPos.new(0i32, 9i32, 64i32, 0i32), bad_view, 5i64)
     }
 }
+
+priv const MPBT_STANDALONE_SINK_COUNT: u64 = 16u64
+
+priv const MPBT_STANDALONE_SINK_IDS: [str; 16] = [
+    "mekanism:digital_miner",
+    "mekanism:formulaic_assemblicator",
+    "mekanism:chargepad",
+    "mekanism:teleporter",
+    "mekanism:laser",
+    "mekanism:resistive_heater",
+    "mekanism:electric_pump",
+    "mekanism:fluidic_plenisher",
+    "mekanism:pigment_extractor",
+    "mekanism:pigment_mixer",
+    "mekanism:painting_machine",
+    "mekanism:nutritional_liquifier",
+    "mekanism:antiprotonic_nucleosynthesizer",
+    "mekanism:modification_station",
+    "mekanism:dimensional_stabilizer",
+    "mekanism:seismic_vibrator",
+]
+
+priv fn mpbt_standalone_sink_expected_cap(idx: u64) -> i64 {
+    match idx {
+        0u64 => MINER_BASE_CAP_FE,
+        1u64 => ASM_DEFAULT_ENERGY_CAP,
+        2u64 => CHARGEPAD_ENERGY_CAP,
+        3u64 => MMH_TP_BLOCK_ENERGY_CAP,
+        4u64 => MMH_LASER_CAP_FE,
+        5u64 => MMH_HEATER_CAP_FE,
+        6u64 => MMH_PUMP_CAP_FE,
+        7u64 => MMH_PUMP_CAP_FE,
+        8u64 => MMH_AUX_MACHINE_CAP_FE,
+        9u64 => MMH_AUX_MACHINE_CAP_FE,
+        10u64 => MMH_AUX_MACHINE_CAP_FE,
+        11u64 => MMH_AUX_MACHINE_CAP_FE,
+        12u64 => MMH_NUCLEO_CAP_FE,
+        13u64 => MMH_MOD_STATION_ENERGY_CAP,
+        14u64 => MMH_STABILIZER_CAP_FE,
+        15u64 => MMH_SEISMIC_CAP_FE,
+        _ => 0i64,
+    }
+}
+
+priv fn mpbt_read_sink_energy_at(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> (i64, i64) {
+    let .Some((_, _, bk, _, payload)) = mmh_lookup_world(st, dim, x, y, z) else {
+        assert false
+        return (-1i64, -1i64)
+    }
+    let pu: u64 = payload.to_u64()
+    match bk {
+        .DigitalMiner => (st.miners[pu].energy, st.miners[pu].energy_cap),
+        .FormulaicAssemblicator => (st.assemblicators[pu].energy, st.assemblicators[pu].energy_cap),
+        .Chargepad => (st.chargepads[pu].energy, st.chargepads[pu].energy_cap),
+        .Teleporter => (st.tp_blocks[pu].energy, st.tp_blocks[pu].energy_cap),
+        .Laser => (st.lasers[pu].energy, st.lasers[pu].energy_cap),
+        .ResistiveHeater => (st.heaters[pu].energy, st.heaters[pu].energy_cap),
+        .ElectricPump | .FluidicPlenisher => (st.pumps[pu].energy, st.pumps[pu].energy_cap),
+        .PigmentExtractor
+        | .PigmentMixer
+        | .PaintingMachine
+        | .NutritionalLiquifier
+        | .AntiprotonicNucleosynthesizer => (st.aux_machines[pu].energy, st.aux_machines[pu].energy_cap),
+        .ModificationStation | .DimensionalStabilizer | .SeismicVibrator => (st.utilities[pu].energy, st.utilities[pu].energy_cap),
+        _ => {
+            assert false
+            (-1i64, -1i64)
+        },
+    }
+}
+
+priv fn mpbt_zero_ports_at(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32) {
+    let .Some((_, dense, _, _, _)) = mmh_lookup_world(st, dim, x, y, z) else {
+        assert false
+        return
+    }
+    let du: u64 = dense.to_u64()
+    st.ports.modes[du] = [0u8; 6]
+    st.ports.kind_masks[du] = [0u8; 6]
+}
+
+priv fn mpbt_ev_place(ns: str, path: str, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 20u16
+    ev.player_id = 1u32
+    ev.dim = dim
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.block_hash = content.id_hash(ns, path)
+    ev
+}
+
+priv fn mpbt_ev_break(dim: i32, x: i32, y: i32, z: i32, flags: u32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 21u16
+    ev.player_id = 1u32
+    ev.dim = dim
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.flags = flags
+    ev
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mpbt_sink_insert_no_alloc(mut st: MekModState, bk: MekBlockKind, payload: u32, amount: i64) -> (i64, i64) {
+    let cap: i64 = mmh_standalone_energy_sink_cap(st, bk, payload)
+    let sim_acc: i64 = mmh_standalone_energy_sink_insert(mut st, bk, payload, amount, true)
+    let real_acc: i64 = mmh_standalone_energy_sink_insert(mut st, bk, payload, amount, false)
+    assert sim_acc == real_acc
+    (cap, real_acc)
+}
+
+test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let live: MekLiveState = MekLiveState.new()
+    let i: u64 = 0u64
+    while i < MPBT_STANDALONE_SINK_COUNT {
+        let x: i32 = (i * 4u64).to_i32()
+        assert MekLiveState.place_block(mut live, MPBT_STANDALONE_SINK_IDS[i], 0i32, x, 64i32, 0i32)
+        i += 1u64
+    }
+
+    // Non-sink standalone blocks must never register PORT_DOMAIN_ENERGY insert endpoints.
+    let non_sinks: [str; 9] = [
+        "mekanism:fuelwood_heater",
+        "mekanism:oredictionificator",
+        "mekanism:security_desk",
+        "mekanism:industrial_alarm",
+        "mekanism:laser_amplifier",
+        "mekanism:laser_tractor_beam",
+        "mekanism:logistical_sorter",
+        "mekanism:teleporter_frame",
+        "mekanismgenerators:advanced_solar_generator",
+    ]
+    let ni: u64 = 0u64
+    while ni < 9u64 {
+        let nx: i32 = (ni * 4u64).to_i32()
+        assert MekLiveState.place_block(mut live, non_sinks[ni], 0i32, nx, 64i32, 20i32)
+        ni += 1u64
+    }
+
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let (reg1, unreg1): (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        assert reg1 == (MPBT_STANDALONE_SINK_COUNT * 6u64).to_u32() && unreg1 == 0u32
+        let (reg2, unreg2): (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        assert reg2 == 0u32 && unreg2 == 0u32
+    }
+
+    i = 0u64
+    while i < MPBT_STANDALONE_SINK_COUNT {
+        let x: i32 = (i * 4u64).to_i32()
+        let want_cap: i64 = mpbt_standalone_sink_expected_cap(i)
+        let f: u8 = 0u8
+        while f < world_pool.FACE_COUNT {
+            let pv: marrow.PortView = mpbt_expect_port(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_ENERGY)
+            assert pv.owner_mod_slot == MPBT_SLOT_MEK
+            assert pv.access == marrow.PORT_ACCESS_INSERT
+            assert pv.capacity == want_cap
+            assert mpbt_port_absent(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_ITEM)
+            assert mpbt_port_absent(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_FLUID)
+            assert mpbt_port_absent(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_CHEMICAL)
+            f += 1u8
+        }
+        i += 1u64
+    }
+
+    ni = 0u64
+    while ni < 9u64 {
+        let nx: i32 = (ni * 4u64).to_i32()
+        let f: u8 = 0u8
+        while f < world_pool.FACE_COUNT {
+            assert mpbt_port_absent(sim, 0i32, nx, 64i32, 20i32, f, marrow.PORT_DOMAIN_ENERGY)
+            f += 1u8
+        }
+        ni += 1u64
+    }
+
+    // Slot 9 pushes into each sink's SOUTH inbox AND exposes an EXTRACT source on the EAST neighbor.
+    let fe_hash: u64 = 0x4645_0001u64
+    let push_amt: i64 = 5_000i64
+    let src_amt: i64 = 25_000i64
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
+    provide { marrow.SimHost(sim) } {
+        i = 0u64
+        while i < MPBT_STANDALONE_SINK_COUNT {
+            let x: i32 = (i * 4u64).to_i32()
+            assert marrow.WorldWrite.port_insert(0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, push_amt, false) == push_amt
+            // Insert-only endpoint must reject external extraction.
+            assert marrow.WorldWrite.port_extract(0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 1_000i64, false) == 0i64
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < MPBT_STANDALONE_SINK_COUNT {
+        let x: i32 = (i * 4u64).to_i32()
+        assert marrow.sim_port_register_full(
+            sim,
+            marrow.port_endpoint_key(0i32, x + 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY),
+            MPBT_SLOT_NEIGHBOR,
+            marrow.PORT_ACCESS_EXTRACT,
+            fe_hash,
+            0u32,
+            src_amt,
+            100_000i64,
+            0u32,
+        )
+        i += 1u64
+    }
+
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let moved: u32 = MekLiveState.step_port_bus(mut live)
+        assert moved == (MPBT_STANDALONE_SINK_COUNT * 2u64).to_u32()
+    }
+
+    // Verify exact conservation and capacity clamping for all 16 sinks.
+    let total_in: i64 = push_amt + src_amt
+    i = 0u64
+    while i < MPBT_STANDALONE_SINK_COUNT {
+        let x: i32 = (i * 4u64).to_i32()
+        let (en, cap): (i64, i64) = mpbt_read_sink_energy_at(live.state, 0i32, x, 64i32, 0i32)
+        let inbox: i64 = mpbt_expect_port(sim, 0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).amount
+        let nb_rem: i64 = mpbt_expect_port(sim, 0i32, x + 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount
+        let want_en: i64 = if total_in < cap { total_in } else { cap }
+        assert en == want_en
+        assert inbox == 0i64
+        assert en + inbox + nb_rem == total_in
+        i += 1u64
+    }
+
+    // Digital Miner GUI view reflects the newly stored 20,000 FE.
+    let mv: MekMinerView = mmh_build_miner_view(live.state, 0u64)
+    assert mv.energy == MINER_BASE_CAP_FE && mv.energy_cap == MINER_BASE_CAP_FE
+
+    // Excess pushed into a full Digital Miner stays in the owned inbox buffer without voiding.
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 7_500i64, false) == 7_500i64
+        // Large-buffer rate limit check: push 2,500,000 FE into Teleporter (idx 3, x = 12, currently 30,000 FE).
+        assert marrow.WorldWrite.port_insert(0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 2_500_000i64, false) == 2_500_000i64
+    }
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+    }
+    assert live.state.miners[0u64].energy == MINER_BASE_CAP_FE
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).amount == 7_500i64
+    assert live.state.tp_blocks[0u64].energy == 30_000i64 + MHK_PORT_MAX_ENERGY_FE
+    assert mpbt_expect_port(sim, 0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).amount == 2_500_000i64 - MHK_PORT_MAX_ENERGY_FE
+
+    // Uncapped drain (used on save/break/reconfig) absorbs the remaining 1,500,000 FE in one pass.
+    provide { marrow.SimHost(sim) } {
+        assert mhk_drain_block_ports(mut live, world_pool.DimPos.new(0i32, 12i32, 64i32, 0i32), true)
+    }
+    assert live.state.tp_blocks[0u64].energy == 2_530_000i64
+    assert mpbt_expect_port(sim, 0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
+}
+
+test "mek_port_bridge_all_standalone_energy_sinks_cube_and_cable_conservation" {
+    let st: MekModState = MekModState.new()
+    let init_fe: i64 = 10_000i64
+
+    // 1. Basic EnergyCube (SOUTH output) -> Basic UniversalCable -> each of the 16 standalone sinks.
+    let i: u64 = 0u64
+    while i < MPBT_STANDALONE_SINK_COUNT {
+        let x: i32 = (i * 4u64).to_i32()
+        assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, x, 64i32, 0i32)
+        assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, x, 64i32, 1i32)
+        assert mek_on_block_place(mut st, MPBT_STANDALONE_SINK_IDS[i], 0i32, x, 64i32, 2i32)
+        st.energy_cubes.cubes[i].energy = init_fe
+        i += 1u64
+    }
+
+    // 2. Creative EnergyCube (max_rate == I64_MAX) directly adjacent to each of the 16 sinks.
+    i = 0u64
+    while i < MPBT_STANDALONE_SINK_COUNT {
+        let x: i32 = (i * 4u64).to_i32()
+        assert mek_on_block_place(mut st, "mekanism:creative_energy_cube", 0i32, x, 64i32, 10i32)
+        assert mek_on_block_place(mut st, MPBT_STANDALONE_SINK_IDS[i], 0i32, x, 64i32, 11i32)
+        i += 1u64
+    }
+
+    // 3. Direct Basic EnergyCube -> nearly full Digital Miner (clamps and conserves exact FE).
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, 20i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 0i32, 64i32, 21i32)
+    let .Some(clamp_cube) = find_energy_cube_at(st, 0i32, 0i32, 64i32, 20i32) else { assert false; return }
+    let .Some(clamp_miner) = mek_find_miner_at(st, 0i32, 0i32, 64i32, 21i32) else { assert false; return }
+    st.energy_cubes.cubes[clamp_cube].energy = 25_000i64
+    st.miners[clamp_miner].energy = MINER_BASE_CAP_FE - 1_000i64
+
+    // 4. Non-output EAST face of Basic EnergyCube and non-generator EnrichmentChamber must not feed miner.
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 10i32, 64i32, 20i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 11i32, 64i32, 20i32)
+    let .Some(in_cube) = find_energy_cube_at(st, 0i32, 10i32, 64i32, 20i32) else { assert false; return }
+    let .Some(in_miner) = mek_find_miner_at(st, 0i32, 11i32, 64i32, 20i32) else { assert false; return }
+    st.energy_cubes.cubes[in_cube].energy = 10_000i64
+
+    assert mek_on_block_place(mut st, "mekanism:enrichment_chamber", 0i32, 20i32, 64i32, 20i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 21i32, 64i32, 20i32)
+    let .Some(enr_miner) = mek_find_miner_at(st, 0i32, 21i32, 64i32, 20i32) else { assert false; return }
+    st.machines.energy[0u64] = 8_000i64
+
+    // 5. WindGenerator directly adjacent to Digital Miner transfers FE with exact conservation.
+    assert mek_on_block_place(mut st, "mekanismgenerators:wind_generator", 0i32, 30i32, 64i32, 20i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 31i32, 64i32, 20i32)
+    let .Some(gen_miner) = mek_find_miner_at(st, 0i32, 31i32, 64i32, 20i32) else { assert false; return }
+    st.machines.energy[1u64] = 6_500i64
+
+    let step: u64 = 0u64
+    while step < 4u64 {
+        mek_step_port_transfers(mut st)
+        step += 1u64
+    }
+
+    let north: u8 = graph.dir_bit(graph.DIR_NORTH)
+    let south: u8 = graph.dir_bit(graph.DIR_SOUTH)
+    i = 0u64
+    while i < MPBT_STANDALONE_SINK_COUNT {
+        let x: i32 = (i * 4u64).to_i32()
+        let .Some(node) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(x, 64i32, 1i32)) else { assert false; return }
+        assert mek_transmitter_conn_mask(st, node) == (north | south)
+        let cable_fe: i64 = match TransmitterGrid.cluster_of(st.transmitters, node) {
+            .Some(cb) => cb.stored,
+            .None => 0i64,
+        }
+        let (sink_fe, _): (i64, i64) = mpbt_read_sink_energy_at(st, 0i32, x, 64i32, 2i32)
+        assert sink_fe > 0i64
+        assert st.energy_cubes.cubes[i].energy + cable_fe + sink_fe == init_fe
+
+        let (cr_fe, cr_cap): (i64, i64) = mpbt_read_sink_energy_at(st, 0i32, x, 64i32, 11i32)
+        assert cr_fe == cr_cap && cr_cap == mpbt_standalone_sink_expected_cap(i)
+        i += 1u64
+    }
+
+    assert st.miners[clamp_miner].energy == MINER_BASE_CAP_FE
+    assert st.energy_cubes.cubes[clamp_cube].energy == 24_000i64
+    assert st.miners[in_miner].energy == 0i64 && st.energy_cubes.cubes[in_cube].energy == 10_000i64
+    assert st.miners[enr_miner].energy == 0i64 && st.machines.energy[0u64] == 8_000i64
+    assert st.miners[gen_miner].energy == 6_500i64 && st.machines.energy[1u64] == 0i64
+
+    // 6. Default SidePortTable masks preserve non-energy transmitter endpoint arms.
+    let conn: MekModState = MekModState.new()
+    let east: u8 = graph.dir_bit(graph.DIR_EAST)
+    let west: u8 = graph.dir_bit(graph.DIR_WEST)
+    assert mek_on_block_place(mut conn, "mekanism:basic_logistical_transporter", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut conn, "mekanism:digital_miner", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut conn, "mekanism:formulaic_assemblicator", 0i32, -1i32, 64i32, 0i32)
+    let .Some(lt) = TransmitterGrid.node_at(conn.transmitters, 0i32, graph.pack_pos(0i32, 64i32, 0i32)) else { assert false; return }
+    assert mek_transmitter_conn_mask(conn, lt) == (east | west)
+
+    assert mek_on_block_place(mut conn, "mekanism:basic_mechanical_pipe", 0i32, 10i32, 64i32, 0i32)
+    assert mek_on_block_place(mut conn, "mekanism:fluidic_plenisher", 0i32, 11i32, 64i32, 0i32)
+    assert mek_on_block_place(mut conn, "mekanism:nutritional_liquifier", 0i32, 9i32, 64i32, 0i32)
+    let .Some(mp) = TransmitterGrid.node_at(conn.transmitters, 0i32, graph.pack_pos(10i32, 64i32, 0i32)) else { assert false; return }
+    assert mek_transmitter_conn_mask(conn, mp) == (east | west)
+
+    assert mek_on_block_place(mut conn, "mekanism:basic_pressurized_tube", 0i32, 20i32, 64i32, 0i32)
+    assert mek_on_block_place(mut conn, "mekanism:pigment_mixer", 0i32, 21i32, 64i32, 0i32)
+    assert mek_on_block_place(mut conn, "mekanism:painting_machine", 0i32, 19i32, 64i32, 0i32)
+    assert mek_on_block_place(mut conn, "mekanism:pigment_extractor", 0i32, 20i32, 64i32, -1i32)
+    assert mek_on_block_place(mut conn, "mekanism:antiprotonic_nucleosynthesizer", 0i32, 20i32, 64i32, 1i32)
+    let .Some(pt) = TransmitterGrid.node_at(conn.transmitters, 0i32, graph.pack_pos(20i32, 64i32, 0i32)) else { assert false; return }
+    assert mek_transmitter_conn_mask(conn, pt) == (east | west | north | south)
+}
+
+test "mek_standalone_energy_sinks_bounds_overflow_and_side_rules" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let live: MekLiveState = MekLiveState.new()
+    assert MekLiveState.place_block(mut live, "mekanism:digital_miner", 0i32, 0i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:formulaic_assemblicator", 0i32, 4i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:chargepad", 0i32, 8i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:teleporter", 0i32, 12i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:fuelwood_heater", 0i32, 16i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:security_desk", 0i32, 20i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:laser_amplifier", 0i32, 24i32, 64i32, 0i32)
+
+    let pos0: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+    // Zero, negative, and out-of-bounds payload guards.
+    assert insert_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, 0i64) == 0i64
+    assert insert_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, -1i64) == 0i64
+    assert insert_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, std.i64.MIN) == 0i64
+    assert mhk_insert_block_energy(mut live.state, .DigitalMiner, 0u32, pos0, std.i64.MIN, false, true) == 0i64
+    assert mhk_insert_block_energy(mut live.state, .DigitalMiner, MEK_WORLD_PAYLOAD_NONE, pos0, 1_000i64, false, true) == 0i64
+    assert mpbr_insert_energy_in(mut live.state, .DigitalMiner, 0u32, pos0, 0i64) == 0i64
+    assert mpbr_insert_energy_in(mut live.state, .DigitalMiner, 0u32, pos0, -50i64) == 0i64
+    assert mpbr_insert_energy_in(mut live.state, .DigitalMiner, MEK_WORLD_PAYLOAD_NONE, pos0, 1_000i64) == 0i64
+    assert live.state.miners[0u64].energy == 0i64
+
+    // Zero-allocation simulate + commit and overflow-safe clamping at std.i64.MAX / MIN.
+    assert mpbt_sink_insert_no_alloc(mut live.state, .DigitalMiner, 0u32, 500i64) == (MINER_BASE_CAP_FE, 500i64)
+    assert mhk_insert_block_energy(mut live.state, .DigitalMiner, 0u32, pos0, std.i64.MAX, true, false) == MINER_BASE_CAP_FE - 500i64
+    assert live.state.miners[0u64].energy == 500i64
+    assert mpbr_insert_energy_in(mut live.state, .DigitalMiner, 0u32, pos0, std.i64.MAX) == MINER_BASE_CAP_FE - 500i64
+    assert live.state.miners[0u64].energy == MINER_BASE_CAP_FE
+    assert insert_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, std.i64.MAX) == 0i64
+
+    // Corrupted negative or overfilled buffer fails closed without i64 overflow.
+    live.state.miners[0u64].energy = std.i64.MIN
+    assert mmh_standalone_energy_sink_insert(mut live.state, .DigitalMiner, 0u32, std.i64.MAX, false) == 0i64
+    assert live.state.miners[0u64].energy == std.i64.MIN
+    live.state.miners[0u64].energy = MINER_BASE_CAP_FE + 10i64
+    assert mmh_standalone_energy_sink_insert(mut live.state, .DigitalMiner, 0u32, 100i64, false) == 0i64
+    live.state.miners[0u64].energy_cap = std.i64.MAX
+    live.state.miners[0u64].energy = 1i64
+    assert mmh_standalone_energy_sink_insert(mut live.state, .DigitalMiner, 0u32, std.i64.MAX, false) == std.i64.MAX - 1i64
+    assert live.state.miners[0u64].energy == std.i64.MAX
+    live.state.miners[0u64].energy_cap = MINER_BASE_CAP_FE
+    live.state.miners[0u64].energy = 0i64
+
+    // FormulaicAssemblicator, Chargepad, and Teleporter accept via insert_block_energy; sinks reject extract.
+    assert insert_block_energy(mut live.state, 0i32, 4i32, 64i32, 0i32, std.i64.MAX) == ASM_DEFAULT_ENERGY_CAP
+    assert insert_block_energy(mut live.state, 0i32, 8i32, 64i32, 0i32, std.i64.MAX) == CHARGEPAD_ENERGY_CAP
+    assert mhk_insert_block_energy(mut live.state, .Teleporter, 0u32, world_pool.DimPos.new(0i32, 12i32, 64i32, 0i32), std.i64.MAX, false, false) == MHK_PORT_MAX_ENERGY_FE
+    assert insert_block_energy(mut live.state, 0i32, 12i32, 64i32, 0i32, std.i64.MAX) == MMH_TP_BLOCK_ENERGY_CAP - MHK_PORT_MAX_ENERGY_FE
+    assert extract_block_energy(mut live.state, 0i32, 4i32, 64i32, 0i32, 1_000i64) == 0i64
+    assert extract_block_energy(mut live.state, 0i32, 8i32, 64i32, 0i32, 1_000i64) == 0i64
+    assert extract_block_energy(mut live.state, 0i32, 12i32, 64i32, 0i32, 1_000i64) == 0i64
+
+    // Non-sinks reject energy insertion even if a utility's in-memory energy_cap is mutated.
+    live.state.utilities[0u64].energy_cap = 10_000i64
+    assert insert_block_energy(mut live.state, 0i32, 16i32, 64i32, 0i32, 1_000i64) == 0i64
+    assert insert_block_energy(mut live.state, 0i32, 20i32, 64i32, 0i32, 1_000i64) == 0i64
+    assert insert_block_energy(mut live.state, 0i32, 24i32, 64i32, 0i32, 1_000i64) == 0i64
+
+    // Non-accepting face rules on Digital Miner at (0, 64, 0):
+    // NORTH = Disabled, EAST = Output (energy), WEST = Input (item-only), UP = wrench-disabled,
+    // SOUTH = InputOutput (energy -> insert-only on PortBus), DOWN = Energy (-> insert-only).
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u8, .Disabled)
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_EAST, MEK_PORT_MASK_ENERGY, .Output)
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .Input)
+    assert set_block_wrench_disabled(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_UP, true)
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_SOUTH, MEK_PORT_MASK_ENERGY, .InputOutput)
+    assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_DOWN, MEK_PORT_MASK_ENERGY, .Energy)
+
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+    }
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ENERGY)
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_INSERT
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_INSERT
+
+    // External sources on all 4 blocked faces must not transfer; Creative cubes on blocked faces must not either.
+    let fe_hash: u64 = 0x4645_0001u64
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 64i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, fe_hash, 0u32, 5_000i64, 5_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_BOTH, fe_hash, 0u32, 5_000i64, 50_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, fe_hash, 0u32, 5_000i64, 5_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 65i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, fe_hash, 0u32, 5_000i64, 5_000i64, 0u32)
+    live.state.miners[0u64].energy = 2_000i64
+    provide { marrow.SimHost(sim) } {
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+    }
+    assert live.state.miners[0u64].energy == 2_000i64
+    assert mpbt_expect_port(sim, 0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 5_000i64
+
+    // Disabling all 6 faces at runtime unregisters all 6 endpoints without silently re-enabling them.
+    assert set_block_wrench_disabled(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_UP, false)
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, f, 0u8, .Disabled)
+        f += 1u8
+    }
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+    }
+    f = 0u8
+    while f < world_pool.FACE_COUNT {
+        assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, f, marrow.PORT_DOMAIN_ENERGY)
+        f += 1u8
+    }
+
+    // Intra-mod port_bridge also respects disabled, output, item-only, and wrench-disabled faces.
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 0i32, 64i32, 0i32)
+    assert set_block_port_mode(mut st, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u8, .Disabled)
+    assert set_block_port_mode(mut st, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_EAST, MEK_PORT_MASK_ENERGY, .Output)
+    assert set_block_port_mode(mut st, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .Input)
+    assert set_block_wrench_disabled(mut st, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_UP, true)
+    assert mek_on_block_place(mut st, "mekanism:creative_energy_cube", 0i32, 0i32, 64i32, -1i32)
+    assert mek_on_block_place(mut st, "mekanism:creative_energy_cube", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:creative_energy_cube", 0i32, -1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:creative_energy_cube", 0i32, 0i32, 65i32, 0i32)
+    // Empty Basic EnergyCube adjacent to the miner's Output face must not drain the miner either.
+    assert set_block_port_mode(mut st, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_SOUTH, MEK_PORT_MASK_ENERGY, .Output)
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, 1i32)
+    st.miners[0u64].energy = 1_234i64
+    mek_step_port_transfers(mut st)
+    assert st.miners[0u64].energy == 1_234i64
+    let .Some(empty_cube) = find_energy_cube_at(st, 0i32, 0i32, 64i32, 1i32) else { assert false; return }
+    assert st.energy_cubes.cubes[empty_cube].energy == 0i64
+}
+
+test "mek_standalone_energy_sinks_legacy_save_cardboard_and_hook_lifecycle" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let seed: MekLiveState = MekLiveState.new()
+    // 1. Legacy Digital Miner with all-zero ports (pre-fix save) and UP wrench-disabled.
+    assert MekLiveState.place_block(mut seed, "mekanism:digital_miner", 0i32, 0i32, 64i32, 0i32)
+    seed.state.miners[0u64].energy = 3_500i64
+    mpbt_zero_ports_at(mut seed.state, 0i32, 0i32, 64i32, 0i32)
+    assert set_block_wrench_disabled(mut seed.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_UP, true)
+
+    // 2. Legacy Teleporter with all-zero ports fed by Creative EnergyCube -> UniversalCable.
+    assert MekLiveState.place_block(mut seed, "mekanism:creative_energy_cube", 0i32, 10i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut seed, "mekanism:basic_universal_cable", 0i32, 10i32, 64i32, 1i32)
+    assert MekLiveState.place_block(mut seed, "mekanism:teleporter", 0i32, 10i32, 64i32, 2i32)
+    mpbt_zero_ports_at(mut seed.state, 0i32, 10i32, 64i32, 2i32)
+
+    // 3. FormulaicAssemblicator with WEST explicitly disabled (other 5 faces stay Input).
+    assert MekLiveState.place_block(mut seed, "mekanism:formulaic_assemblicator", 0i32, 20i32, 64i32, 0i32)
+    assert set_block_port_mode(mut seed.state, 0i32, 20i32, 64i32, 0i32, world_pool.FACE_WEST, 0u8, .Disabled)
+
+    // 4. Chargepad with all 6 faces explicitly disabled using MEK_PORT_MASK_ENERGY mask.
+    assert MekLiveState.place_block(mut seed, "mekanism:chargepad", 0i32, 30i32, 64i32, 0i32)
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        assert set_block_port_mode(mut seed.state, 0i32, 30i32, 64i32, 0i32, f, MEK_PORT_MASK_ENERGY, .Disabled)
+        f += 1u8
+    }
+
+    // Legacy Cardboard Box snapshot with all-zero ports backfills default input ports on unwrap.
+    let cb_st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut cb_st, "mekanism:digital_miner", 0i32, 0i32, 64i32, 0i32)
+    cb_st.miners[0u64].energy = 4_000i64
+    mpbt_zero_ports_at(mut cb_st, 0i32, 0i32, 64i32, 0i32)
+    let .Some(cb_snap) = cardboard_wrap(mut cb_st, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    assert cardboard_unwrap(mut cb_st, 0i32, 0i32, 64i32, 0i32, cb_snap.view_of())
+    assert mek_on_block_place(mut cb_st, "mekanism:creative_energy_cube", 0i32, 0i32, 64i32, -1i32)
+    mek_step_port_transfers(mut cb_st)
+    assert cb_st.miners[0u64].energy == MINER_BASE_CAP_FE
+
+    // External slot 9 energy source east of the legacy Digital Miner.
+    let fe_hash: u64 = 0x4645_0001u64
+    assert marrow.sim_port_register_full(
+        sim,
+        marrow.port_endpoint_key(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY),
+        MPBT_SLOT_NEIGHBOR,
+        marrow.PORT_ACCESS_EXTRACT,
+        fe_hash,
+        0u32,
+        10_000i64,
+        10_000i64,
+        0u32,
+    )
+
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        assert MekLiveState.save_world(mut seed)
+        on_init()
+        assert on_world_load()
+
+        // Legacy miner: 5 faces registered, UP still wrench-disabled.
+        assert mpbt_port_absent(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ENERGY)
+        assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_INSERT
+        // Legacy teleporter: all 6 faces registered.
+        assert mpbt_expect_port(sim, 0i32, 10i32, 64i32, 2i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_INSERT
+        // Custom side configs preserved.
+        assert mpbt_port_absent(sim, 0i32, 20i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+        assert mpbt_expect_port(sim, 0i32, 20i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY).access == marrow.PORT_ACCESS_INSERT
+        let cf: u8 = 0u8
+        while cf < world_pool.FACE_COUNT {
+            assert mpbt_port_absent(sim, 0i32, 30i32, 64i32, 0i32, cf, marrow.PORT_DOMAIN_ENERGY)
+            cf += 1u8
+        }
+
+        let snap0: MekPortBusSnapshot = mek_live_port_snapshot()
+        let t: u64 = 0u64
+        while t < 3u64 {
+            let _: u64 = on_server_tick()
+            t += 1u64
+        }
+        let snap1: MekPortBusSnapshot = mek_live_port_snapshot()
+        assert snap1.register_calls == snap0.register_calls && snap1.unregister_calls == 0u64
+
+        assert mpbt_expect_port(sim, 0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
+        let h: u64 = mpbt_load_live_handle()
+        assert h != 0u64
+        if mhk_test_claim_live(h) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].energy == 13_500i64
+            assert live.state.tp_blocks[0u64].energy > 0i64
+            mhk_test_put_live(h, move live)
+        } else {
+            assert false
+        }
+
+        // Canonical on_block_place registers 6 endpoints; on_block_break unregisters all 6.
+        marrow.sim_set_event_context(sim, mpbt_ev_place(MEK_NS, "digital_miner", 0i32, 40i32, 64i32, 0i32))
+        on_block_place()
+        let snap2: MekPortBusSnapshot = mek_live_port_snapshot()
+        assert snap2.registered_count == snap1.registered_count + 6u64
+        assert mpbt_expect_port(sim, 0i32, 40i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).capacity == MINER_BASE_CAP_FE
+
+        marrow.sim_set_event_context(sim, mpbt_ev_break(0i32, 40i32, 64i32, 0i32, MHK_EV_FLAG_CREATIVE | MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        let snap3: MekPortBusSnapshot = mek_live_port_snapshot()
+        assert snap3.registered_count == snap1.registered_count
+        let bf: u8 = 0u8
+        while bf < world_pool.FACE_COUNT {
+            assert mpbt_port_absent(sim, 0i32, 40i32, 64i32, 0i32, bf, marrow.PORT_DOMAIN_ENERGY)
+            bf += 1u8
+        }
+
+        on_shutdown()
+    }
+}
