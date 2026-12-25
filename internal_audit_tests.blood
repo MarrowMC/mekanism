@@ -1869,12 +1869,13 @@ test "miat_slot_item_view_canonical_key_and_count" {
     assert found_sdk
 }
 
-priv layer MiatErrSave(code: i64) : marrow.Save {
+priv layer MiatErrSave(code: i64) : marrow.Save needs { marrow.Save } {
     fn save_blob(_key: u64, _data: [u8]) -> bool { false }
     fn load_blob(_key: u64, mut _out: [u8]) -> i64 { code }
     fn mark_dirty() {}
     fn cfg_get(_key: str, fallback: str) -> str { fallback.clone() }
     fn cfg_set(_key: str, _val: str) {}
+    ..
 }
 
 priv fn miat_make_cube_mcp1_bytes(energy: i64) -> Vec<u8> {
@@ -2479,7 +2480,7 @@ priv layer MiatFailKeySave(
     sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     fail_key: u64,
     err_code: i64,
-): marrow.Save {
+): marrow.Save needs { marrow.Save } {
     fn save_blob(key: u64, data: [u8]) -> bool {
         let copied: Vec<u8> = mhk_copy_vec_u8(data)
         std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
@@ -2520,6 +2521,7 @@ priv layer MiatFailKeySave(
             s.config.insert(key.clone(), val.clone())
         })
     }
+    ..
 }
 
 priv fn miat_read_u64_shared(c: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
@@ -5156,8 +5158,22 @@ test "miat_foreign_components_after_a_shutdown_without_a_host_answer" {
     marrow.sim_set_active_mod_slot(sim, 9u16)
     let raw_a: Vec<u8> = miat_damage_patch(5i32)
     // Larger than `component_export` and `component_intern` allow, like a full shulker box.
+    // Valid named-root NBT compound holding a 70,000-byte TAG_Byte_Array ("d") for SimHost MCP1 validation.
+    let big_nbt: Vec<u8> = Vec.filled<u8>(70_012u64, 0x5Au8)
+    big_nbt[0u64] = 0x0Au8
+    big_nbt[1u64] = 0x00u8
+    big_nbt[2u64] = 0x00u8
+    big_nbt[3u64] = 0x07u8
+    big_nbt[4u64] = 0x00u8
+    big_nbt[5u64] = 0x01u8
+    big_nbt[6u64] = 0x64u8
+    big_nbt[7u64] = 0x00u8
+    big_nbt[8u64] = 0x01u8
+    big_nbt[9u64] = 0x11u8
+    big_nbt[10u64] = 0x70u8
+    big_nbt[70_011u64] = 0x00u8
     let big: component.ComponentPatch = component.ComponentPatch.new()
-    component.ComponentPatch.set_key(mut big, component.KEY_CUSTOM_DATA, Vec.filled<u8>(70_000u64, 0x5Au8).view_of())
+    component.ComponentPatch.set_key(mut big, component.KEY_CUSTOM_DATA, big_nbt.view_of())
     let .Some(raw_b) = component.encode_patch_checked(big) else { assert false; return }
     assert raw_b.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES
     let pick: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(content.id_hash(MC_NS, "diamond_pickaxe")), 0u32)
