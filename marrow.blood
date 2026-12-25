@@ -2,9 +2,9 @@
 Mod {
     id: "mekanism"
     name: "Mekanism (Unofficial Marrow Port)"
-    version: "0.0.6"
+    version: "0.0.7"
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     caps: [.Machine, .Gen, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net]
     hooks: [
