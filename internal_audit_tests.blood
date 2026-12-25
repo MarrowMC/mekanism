@@ -4887,3 +4887,741 @@ test "miat_machine_save_v1_migrates_chemical_infuser_sulfuric_acid_vapor" {
     assert v2_dec.chem_in2_key[inf_fwd] == legacy_wv
     assert v2_dec.chem_in_key[inf_rev] == legacy_wv
 }
+
+// Host that takes `component_intern` but never answers `component_merge`.
+priv layer MiatNoMergeWorldWrite(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>): marrow.WorldWrite needs { marrow.WorldWrite } {
+    fn component_merge(_base_meta_id: u32, _overlay_mcp1: [u8]) -> u32 {
+        0u32
+    }
+    ..
+}
+
+priv fn miat_damage_patch(damage: i32) -> Vec<u8> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, component.KEY_DAMAGE, component.encode_i32_payload(damage).view_of())
+    component.encode_patch_checked(p) ?? Vec.new<u8>()
+}
+
+priv fn miat_host_bytes_are(item_bits: u64, raw: [u8]) -> bool needs { marrow.WorldRead } {
+    let out: Vec<u8> = Vec.filled<u8>(raw.len(), 0u8)
+    let n: i64 = marrow.WorldRead.component_read(resource.key_meta_hash(resource.key_from_bits(item_bits)), 0u64, mut out.view_of_mut())
+    n == raw.len().to_i64() && std.bytes.eq(out.view_of(), raw)
+}
+
+test "miat_foreign_components_follow_their_item_across_a_reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    let raw_a: Vec<u8> = miat_damage_patch(5i32)
+    let raw_b: Vec<u8> = miat_damage_patch(9i32)
+    let freq: QioFreqKey = QioFreqKey.public(0x5149_4F41u64)
+    let pick: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(content.id_hash(MC_NS, "diamond_pickaxe")), 0u32)
+    let mid_a: u32 = 0u32
+    let mid_b: u32 = 0u32
+    provide { marrow.SimHost(sim) } {
+        mid_a = marrow.WorldWrite.component_merge(0u32, raw_a.view_of())
+        mid_b = marrow.WorldWrite.component_merge(0u32, raw_b.view_of())
+        assert mid_a != 0u32 && mid_b != 0u32 && mid_a != mid_b
+        let tool_a: resource.ResourceKey = resource.key_with_meta(pick, mid_a)
+        let tool_b: resource.ResourceKey = resource.key_with_meta(pick, mid_b)
+        mek_reset_live_state()
+        on_init()
+        assert !on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:ultimate_enriching_factory", 0i32, 1i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:basic_bin", 0i32, 5i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:personal_chest", 0i32, 9i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:enrichment_chamber", 0i32, 13i32, 64i32, 0i32)
+            let .Some(fi) = find_machine_at_dim(live.state, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+            let .Some(ci) = find_machine_at_dim(live.state, 0i32, 13i32, 64i32, 0i32) else { assert false; return }
+            resource.Inventory.set(mut live.state.machines.input_inv[fi], 0u64, resource.stack_new(tool_a, 1i64))
+            resource.Inventory.set(mut live.state.machines.output_inv[fi], 1u64, resource.stack_new(tool_b, 1i64))
+            resource.Inventory.set(mut live.state.machines.input_inv[ci], 0u64, resource.stack_new(tool_b, 1i64))
+            live.state.bins[0u64].item_key = tool_a.bits
+            live.state.bins[0u64].count = 3i64
+            resource.Inventory.set(mut live.state.personal_storages[0u64].inv, 4u64, resource.stack_new(tool_b, 1i64))
+            assert MekLiveState.wrap_cardboard_box(mut live, 0i32, 13i32, 64i32, 0i32)
+            let _: u32 = QioManager.mount_drive(mut live.state.qio, freq, qio_new_drive(.Base, 1u64, 2u64))
+            assert QioManager.insert(mut live.state.qio, freq, tool_a, 1i64, false) == 1i64
+            assert QioManager.insert(mut live.state.qio, freq, tool_b, 2i64, false) == 2i64
+            live.dirty = true
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        // Leaving the world: the host forgets every ID and hands them out again in another order.
+        assert on_world_save()
+        mek_reset_live_state()
+    }
+    marrow.sim_clear_interned_components(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: u32 = marrow.WorldWrite.component_merge(0u32, raw_b.view_of())
+        on_init()
+        assert on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(fi) = find_machine_at_dim(live.state, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+            assert miat_host_bytes_are(live.state.machines.input_inv[fi].keys[0u64], raw_a.view_of())
+            assert miat_host_bytes_are(live.state.machines.output_inv[fi].keys[1u64], raw_b.view_of())
+            assert miat_host_bytes_are(live.state.bins[0u64].item_key, raw_a.view_of())
+            assert miat_host_bytes_are(live.state.personal_storages[0u64].inv.keys[4u64], raw_b.view_of())
+            assert MekLiveState.unwrap_cardboard_box(mut live, 0i32, 13i32, 64i32, 0i32)
+            let .Some(ci) = find_machine_at_dim(live.state, 0i32, 13i32, 64i32, 0i32) else { assert false; return }
+            assert miat_host_bytes_are(live.state.machines.input_inv[ci].keys[0u64], raw_b.view_of())
+            let now_a: u32 = marrow.WorldWrite.component_merge(0u32, raw_a.view_of())
+            let now_b: u32 = marrow.WorldWrite.component_merge(0u32, raw_b.view_of())
+            assert QioManager.count_of(live.state.qio, freq, resource.key_with_meta(pick, now_a)) == 1i64
+            assert QioManager.count_of(live.state.qio, freq, resource.key_with_meta(pick, now_b)) == 2i64
+            assert QioManager.total_items(live.state.qio, freq) == 3i64
+            // The host's IDs are not ours to keep.
+            assert component.ComponentInternTable.is_empty(live.mcp_table)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}
+
+test "miat_foreign_components_survive_a_host_without_an_answer" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    let raw_a: Vec<u8> = miat_damage_patch(5i32)
+    let raw_b: Vec<u8> = miat_damage_patch(9i32)
+    let pick: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(content.id_hash(MC_NS, "diamond_pickaxe")), 0u32)
+    provide { marrow.SimHost(sim) } {
+        let mid_a: u32 = marrow.WorldWrite.component_merge(0u32, raw_a.view_of())
+        mek_reset_live_state()
+        on_init()
+        assert !on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:basic_bin", 0i32, 5i32, 64i32, 0i32)
+            live.state.bins[0u64].item_key = resource.key_with_meta(pick, mid_a).bits
+            live.state.bins[0u64].count = 3i64
+            live.dirty = true
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        assert on_world_save()
+        mek_reset_live_state()
+    }
+    // Two sessions in a row: the item moves to an ID of ours and keeps it.
+    let round: u32 = 0u32
+    while round < 2u32 {
+        marrow.sim_clear_interned_components(sim)
+        provide { marrow.SimHost(sim) } {
+            let _: u32 = marrow.WorldWrite.component_merge(0u32, raw_b.view_of())
+            on_init()
+            provide { marrow.WorldWrite = MiatNoMergeWorldWrite(sim) } {
+                assert on_world_load()
+            }
+            let h_box: u64 = miat_load_live_handle()
+            if mhk_test_claim_live(h_box) is .Some(value) {
+                let live: MekLiveState = move value
+                let mid: u32 = resource.key_meta_hash(resource.key_from_bits(live.state.bins[0u64].item_key))
+                assert mhk_is_blood_meta_id(mid)
+                let .Some((_, kept)) = component.ComponentInternTable.lookup_owned(live.mcp_table, mid) else { assert false; return }
+                assert std.bytes.eq(kept.view_of(), raw_a.view_of())
+                assert component.ComponentInternTable.refcount(live.mcp_table, mid) == MHK_DROP_META_ID_INVALID
+                // Re-mirrored to the host on every reload so withdrawals keep their components.
+                assert miat_host_bytes_are(live.state.bins[0u64].item_key, raw_a.view_of())
+                mhk_test_put_live(h_box, move live)
+            } else {
+                assert false
+            }
+            assert on_world_save()
+            mek_reset_live_state()
+        }
+        round += 1u32
+    }
+    // Third session: host answers again, so the pinned Blood-range fallback is adopted and removed in O(1).
+    miat_host_session(sim, 42u32, raw_a.view_of(), 43u32, raw_b.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        assert on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.bins[0u64].item_key == resource.key_with_meta(pick, 42u32).bits
+            assert component.ComponentInternTable.is_empty(live.mcp_table)
+            // Dirty shutdown before any save still recovers raw_a from tag 1 via foreign_prev_id.
+            live.dirty = true
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        marrow.sim_clear_interned_components(sim)
+        on_shutdown()
+    }
+    miat_host_session(sim, 77u32, raw_a.view_of(), 78u32, raw_b.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        assert on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.bins[0u64].item_key == resource.key_with_meta(pick, 77u32).bits
+            assert miat_host_bytes_are(live.state.bins[0u64].item_key, raw_a.view_of())
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}
+
+/// A new host session that already gave `raw_a` and `raw_b` these IDs.
+priv fn miat_host_session(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id_a: u32, raw_a: [u8], id_b: u32, raw_b: [u8]) {
+    marrow.sim_clear_interned_components(sim)
+    let a: Vec<u8> = mhk_copy_vec_u8(raw_a)
+    let b: Vec<u8> = mhk_copy_vec_u8(raw_b)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.interned_components.insert(id_a, mhk_copy_vec_u8(a.view_of()))
+        s.interned_components.insert(id_b, mhk_copy_vec_u8(b.view_of()))
+    })
+}
+
+test "miat_foreign_component_ids_swap_and_merge_on_load" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    let raw_a: Vec<u8> = miat_damage_patch(5i32)
+    let raw_b: Vec<u8> = miat_damage_patch(9i32)
+    let freq: QioFreqKey = QioFreqKey.public(0x5149_4F42u64)
+    let pick: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(content.id_hash(MC_NS, "diamond_pickaxe")), 0u32)
+    // IDs 1 and 3 are the same patch here; the next session has one ID for it.
+    miat_host_session(sim, 1u32, raw_a.view_of(), 2u32, raw_b.view_of())
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.interned_components.insert(3u32, miat_damage_patch(5i32))
+    })
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        assert !on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:ultimate_enriching_factory", 0i32, 1i32, 64i32, 0i32)
+            let i: u64 = 0u64
+            while i < 3u64 {
+                resource.Inventory.set(mut live.state.machines.input_inv[0u64], i, resource.stack_new(resource.key_with_meta(pick, i.to_u32() + 1u32), 1i64))
+                i += 1u64
+            }
+            resource.Inventory.set(mut live.state.machines.input_inv[0u64], 3u64, resource.stack_new(resource.key_with_meta(pick, storage.META_ID_INVALID), 1i64))
+            let _: u32 = QioManager.mount_drive(mut live.state.qio, freq, qio_new_drive(.Base, 1u64, 2u64))
+            assert QioManager.insert(mut live.state.qio, freq, resource.key_with_meta(pick, 1u32), 1i64, false) == 1i64
+            assert QioManager.insert(mut live.state.qio, freq, resource.key_with_meta(pick, 2u32), 2i64, false) == 2i64
+            assert QioManager.insert(mut live.state.qio, freq, resource.key_with_meta(pick, 3u32), 4i64, false) == 4i64
+            live.dirty = true
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        assert on_world_save()
+        mek_reset_live_state()
+    }
+    miat_host_session(sim, 2u32, raw_a.view_of(), 1u32, raw_b.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        assert on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.machines.input_inv[0u64].keys[0u64] == resource.key_with_meta(pick, 2u32).bits
+            assert live.state.machines.input_inv[0u64].keys[1u64] == resource.key_with_meta(pick, 1u32).bits
+            assert live.state.machines.input_inv[0u64].keys[2u64] == resource.key_with_meta(pick, 2u32).bits
+            assert live.state.machines.input_inv[0u64].keys[3u64] == resource.key_with_meta(pick, storage.META_ID_INVALID).bits
+            assert QioManager.count_of(live.state.qio, freq, resource.key_with_meta(pick, 2u32)) == 5i64
+            assert QioManager.count_of(live.state.qio, freq, resource.key_with_meta(pick, 1u32)) == 2i64
+            assert QioManager.unique_types(live.state.qio, freq) == 2u64
+            assert QioManager.total_items(live.state.qio, freq) == 7i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}
+
+test "miat_foreign_components_after_a_shutdown_without_a_host_answer" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    let raw_a: Vec<u8> = miat_damage_patch(5i32)
+    // Larger than `component_export` and `component_intern` allow, like a full shulker box.
+    let big: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut big, component.KEY_CUSTOM_DATA, Vec.filled<u8>(70_000u64, 0x5Au8).view_of())
+    let .Some(raw_b) = component.encode_patch_checked(big) else { assert false; return }
+    assert raw_b.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES
+    let pick: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(content.id_hash(MC_NS, "diamond_pickaxe")), 0u32)
+    miat_host_session(sim, 1u32, raw_a.view_of(), 2u32, raw_b.view_of())
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        assert !on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:basic_bin", 0i32, 1i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:basic_bin", 0i32, 5i32, 64i32, 0i32)
+            let i: u64 = 0u64
+            while i < 2u64 {
+                live.state.bins[i].item_key = resource.key_with_meta(pick, i.to_u32() + 1u32).bits
+                live.state.bins[i].count = 3i64
+                i += 1u64
+            }
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        assert on_world_save()
+        // A change after the last save, then the host forgets its components before the shutdown.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:enrichment_chamber", 0i32, 9i32, 64i32, 0i32)
+            assert live.dirty
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        marrow.sim_clear_interned_components(sim)
+        on_shutdown()
+    }
+    // Three sessions with the IDs the other way round. The first closes without a change and without
+    // a save; the second closes dirty without a save and recovers the loaded bytes via
+    // `foreign_prev_id` (never swapping them with the old session's IDs); the third verifies both.
+    let round: u32 = 0u32
+    while round < 3u32 {
+        miat_host_session(sim, 2u32, raw_a.view_of(), 1u32, raw_b.view_of())
+        provide { marrow.SimHost(sim) } {
+            on_init()
+            assert on_world_load()
+            let h_box: u64 = miat_load_live_handle()
+            if mhk_test_claim_live(h_box) is .Some(value) {
+                let live: MekLiveState = move value
+                assert find_machine_at_dim(live.state, 0i32, 9i32, 64i32, 0i32).is_some()
+                assert live.state.bins[0u64].item_key == resource.key_with_meta(pick, 2u32).bits
+                assert live.state.bins[1u64].item_key == resource.key_with_meta(pick, 1u32).bits
+                assert miat_host_bytes_are(live.state.bins[0u64].item_key, raw_a.view_of())
+                assert miat_host_bytes_are(live.state.bins[1u64].item_key, raw_b.view_of())
+                if round == 1u32 {
+                    live.dirty = true
+                }
+                mhk_test_put_live(h_box, move live)
+            } else {
+                assert false
+            }
+            marrow.sim_clear_interned_components(sim)
+            on_shutdown()
+        }
+        round += 1u32
+    }
+}
+
+priv layer MiatFixedMergeWorldWrite(ret_id: u32): marrow.WorldWrite needs { marrow.WorldWrite } {
+    fn component_merge(_base_meta_id: u32, _overlay_mcp1: [u8]) -> u32 {
+        ret_id
+    }
+    ..
+}
+
+priv fn miat_malformed_owned_wrapper() -> Vec<u8> {
+    // Named-root NBT compound containing `marrow_mek_mcp1` TAG_Byte_Array with non-MCP1 bytes.
+    let .Some(nbt) = mt_nbt_merge_mek_field(.None, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]) else {
+        return Vec.new<u8>()
+    }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, component.KEY_CUSTOM_DATA, nbt.view_of())
+    component.encode_patch_checked(p) ?? Vec.new<u8>()
+}
+
+priv fn miat_make_boxed_machine_mcp1(item: resource.ResourceKey, as_wrench: bool) -> Vec<u8> {
+    let scratch: MekModState = MekModState.new()
+    assert mek_on_block_place(mut scratch, "mekanism:enrichment_chamber", 0i32, 0i32, 0i32, 0i32)
+    resource.Inventory.set(mut scratch.machines.input_inv[0u64], 0u64, resource.stack_new(item, 1i64))
+    let .Some(snap) = cardboard_capture_tile_mtlv(scratch, 0i32, 0i32, 0i32, 0i32) else {
+        assert false
+        return Vec.new<u8>()
+    }
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    if as_wrench {
+        d.kind = .Generic
+        d.flags = MHK_MCP_FLAG_WRENCH_TILE
+    } else {
+        d.kind = .CardboardBox
+    }
+    d.block_data = move snap.mtlv_bytes
+    mek_encode_item_mcp1(d) ?? Vec.new<u8>()
+}
+
+priv fn miat_unbox_machine_slot0(canon: [u8]) -> u64 {
+    let .Some(d) = mek_decode_item_mcp1(canon) else {
+        assert false
+        return 0u64
+    }
+    let scratch: MekModState = MekModState.new()
+    assert cardboard_unwrap(mut scratch, 0i32, 0i32, 0i32, 0i32, d.block_data.view_of())
+    scratch.machines.input_inv[0u64].keys[0u64]
+}
+
+test "miat_foreign_components_hardening_adopt_partition_rc_and_malformed" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    let raw_a: Vec<u8> = miat_damage_patch(11i32)
+    let raw_b: Vec<u8> = miat_damage_patch(22i32)
+    let bad_wrap: Vec<u8> = miat_malformed_owned_wrapper()
+    assert bad_wrap.len() > 0u64 && mek_is_owned_mcp1(bad_wrap.view_of()) && mek_decode_host_mcp1(bad_wrap.view_of()).is_none()
+    let pick: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(content.id_hash(MC_NS, "diamond_pickaxe")), 0u32)
+
+    // 1. O(1) eviction at rc = u32::MAX - 1 (no release loop hang); pinned rc = u32::MAX stays protected.
+    let ev_live: MekLiveState = MekLiveState.new()
+    let cube_raw: Vec<u8> = miat_make_cube_mcp1_bytes(12_345i64)
+    let ev_id: u32 = mhk_intern_mcp1_canonical(mut ev_live, cube_raw.view_of())
+    assert ev_id != 0u32
+    assert component.ComponentInternTable.retain_n(mut ev_live.mcp_table, ev_id, 0xFFFF_FFFDu32)
+    assert component.ComponentInternTable.refcount(ev_live.mcp_table, ev_id) == 0xFFFF_FFFEu32
+    ev_live.mcp_live_refs.insert(ev_id, 0u32)
+    assert mhk_evict_unowned_id(mut ev_live, ev_id)
+    assert !component.ComponentInternTable.contains(ev_live.mcp_table, ev_id)
+    let pin_id: u32 = mhk_intern_mcp1_canonical(mut ev_live, cube_raw.view_of())
+    assert component.ComponentInternTable.retain_n(mut ev_live.mcp_table, pin_id, MHK_DROP_META_ID_INVALID)
+    assert !mhk_evict_unowned_id(mut ev_live, pin_id)
+    assert component.ComponentInternTable.contains(ev_live.mcp_table, pin_id)
+
+    // 2. Reject host_id inside Mekanism's Blood partition (0xB000_0055) and fall back to tracked mcp_table ID.
+    let part_live: MekLiveState = MekLiveState.new()
+    assert MekLiveState.place_block(mut part_live, "mekanism:basic_bin", 0i32, 0i32, 64i32, 0i32)
+    part_live.state.bins[0u64].item_key = resource.key_with_meta(pick, 5u32).bits
+    part_live.state.bins[0u64].count = 1i64
+    let f_rows: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    f_rows.push((5u32, mhk_copy_vec_u8(raw_a.view_of())))
+    provide { marrow.SimHost(sim) } {
+        provide { marrow.WorldWrite = MiatFixedMergeWorldWrite(0xB000_0055u32) } {
+            mhk_renew_foreign_ids(mut part_live, f_rows.view_of())
+        }
+    }
+    let got_mid: u32 = resource.key_meta_hash(resource.key_from_bits(part_live.state.bins[0u64].item_key))
+    assert got_mid != 0xB000_0055u32 && mhk_is_blood_meta_id(got_mid)
+    assert component.ComponentInternTable.contains(part_live.mcp_table, got_mid)
+
+    // 3. Failed save_blob keeps foreign_ids_moved and foreign_prev_id intact (non-empty and empty paths).
+    part_live.foreign_ids_moved = true
+    part_live.mcp_saved_this_session = false
+    part_live.foreign_prev_id.insert(9u32, 5u32)
+    let empty_bufs: [MhkPortBufEntry; 0] = []
+    provide { marrow.SimHost(sim) } {
+        provide { marrow.Save = MiatErrSave(-1i64) } {
+            assert !mhk_save_mcp_table(mut part_live, empty_bufs)
+            assert part_live.foreign_ids_moved && !part_live.mcp_saved_this_session
+            assert part_live.foreign_prev_id.lookup(9u32) == .Some(5u32)
+            let empty_live: MekLiveState = MekLiveState.new()
+            empty_live.foreign_ids_moved = true
+            empty_live.foreign_prev_id.insert(3u32, 1u32)
+            assert !mhk_save_mcp_table(mut empty_live, empty_bufs)
+            assert empty_live.foreign_ids_moved && !empty_live.mcp_saved_this_session
+            assert empty_live.foreign_prev_id.lookup(3u32) == .Some(1u32)
+        }
+    }
+
+    // 4. Malformed owned wrapper skipped on export and corrupt tag-3 rows skipped on load.
+    miat_host_session(sim, 1u32, raw_a.view_of(), 2u32, bad_wrap.view_of())
+    provide { marrow.SimHost(sim) } {
+        assert mhk_export_host_mcp1(2u32).is_none()
+        assert mhk_export_host_mcp1(1u32).is_some()
+        assert mhk_export_host_mcp1(0u32).is_none()
+        assert mhk_export_host_mcp1(storage.META_ID_INVALID).is_none()
+
+        let w: save.SaveWriter = save.SaveWriter.with_capacity(MHK_MCP_MTLV_VER, 256u64)
+        // Owned tag-1 entry at 0xB000_0001.
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u32(mut w, 1u16, 0xB000_0001u32)
+        save.SaveWriter.put_bytes(mut w, 2u16, cube_raw.view_of())
+        save.SaveWriter.end_nested(mut w)
+        // Corrupt tag-3 rows: mid=0, mid=INVALID, invalid bytes, malformed wrapper, owned-collision, duplicate.
+        save.SaveWriter.begin_nested(mut w, 3u16); save.SaveWriter.put_u32(mut w, 1u16, 0u32); save.SaveWriter.put_bytes(mut w, 2u16, raw_a.view_of()); save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 3u16); save.SaveWriter.put_u32(mut w, 1u16, storage.META_ID_INVALID); save.SaveWriter.put_bytes(mut w, 2u16, raw_a.view_of()); save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 3u16); save.SaveWriter.put_u32(mut w, 1u16, 7u32); save.SaveWriter.put_bytes(mut w, 2u16, [1u8, 2u8, 3u8]); save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 3u16); save.SaveWriter.put_u32(mut w, 1u16, 8u32); save.SaveWriter.put_bytes(mut w, 2u16, bad_wrap.view_of()); save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 3u16); save.SaveWriter.put_u32(mut w, 1u16, 0xB000_0001u32); save.SaveWriter.put_bytes(mut w, 2u16, raw_b.view_of()); save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 3u16); save.SaveWriter.put_u32(mut w, 1u16, 1u32); save.SaveWriter.put_bytes(mut w, 2u16, raw_a.view_of()); save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 3u16); save.SaveWriter.put_u32(mut w, 1u16, 1u32); save.SaveWriter.put_bytes(mut w, 2u16, raw_b.view_of()); save.SaveWriter.end_nested(mut w)
+        let blob: Vec<u8> = save.SaveWriter.finish(move w)
+        assert marrow.Save.save_blob(MEK_SAVE_KEY_MCP_TABLE, blob.view_of())
+
+        let ld: MekLiveState = MekLiveState.new()
+        assert MekLiveState.place_block(mut ld, "mekanism:basic_bin", 0i32, 0i32, 64i32, 0i32)
+        ld.state.bins[0u64].item_key = resource.key_with_meta(pick, 1u32).bits
+        ld.state.bins[0u64].count = 1i64
+        let loaded_f: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+        let _: bool = mhk_load_mcp_table(mut ld, mut loaded_f)
+        assert loaded_f.len() == 2u64
+        miat_host_session(sim, 33u32, raw_a.view_of(), 44u32, raw_b.view_of())
+        mhk_renew_foreign_ids(mut ld, loaded_f.view_of())
+        assert ld.state.bins[0u64].item_key == resource.key_with_meta(pick, 33u32).bits
+        assert component.ComponentInternTable.contains(ld.mcp_table, 0xB000_0001u32)
+        assert component.ComponentInternTable.len(ld.mcp_table) == 1u64
+    }
+
+    // 5. Zero-id28, known raw 64-bit xxh64 (top nibble 0), and QIO view reservation swap safety.
+    let st: MekModState = MekModState.new()
+    let raw_top0: u64 = 0x0ABC_DEF0_0000_0001u64
+    st.canonical_item_hashes.insert(content.canonical_fold_id28(raw_top0), raw_top0)
+    let rm: Map<u32, u32> = Map.new<u32, u32>()
+    rm.insert(1u32, 2u32)
+    rm.insert(2u32, 1u32)
+    let seen: Set<u32> = Set.new<u32>()
+    assert mhk_remap_key_bits(rm, mut seen, 1u64) == 1u64
+    assert mhk_remap_filter_key_bits(st.canonical_item_hashes, rm, mut seen, raw_top0) == raw_top0
+    assert mhk_remap_split_hash(st.canonical_item_hashes, raw_top0, 1u32, 2u32) == raw_top0
+    assert mhk_remap_split_hash(st.canonical_item_hashes, 1u64, 1u32, 2u32) == 1u64
+    assert seen.len() == 0u64
+
+    let qf: QioFreqKey = QioFreqKey.public(0x5149_4F52u64)
+    let _: u32 = QioManager.mount_drive(mut st.qio, qf, qio_new_drive(.Base, 3u64, 4u64))
+    let k1: resource.ResourceKey = resource.key_with_meta(pick, 1u32)
+    let k2: resource.ResourceKey = resource.key_with_meta(pick, 2u32)
+    assert QioManager.insert(mut st.qio, qf, k1, 5i64, false) == 5i64
+    assert QioManager.insert(mut st.qio, qf, k2, 5i64, false) == 5i64
+    assert resource.StorageLedger.reserve(mut st.qio.networks[0u64].view, k1, 3i64)
+    mhk_remap_state_ids(mut st, rm, mut seen)
+    assert resource.StorageLedger.reserved_of(st.qio.networks[0u64].view, k2) == 3i64
+    assert resource.StorageLedger.reserved_of(st.qio.networks[0u64].view, k1) == 0i64
+    assert st.qio.networks[0u64].delta_overflow
+}
+
+test "miat_foreign_components_nested_extended_slots_and_lazy_hydrate" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    let raw_a: Vec<u8> = miat_damage_patch(101i32)
+    let raw_b: Vec<u8> = miat_damage_patch(202i32)
+    let raw_c: Vec<u8> = miat_damage_patch(303i32)
+    let pick_raw: u64 = content.id_hash(MC_NS, "diamond_pickaxe")
+    let pick: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(pick_raw), 0u32)
+    let t1: resource.ResourceKey = resource.key_with_meta(pick, 1u32)
+    let t2: resource.ResourceKey = resource.key_with_meta(pick, 2u32)
+    let t3: resource.ResourceKey = resource.key_with_meta(pick, 3u32)
+    let box_key: resource.ResourceKey = resource.key_from_bits(recipe_mek_key("cardboard_box"))
+    let efreq: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("CompQE"))
+    let water: resource.ResourceKey = fluid_key(FLUID_WATER)
+
+    // Session 1: 1 and 3 are raw_a, 2 is raw_b, 5 is raw_c (used only to test no stale backfill of 5).
+    miat_host_session(sim, 1u32, raw_a.view_of(), 2u32, raw_b.view_of())
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.interned_components.insert(3u32, miat_damage_patch(101i32))
+        s.interned_components.insert(5u32, miat_damage_patch(303i32))
+    })
+
+    let box_a_id: u32 = 0u32
+    let box_b_id: u32 = 0u32
+    let box_a2_id: u32 = 0u32
+    let wrench_id: u32 = 0u32
+    let robit_id: u32 = 0u32
+    let form_id: u32 = 0u32
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        assert !on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:basic_energy_cube", 0i32, 2i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:digital_miner", 0i32, 4i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:formulaic_assemblicator", 0i32, 6i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:basic_logistical_transporter", 0i32, 8i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:personal_chest", 0i32, 10i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:qio_drive_array", 0i32, 12i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:basic_bin", 0i32, 14i32, 64i32, 0i32)
+
+            live.state.machines.extra_slot[0u64] = resource.stack_new(t1, 1i64)
+            live.state.machines.power_slot[0u64] = resource.stack_new(t2, 1i64)
+            resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_new(t1, 1i64))
+            resource.Inventory.set(mut live.state.miner_out_invs[0u64], 0u64, resource.stack_new(t2, 1i64))
+            live.state.miner_drop_keys[0u64] = t1.bits
+            resource.Inventory.set(mut live.state.assemblicators[0u64].inputs, 0u64, resource.stack_new(t1, 1i64))
+            live.state.assemblicators[0u64].formula_grid[0u64] = t2.bits
+            let .Some(tx_n) = TransmitterGrid.node_at(live.state.transmitters, 0i32, graph.pack_pos(8i32, 64i32, 0i32)) else { assert false; return }
+            assert TransitRing.spawn_packet(mut live.state.transit, t1, 1i64, TRANSIT_COLOR_NONE, tx_n, tx_n, world_pool.FACE_EAST, 1u32).is_some()
+            TransmitterGrid.push_spilled(mut live.state.transmitters, resource.stack_new(t2, 1i64), world_pool.DimPos.new(0i32, 8i32, 64i32, 0i32))
+            assert EntangloporterNetwork.insert_item(mut live.state.entangle_net, efreq, t1, 1i64) == 1i64
+
+            let off_disk: storage.StorageDisk = qio_new_drive(.Base, 55u64, 66u64)
+            let _: i64 = resource.StorageLedger.insert(mut off_disk.ledger, t2, 1i64)
+            assert QioDriveArray.insert_drive(mut live.state.qio_arrays[0u64], 0u64, .Base, move off_disk)
+
+            let rb: RobitState = RobitState.new(ai.EntityId { bits: 77u64 }, robit_pos(0.0f64, 64.0f64, 0.0f64))
+            resource.Inventory.set(mut rb.inv, 0u64, resource.stack_new(t1, 1i64))
+            let raux: RobitAuxState = RobitAuxState.new(0i32)
+            raux.smelt_input = storage.SlotStack.new(pick_raw, 1i32, 1i32, 2u32)
+            live.state.robits.push(move rb)
+            live.state.robit_aux.push(move raux)
+
+            // Nested Mekanism-owned MCP1 items in mcp_table (swap + merge) and pending_uninterned_mcp1.
+            box_a_id = mhk_intern_mcp1_canonical(mut live, miat_make_boxed_machine_mcp1(t1, false).view_of())
+            box_b_id = mhk_intern_mcp1_canonical(mut live, miat_make_boxed_machine_mcp1(t2, false).view_of())
+            box_a2_id = mhk_intern_mcp1_canonical(mut live, miat_make_boxed_machine_mcp1(t3, false).view_of())
+            wrench_id = mhk_intern_mcp1_canonical(mut live, miat_make_boxed_machine_mcp1(t1, true).view_of())
+            let rbi: RobitState = RobitState.new(ai.EntityId { bits: 88u64 }, robit_pos(0.0f64, 64.0f64, 0.0f64))
+            resource.Inventory.set(mut rbi.inv, 0u64, resource.stack_new(t2, 1i64))
+            let rbd: MekItemMcpData = MekItemMcpData.empty()
+            rbd.kind = .Robit
+            rbd.robit_mtlv = robit_encode_item_mtlv(rbi, RobitAuxState.new(0i32))
+            let .Some(rb_canon) = mek_encode_item_mcp1(rbd) else { assert false; return }
+            robit_id = mhk_intern_mcp1_canonical(mut live, rb_canon.view_of())
+            let cf: CraftingFormula = CraftingFormula.empty()
+            cf.grid[0u64] = t1.bits
+            cf.encoded = true
+            cf.recipe_id = 1u32
+            let cfd: MekItemMcpData = MekItemMcpData.empty()
+            cfd.kind = .CraftingFormula
+            cfd.formula_mtlv = CraftingFormula.encode_mtlv(cf)
+            let .Some(cf_canon) = mek_encode_item_mcp1(cfd) else { assert false; return }
+            form_id = mhk_intern_mcp1_canonical(mut live, cf_canon.view_of())
+            assert box_a_id != 0u32 && box_b_id != 0u32 && box_a2_id != 0u32 && wrench_id != 0u32 && robit_id != 0u32 && form_id != 0u32
+            resource.Inventory.set(mut live.state.personal_storages[0u64].inv, 0u64, resource.stack_new(resource.key_with_meta(box_key, box_a_id), 1i64))
+            resource.Inventory.set(mut live.state.personal_storages[0u64].inv, 1u64, resource.stack_new(resource.key_with_meta(box_key, box_b_id), 1i64))
+            resource.Inventory.set(mut live.state.personal_storages[0u64].inv, 2u64, resource.stack_new(resource.key_with_meta(box_key, box_a2_id), 1i64))
+
+            live.pending_uninterned_mcp1.push(MhkPendingMcp1Drop {
+                pos: world_pool.DimPos.new(0i32, 10i32, 64i32, 0i32),
+                drop_key: box_key.bits,
+                canon: miat_make_boxed_machine_mcp1(t2, false),
+                op_id: 1u64,
+            })
+
+            // Saved PortBus buffers on a block that cannot absorb them: two ITEM entries (1 & 3 merge) + FLUID entry untouched.
+            let pk_item: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 14i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ITEM)
+            let pk_fluid: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 14i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID)
+            mhk_buf_list_push(mut live.port_saved_bufs, pk_item, pick_raw, 1u32, 2i64)
+            mhk_buf_list_push(mut live.port_saved_bufs, pk_item, pick_raw, 3u32, 3i64)
+            mhk_buf_list_push(mut live.port_saved_bufs, pk_fluid, water.bits, 1u32, 81i64)
+            live.state.bins[0u64].item_key = resource.key_with_meta(pick, 5u32).bits
+            live.state.bins[0u64].count = 1i64
+            live.dirty = true
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        assert on_world_save()
+        mek_reset_live_state()
+    }
+
+    // Session 2: swap 1 <-> 2 (and 3 merges into 2), 5 -> 50.
+    miat_host_session(sim, 2u32, raw_a.view_of(), 1u32, raw_b.view_of())
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.interned_components.insert(50u32, miat_damage_patch(303i32))
+    })
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        assert on_world_load()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.machines.extra_slot[0u64].key == t2
+            assert live.state.machines.power_slot[0u64].key == t1
+            assert live.state.energy_cubes.charge_inv[0u64].keys[0u64] == t2.bits
+            assert live.state.miner_out_invs[0u64].keys[0u64] == t1.bits
+            assert live.state.miner_drop_keys[0u64] == t2.bits
+            assert live.state.assemblicators[0u64].inputs.keys[0u64] == t2.bits
+            assert live.state.assemblicators[0u64].formula_grid[0u64] == t1.bits
+            assert live.state.transit.key_bits[0u64] == t2.bits
+            assert live.state.transmitters.pending_spilled[0u64].key == t1
+            let .Some(eci) = EntangloporterNetwork.find(live.state.entangle_net, efreq) else { assert false; return }
+            assert live.state.entangle_net.channels[eci].item.key == t2
+            assert resource.StorageLedger.get(live.state.qio_arrays[0u64].offline_disks[0u64].ledger, t1) == 1i64
+            assert live.state.robits[0u64].inv.keys[0u64] == t2.bits
+            assert live.state.robit_aux[0u64].smelt_input.item_hash == pick_raw
+            assert live.state.robit_aux[0u64].smelt_input.meta_id == 1u32
+
+            // Nested MCP1 swap + merge (box_a2 merged into box_a).
+            let .Some((_, ba_raw)) = component.ComponentInternTable.lookup_owned(live.mcp_table, box_a_id) else { assert false; return }
+            let .Some((_, bb_raw)) = component.ComponentInternTable.lookup_owned(live.mcp_table, box_b_id) else { assert false; return }
+            let .Some((_, wr_raw)) = component.ComponentInternTable.lookup_owned(live.mcp_table, wrench_id) else { assert false; return }
+            let .Some((_, rb_raw)) = component.ComponentInternTable.lookup_owned(live.mcp_table, robit_id) else { assert false; return }
+            let .Some((_, cf_raw)) = component.ComponentInternTable.lookup_owned(live.mcp_table, form_id) else { assert false; return }
+            assert miat_unbox_machine_slot0(ba_raw.view_of()) == t2.bits
+            assert miat_unbox_machine_slot0(bb_raw.view_of()) == t1.bits
+            assert !component.ComponentInternTable.contains(live.mcp_table, box_a2_id)
+            assert live.state.personal_storages[0u64].inv.keys[2u64] == resource.key_with_meta(box_key, box_a_id).bits
+            assert miat_unbox_machine_slot0(wr_raw.view_of()) == t2.bits
+            let .Some(rb_d) = mek_decode_item_mcp1(rb_raw.view_of()) else { assert false; return }
+            let .Some((rb_dec, _)) = robit_decode_item_mtlv(rb_d.robit_mtlv.view_of()) else { assert false; return }
+            assert rb_dec.inv.keys[0u64] == t1.bits
+            let .Some(cf_d) = mek_decode_item_mcp1(cf_raw.view_of()) else { assert false; return }
+            let .Some(cf_dec) = CraftingFormula.decode_mtlv(cf_d.formula_mtlv.view_of()) else { assert false; return }
+            assert cf_dec.grid[0u64] == t2.bits
+            assert live.pending_uninterned_mcp1.len() == 1u64
+            assert miat_unbox_machine_slot0(live.pending_uninterned_mcp1[0u64].canon.view_of()) == t1.bits
+
+            // PortBus saved buffers: ITEM 1 & 3 merged to (pick_raw, 2, 5); FLUID meta_id stayed 1.
+            assert live.port_saved_bufs.len() == 2u64
+            let saw_item: bool = false
+            let saw_fluid: bool = false
+            let bi: u64 = 0u64
+            while bi < live.port_saved_bufs.len() {
+                let be: MhkPortBufEntry = live.port_saved_bufs[bi]
+                if be.key.domain == marrow.PORT_DOMAIN_ITEM {
+                    assert be.resource_hash == pick_raw && be.meta_id == 2u32 && be.amount == 5i64
+                    saw_item = true
+                } else if be.key.domain == marrow.PORT_DOMAIN_FLUID {
+                    assert be.meta_id == 1u32 && be.amount == 81i64
+                    saw_fluid = true
+                }
+                bi += 1u64
+            }
+            assert saw_item && saw_fluid
+
+            // Replace bin[0] with an unsaved brand-new ID 5 (must NOT steal old session's raw_c at 5!),
+            // then trigger a dirty shutdown before any on_world_save after host forgets components.
+            live.state.bins[0u64].item_key = resource.key_with_meta(pick, 5u32).bits
+            live.dirty = true
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        marrow.sim_clear_interned_components(sim)
+        on_shutdown()
+    }
+
+    // Session 3: brand-new IDs (9 = raw_a, 8 = raw_b) + lazy hydration via on_world_render_instanced!
+    miat_host_session(sim, 9u32, raw_a.view_of(), 8u32, raw_b.view_of())
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.interned_components.insert(60u32, mhk_copy_vec_u8(raw_c.view_of()))
+    })
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        on_world_render_instanced()
+        let h_box: u64 = miat_load_live_handle()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.world_hydrated && live.pending_mcp_hydrate
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        // First WorldWrite hook finishes MCP1 load and renews foreign IDs.
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert !live.pending_mcp_hydrate
+            assert live.state.machines.extra_slot[0u64].key == resource.key_with_meta(pick, 9u32)
+            assert live.state.machines.power_slot[0u64].key == resource.key_with_meta(pick, 8u32)
+            // Unsaved ID 5 stayed bare 5 (did NOT get remapped to 60/raw_c from session 1's blob).
+            assert live.state.bins[0u64].item_key == resource.key_with_meta(pick, 5u32).bits
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}

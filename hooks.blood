@@ -55,6 +55,7 @@ priv const MHK_SAVE_KEY_PENDING_MCP1: u64 = 0x4D45_4B48_504D_4331u64
 priv const MHK_SAVE_KEY_OVERFLOW_MCP1: u64 = 0x4D45_4B48_4F56_4D31u64
 priv const MHK_SAVE_KEY_INFLIGHT_MCP1: u64 = 0x4D45_4B48_4946_4D31u64
 priv const MHK_MCP_MTLV_VER: u16 = 1u16
+priv const MHK_LEDGER_TOMBSTONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 priv const MHK_PORT_BUF_MTLV_VER: u16 = 1u16
 priv const MHK_PORT_BUF_MAX_ENTRIES: u64 = 16_384u64
 priv const MHK_PENDING_MCP1_MTLV_VER: u16 = 1u16
@@ -4987,6 +4988,10 @@ pub struct MekLiveState {
     priv mcp_unowned_order: Vec<u32>,
     priv mcp_unowned_head: u64,
     priv mcp_unowned_queued: Map<u32, u8>,
+    priv mcp_saved_this_session: bool,
+    priv foreign_ids_moved: bool,
+    priv pending_mcp_hydrate: bool,
+    priv foreign_prev_id: Map<u32, u32>,
     priv mcp_next_blood_id: u32,
     priv pending_mcp1_retry_enabled: bool,
     priv pending_mcp1_save_blocked: bool,
@@ -5094,6 +5099,10 @@ pub fn MekLiveState.new() -> MekLiveState {
         mcp_unowned_order: Vec.new<u32>(),
         mcp_unowned_head: 0u64,
         mcp_unowned_queued: Map.new<u32, u8>(),
+        mcp_saved_this_session: false,
+        foreign_ids_moved: false,
+        pending_mcp_hydrate: false,
+        foreign_prev_id: Map.new<u32, u32>(),
         mcp_next_blood_id: MEK_BLOOD_META_ID_MIN,
         pending_mcp1_retry_enabled: true,
         pending_mcp1_save_blocked: false,
@@ -5670,13 +5679,7 @@ priv fn mhk_evict_unowned_id(mut live: MekLiveState, mid: u32) -> bool {
     if rc == 0u32 || rc == MHK_DROP_META_ID_INVALID {
         return false
     }
-    let left: u32 = rc
-    while left > 0u32 && component.ComponentInternTable.contains(live.mcp_table, mid) {
-        if !component.ComponentInternTable.release(mut live.mcp_table, mid) {
-            break
-        }
-        left -= 1u32
-    }
+    let _: bool = component.ComponentInternTable.remove(mut live.mcp_table, mid)
     if !component.ComponentInternTable.contains(live.mcp_table, mid) {
         let _: Option<u32> = live.mcp_live_refs.remove(mid)
         let _: Option<u64> = live.mcp_live_hash.remove(mid)
@@ -7354,6 +7357,10 @@ priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite
     live.state = move fresh_state
     live.mcp_table = mhk_new_mcp_table_with_limits(max_e, max_b)
     mhk_reset_mcp_tracking(mut live)
+    live.mcp_saved_this_session = false
+    live.foreign_ids_moved = false
+    live.pending_mcp_hydrate = false
+    live.foreign_prev_id.clear()
     if !mhk_is_blood_meta_id(live.mcp_next_blood_id) {
         live.mcp_next_blood_id = MEK_BLOOD_META_ID_MIN
     }
@@ -8595,10 +8602,1019 @@ priv fn mhk_copy_vec_u8(src: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn mhk_save_mcp_table(live: MekLiveState) -> bool needs { marrow.Save } {
-    if component.ComponentInternTable.is_empty(live.mcp_table) {
-        mhk_clear_blob(MEK_SAVE_KEY_MCP_TABLE)
-        return true
+priv fn mhk_remap_meta_id(remap: Map<u32, u32>, mut seen: Set<u32>, mid: u32) -> u32 {
+    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
+        return mid
+    }
+    let _: bool = seen.insert(mid)
+    remap.get_cloned(mid) ?? mid
+}
+
+priv const MHK_FOREIGN_ROW_OVERHEAD_BYTES: u64 = 32u64
+priv const MHK_OWNED_ROW_OVERHEAD_BYTES: u64 = 96u64
+priv const MHK_NESTED_MCP_MAX_PASSES: u64 = 4u64
+
+priv fn mhk_is_known_raw_item_hash(canon_map: Map<u32, u64>, bits: u64) -> bool {
+    bits != 0u64 && canon_map.lookup(content.canonical_fold_id28(bits)) == .Some(bits)
+}
+
+priv fn mhk_remap_key_bits(remap: Map<u32, u32>, mut seen: Set<u32>, bits: u64) -> u64 {
+    let key: resource.ResourceKey = resource.key_from_bits(bits)
+    if bits == 0u64 || resource.key_kind_raw(key) != 0u8 || resource.key_id(key) == 0u32 {
+        return bits
+    }
+    let mid: u32 = resource.key_meta_hash(key)
+    let next: u32 = mhk_remap_meta_id(remap, mut seen, mid)
+    if next == mid { bits } else { resource.key_with_meta(key, next).bits }
+}
+
+priv fn mhk_remap_filter_key_bits(
+    canon_map: Map<u32, u64>,
+    remap: Map<u32, u32>,
+    mut seen: Set<u32>,
+    bits: u64,
+) -> u64 {
+    if mhk_is_known_raw_item_hash(canon_map, bits) {
+        return bits
+    }
+    mhk_remap_key_bits(remap, mut seen, bits)
+}
+
+/// Item hash of a stack that keeps its `meta_id` in a field of its own: the hash repeats the ID
+/// only when it is a folded `ResourceKey`, not when it is a raw 64-bit item hash.
+priv fn mhk_remap_split_hash(canon_map: Map<u32, u64>, item_hash: u64, old_mid: u32, new_mid: u32) -> u64 {
+    let key: resource.ResourceKey = resource.key_from_bits(item_hash)
+    if old_mid == 0u32
+        || old_mid == MHK_DROP_META_ID_INVALID
+        || old_mid == new_mid
+        || item_hash == 0u64
+        || mmh_is_raw_canonical_hash(item_hash, old_mid)
+        || mhk_is_known_raw_item_hash(canon_map, item_hash)
+        || resource.key_kind_raw(key) != 0u8
+        || resource.key_meta_hash(key) != old_mid
+    {
+        return item_hash
+    }
+    resource.key_with_meta(key, new_mid).bits
+}
+
+priv fn mhk_remap_slot(
+    canon_map: Map<u32, u64>,
+    remap: Map<u32, u32>,
+    mut seen: Set<u32>,
+    slot: storage.SlotStack,
+) -> storage.SlotStack {
+    if storage.SlotStack.is_empty(slot) {
+        return slot
+    }
+    let out: storage.SlotStack = slot
+    out.meta_id = mhk_remap_meta_id(remap, mut seen, slot.meta_id)
+    out.item_hash = mhk_remap_split_hash(canon_map, slot.item_hash, slot.meta_id, out.meta_id)
+    out
+}
+
+priv fn mhk_remap_stack(remap: Map<u32, u32>, mut seen: Set<u32>, stack: resource.ResourceStack) -> resource.ResourceStack {
+    if resource.stack_is_empty(stack) {
+        return stack
+    }
+    resource.stack_new(resource.key_from_bits(mhk_remap_key_bits(remap, mut seen, stack.key.bits)), stack.amount)
+}
+
+priv fn mhk_remap_inv(remap: Map<u32, u32>, mut seen: Set<u32>, mut inv: resource.Inventory) {
+    let n: u64 = resource.Inventory.slot_count(inv)
+    let i: u64 = 0u64
+    while i < n {
+        let stk: resource.ResourceStack = resource.Inventory.get(inv, i)
+        if !resource.stack_is_empty(stk) {
+            let next: u64 = mhk_remap_key_bits(remap, mut seen, stk.key.bits)
+            if next != stk.key.bits {
+                resource.Inventory.set(mut inv, i, resource.stack_new(resource.key_from_bits(next), stk.amount))
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn mhk_remap_robit_aux(
+    canon_map: Map<u32, u64>,
+    remap: Map<u32, u32>,
+    mut seen: Set<u32>,
+    mut aux: RobitAuxState,
+) {
+    aux.smelt_input = mhk_remap_slot(canon_map, remap, mut seen, aux.smelt_input)
+    aux.smelt_fuel = mhk_remap_slot(canon_map, remap, mut seen, aux.smelt_fuel)
+    aux.smelt_output = mhk_remap_slot(canon_map, remap, mut seen, aux.smelt_output)
+    let g: u64 = 0u64
+    while g < 9u64 {
+        aux.craft_grid[g] = mhk_remap_slot(canon_map, remap, mut seen, aux.craft_grid[g])
+        g += 1u64
+    }
+    aux.craft_output = mhk_remap_slot(canon_map, remap, mut seen, aux.craft_output)
+    aux.repair_left = mhk_remap_slot(canon_map, remap, mut seen, aux.repair_left)
+    aux.repair_right = mhk_remap_slot(canon_map, remap, mut seen, aux.repair_right)
+    aux.repair_output = mhk_remap_slot(canon_map, remap, mut seen, aux.repair_output)
+}
+
+priv fn mhk_remap_filter_keys(
+    canon_map: Map<u32, u64>,
+    remap: Map<u32, u32>,
+    mut seen: Set<u32>,
+    mut keys: Vec<u64>,
+) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        keys[i] = mhk_remap_filter_key_bits(canon_map, remap, mut seen, keys[i])
+        i += 1u64
+    }
+}
+
+priv fn mhk_remap_filter(remap: Map<u32, u32>, mut seen: Set<u32>, mut filter: resource.ResourceFilter) {
+    let i: u64 = 0u64
+    while i < filter.keys.len() {
+        filter.keys[i] = resource.key_from_bits(mhk_remap_key_bits(remap, mut seen, filter.keys[i].bits))
+        i += 1u64
+    }
+}
+
+/// Ledgers are hash tables, so a changed key means a rebuild. Returns `true` when that happened.
+priv fn mhk_remap_ledger(remap: Map<u32, u32>, mut seen: Set<u32>, mut ledger: resource.StorageLedger) -> bool {
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < ledger.keys.len() && i < ledger.amounts.len() {
+        let bits: u64 = ledger.keys[i]
+        if bits != 0u64
+            && bits != MHK_LEDGER_TOMBSTONE
+            && ledger.amounts[i] > 0i64
+            && mhk_remap_key_bits(remap, mut seen, bits) != bits
+        {
+            changed = true
+        }
+        i += 1u64
+    }
+    if !changed {
+        return false
+    }
+    let fresh: resource.StorageLedger = resource.StorageLedger.with_capacity(resource.StorageLedger.unique_count(ledger))
+    i = 0u64
+    while i < ledger.keys.len() && i < ledger.amounts.len() {
+        let bits: u64 = ledger.keys[i]
+        if bits != 0u64 && bits != MHK_LEDGER_TOMBSTONE && ledger.amounts[i] > 0i64 {
+            let key: resource.ResourceKey = resource.key_from_bits(mhk_remap_key_bits(remap, mut seen, bits))
+            let _: i64 = resource.StorageLedger.insert(mut fresh, key, ledger.amounts[i])
+            if i < ledger.reserved.len() && ledger.reserved[i] > 0i64 {
+                let _: bool = resource.StorageLedger.reserve(mut fresh, key, ledger.reserved[i])
+            }
+        }
+        i += 1u64
+    }
+    ledger = move fresh
+    true
+}
+
+priv fn mhk_remap_disk(remap: Map<u32, u32>, mut seen: Set<u32>, mut disk: storage.StorageDisk) -> bool {
+    mhk_remap_filter(remap, mut seen, mut disk.filter)
+    let changed: bool = mhk_remap_ledger(remap, mut seen, mut disk.ledger)
+    if changed {
+        disk.dirty = true
+    }
+    changed
+}
+
+/// Rewrites the `meta_id` of every item in `st` that the world save keeps and records each one it
+/// meets in `seen`. With an empty `remap` it changes nothing and only collects. Fluids and
+/// chemicals carry no components; the open screen and the player's inventory are not saved.
+priv fn mhk_remap_state_ids(mut st: MekModState, remap: Map<u32, u32>, mut seen: Set<u32>) {
+    let i: u64 = 0u64
+    while i < st.machines.kind.len() {
+        if i < st.machines.input_inv.len() {
+            mhk_remap_inv(remap, mut seen, mut st.machines.input_inv[i])
+        }
+        if i < st.machines.output_inv.len() {
+            mhk_remap_inv(remap, mut seen, mut st.machines.output_inv[i])
+        }
+        if i < st.machines.extra_slot.len() {
+            st.machines.extra_slot[i] = mhk_remap_stack(remap, mut seen, st.machines.extra_slot[i])
+        }
+        if i < st.machines.power_slot.len() {
+            st.machines.power_slot[i] = mhk_remap_stack(remap, mut seen, st.machines.power_slot[i])
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.energy_cubes.charge_inv.len() {
+        mhk_remap_inv(remap, mut seen, mut st.energy_cubes.charge_inv[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.miner_out_invs.len() {
+        mhk_remap_inv(remap, mut seen, mut st.miner_out_invs[i])
+        i += 1u64
+    }
+    mhk_remap_filter_keys(st.canonical_item_hashes, remap, mut seen, mut st.miner_drop_keys)
+    i = 0u64
+    while i < st.assemblicators.len() {
+        mhk_remap_inv(remap, mut seen, mut st.assemblicators[i].inputs)
+        mhk_remap_inv(remap, mut seen, mut st.assemblicators[i].outputs)
+        let g: u64 = 0u64
+        while g < 9u64 {
+            st.assemblicators[i].formula_grid[g] = mhk_remap_filter_key_bits(
+                st.canonical_item_hashes,
+                remap,
+                mut seen,
+                st.assemblicators[i].formula_grid[g],
+            )
+            g += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.robits.len() {
+        mhk_remap_inv(remap, mut seen, mut st.robits[i].inv)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.robit_aux.len() {
+        mhk_remap_robit_aux(st.canonical_item_hashes, remap, mut seen, mut st.robit_aux[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.transit.key_bits.len() && i < st.transit.active.len() {
+        if st.transit.active[i] != 0u8 {
+            st.transit.key_bits[i] = mhk_remap_key_bits(remap, mut seen, st.transit.key_bits[i])
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.transmitters.pending_spilled.len() {
+        st.transmitters.pending_spilled[i] = mhk_remap_stack(remap, mut seen, st.transmitters.pending_spilled[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.entangle_net.channels.len() {
+        st.entangle_net.channels[i].item = mhk_remap_stack(remap, mut seen, st.entangle_net.channels[i].item)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.sorters.len() {
+        let f: u64 = 0u64
+        while f < st.sorters[i].filters.len() {
+            if st.sorters[i].filters[f].kind == .ItemStack {
+                st.sorters[i].filters[f].key_hash = mhk_remap_filter_key_bits(
+                    st.canonical_item_hashes,
+                    remap,
+                    mut seen,
+                    st.sorters[i].filters[f].key_hash,
+                )
+            }
+            f += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.laser_tractor_beams.len() {
+        mhk_remap_inv(remap, mut seen, mut st.laser_tractor_beams[i].inv)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.heaters.len() {
+        mhk_remap_inv(remap, mut seen, mut st.heaters[i].fuel_inv)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.bins.len() {
+        if st.bins[i].count > 0i64 || st.bins[i].locked || st.bins[i].tier >= 4u8 {
+            st.bins[i].item_key = mhk_remap_key_bits(remap, mut seen, st.bins[i].item_key)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.personal_storages.len() {
+        mhk_remap_inv(remap, mut seen, mut st.personal_storages[i].inv)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.aux_machines.len() {
+        mhk_remap_inv(remap, mut seen, mut st.aux_machines[i].input_inv)
+        mhk_remap_inv(remap, mut seen, mut st.aux_machines[i].output_inv)
+        i += 1u64
+    }
+    mhk_remap_filter_keys(st.canonical_item_hashes, remap, mut seen, mut st.qio_nodes.target_key)
+    i = 0u64
+    while i < st.qio.networks.len() {
+        let changed: bool = false
+        let d: u64 = 0u64
+        while d < st.qio.networks[i].disks.len() {
+            if mhk_remap_disk(remap, mut seen, mut st.qio.networks[i].disks[d]) {
+                changed = true
+            }
+            d += 1u64
+        }
+        let e: u64 = 0u64
+        while e < st.qio.networks[i].ext_sources.len() {
+            mhk_remap_filter(remap, mut seen, mut st.qio.networks[i].ext_sources[e].filter)
+            if mhk_remap_ledger(remap, mut seen, mut st.qio.networks[i].ext_sources[e].ledger) {
+                changed = true
+            }
+            e += 1u64
+        }
+        if changed {
+            // Remap `view` before `reconcile_view` so `1 <-> 2` ID swaps move existing
+            // reservations with their item instead of leaving phantom reservations behind.
+            let _: bool = mhk_remap_ledger(remap, mut seen, mut st.qio.networks[i].view)
+            storage.StorageNetwork.reconcile_view(mut st.qio.networks[i])
+            st.qio.networks[i].delta_overflow = true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.qio_arrays.len() {
+        let d: u64 = 0u64
+        while d < st.qio_arrays[i].offline_disks.len() {
+            let _: bool = mhk_remap_disk(remap, mut seen, mut st.qio_arrays[i].offline_disks[d])
+            d += 1u64
+        }
+        i += 1u64
+    }
+    mhk_remap_boxed_blocks(mut st.cardboard_boxes, remap, mut seen)
+}
+
+priv fn mhk_merge_seen_and_changed(inside: Set<u32>, remap: Map<u32, u32>, mut seen: Set<u32>) -> bool {
+    let changed: bool = false
+    let ids: [u32] = inside.items_view()
+    let k: u64 = 0u64
+    while k < ids.len() {
+        let _: bool = seen.insert(ids[k])
+        if remap.lookup(ids[k]) is .Some(next) {
+            if next != ids[k] {
+                changed = true
+            }
+        }
+        k += 1u64
+    }
+    changed
+}
+
+/// Unpacks an encoded Cardboard Box / wrenched-tile `MTLV` snapshot into a scratch world, walks its
+/// item `meta_id`s, and returns re-encoded bytes when any ID changed.
+priv fn mhk_remap_tile_mtlv(raw: [u8], remap: Map<u32, u32>, mut seen: Set<u32>) -> Option<Vec<u8>> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let scratch: MekModState = MekModState.new()
+    if !cardboard_unwrap(mut scratch, 0i32, 0i32, 0i32, 0i32, raw) {
+        return .None
+    }
+    let inside: Set<u32> = Set.new<u32>()
+    mhk_remap_state_ids(mut scratch, remap, mut inside)
+    if !mhk_merge_seen_and_changed(inside, remap, mut seen) {
+        return .None
+    }
+    match cardboard_capture_tile_mtlv(scratch, 0i32, 0i32, 0i32, 0i32) {
+        .Some(snap) => .Some(mhk_copy_vec_u8(snap.mtlv_bytes.view_of())),
+        .None => .None,
+    }
+}
+
+/// A placed Cardboard Box holds its block as encoded bytes: unpack each into a scratch world, walk
+/// that one, and pack the block again when a `meta_id` changed.
+priv fn mhk_remap_boxed_blocks(mut boxes: Vec<MekCardboardEntry>, remap: Map<u32, u32>, mut seen: Set<u32>) {
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        if mhk_remap_tile_mtlv(boxes[i].mtlv_bytes.view_of(), remap, mut seen) is .Some(next) {
+            boxes[i].mtlv_bytes = move next
+        }
+        i += 1u64
+    }
+}
+
+/// Walks and optionally rewrites nested item `meta_id`s inside a Mekanism-owned canonical `MCP1`
+/// patch (Cardboard Box, wrenched tile, Robit, or Crafting Formula), keeping unrelated component
+/// entries intact and returning `.None` on unchanged or malformed/un-reencodable patches.
+priv fn mhk_remap_owned_mcp1_canon(
+    canon_map: Map<u32, u64>,
+    canon: [u8],
+    remap: Map<u32, u32>,
+    mut seen: Set<u32>,
+) -> Option<Vec<u8>> {
+    if canon.len() == 0u64 || !mek_is_owned_mcp1(canon) {
+        return .None
+    }
+    let .Some(unwrapped) = mek_decode_host_mcp1(canon) else {
+        return .None
+    }
+    let was_wrapped: bool = !std.bytes.eq(unwrapped.view_of(), canon)
+    let .Some(d) = mek_decode_item_mcp1(unwrapped.view_of()) else {
+        return .None
+    }
+    let is_tile: bool = (d.kind is .CardboardBox)
+        || ((d.kind is .Generic) && (d.flags & MHK_MCP_FLAG_WRENCH_TILE) != 0u8)
+    let is_robit: bool = (d.kind is .Robit) && d.robit_mtlv.len() > 0u64
+    let is_formula: bool = (d.kind is .CraftingFormula) && d.formula_mtlv.len() > 0u64
+    if !(is_tile && d.block_data.len() > 0u64) && !is_robit && !is_formula {
+        return .None
+    }
+    let .Some(patch) = component.decode_patch(unwrapped.view_of()) else {
+        return .None
+    }
+    let changed: bool = false
+    if is_tile && d.block_data.len() > 0u64 {
+        if mhk_remap_tile_mtlv(d.block_data.view_of(), remap, mut seen) is .Some(next_bd) {
+            component.ComponentPatch.set_key(mut patch, component.KEY_BLOCK_ENTITY_DATA, next_bd.view_of())
+            changed = true
+        }
+    }
+    if is_robit {
+        if robit_decode_item_mtlv(d.robit_mtlv.view_of()) is .Some((rb_in, aux_in)) {
+            let rb: RobitState = move rb_in
+            let aux: RobitAuxState = move aux_in
+            let inside: Set<u32> = Set.new<u32>()
+            mhk_remap_inv(remap, mut inside, mut rb.inv)
+            mhk_remap_robit_aux(canon_map, remap, mut inside, mut aux)
+            if mhk_merge_seen_and_changed(inside, remap, mut seen) {
+                let next_rb: Vec<u8> = robit_encode_item_mtlv(rb, aux)
+                component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_ROBIT, next_rb.view_of())
+                changed = true
+            }
+        }
+    }
+    if is_formula {
+        if CraftingFormula.decode_mtlv(d.formula_mtlv.view_of()) is .Some(cf_in) {
+            let cf: CraftingFormula = move cf_in
+            let inside: Set<u32> = Set.new<u32>()
+            let g: u64 = 0u64
+            while g < 9u64 {
+                cf.grid[g] = mhk_remap_filter_key_bits(canon_map, remap, mut inside, cf.grid[g])
+                g += 1u64
+            }
+            if mhk_merge_seen_and_changed(inside, remap, mut seen) {
+                let next_cf: Vec<u8> = CraftingFormula.encode_mtlv(cf)
+                component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_FORMULA, next_cf.view_of())
+                changed = true
+            }
+        }
+    }
+    if !changed {
+        return .None
+    }
+    let .Some(encoded) = component.encode_patch_checked(patch) else {
+        return .None
+    }
+    if was_wrapped {
+        mek_encode_host_safe_mcp1(encoded.view_of())
+    } else {
+        .Some(move encoded)
+    }
+}
+
+priv struct MhkNestedMcpUpdate {
+    priv mid: u32,
+    priv old_raw: Vec<u8>,
+    priv new_raw: Vec<u8>,
+    priv old_rc: u32,
+    priv old_lr: Option<u32>,
+}
+
+priv fn mhk_inflight_uses_meta_id(live: MekLiveState, mid: u32) -> bool {
+    let i: u64 = 0u64
+    while i < live.inflight_mcp1_drops.len() {
+        if live.inflight_mcp1_drops[i].meta_id == mid || live.inflight_mcp1_drops[i].wire_meta_id == mid {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mhk_restore_mcp_entry_rc(mut live: MekLiveState, mid: u32, rc: u32, lr_opt: Option<u32>) {
+    if rc == MHK_DROP_META_ID_INVALID {
+        let _: bool = component.ComponentInternTable.retain_n(mut live.mcp_table, mid, MHK_DROP_META_ID_INVALID)
+    } else if rc > 1u32 {
+        let _: bool = component.ComponentInternTable.retain_n(mut live.mcp_table, mid, rc - 1u32)
+    }
+    let h: u64 = component.ComponentInternTable.hash_for_id(live.mcp_table, mid) ?? 0u64
+    match lr_opt {
+        .Some(lr) => {
+            if rc == MHK_DROP_META_ID_INVALID || lr == MHK_DROP_META_ID_INVALID {
+                let _: Option<u32> = live.mcp_live_refs.remove(mid)
+                let _: Option<u64> = live.mcp_live_hash.remove(mid)
+            } else {
+                live.mcp_live_refs.insert(mid, lr)
+                live.mcp_live_hash.insert(mid, h)
+            }
+        },
+        .None => {
+            let _: Option<u32> = live.mcp_live_refs.remove(mid)
+            let _: Option<u64> = live.mcp_live_hash.remove(mid)
+        },
+    }
+    if live.mcp_legacy_to_alias.lookup(mid) is .Some(ali) {
+        if live.mcp_alias_to_legacy.lookup(ali) == .Some(mid) {
+            live.mcp_alias_hash.insert(ali, h)
+        }
+    }
+}
+
+priv fn mhk_merge_mcp_entry_refs(mut live: MekLiveState, dst: u32, add_rc: u32, add_lr: Option<u32>) {
+    let cur_rc: u32 = component.ComponentInternTable.refcount(live.mcp_table, dst)
+    let cur_lr: Option<u32> = mhk_lookup_mcp_live_refs(live, dst)
+    let pin: bool = cur_rc == MHK_DROP_META_ID_INVALID
+        || add_rc == MHK_DROP_META_ID_INVALID
+        || cur_lr.is_none()
+        || add_lr.is_none()
+    if pin {
+        let _: bool = component.ComponentInternTable.retain_n(mut live.mcp_table, dst, MHK_DROP_META_ID_INVALID)
+        let _: Option<u32> = live.mcp_live_refs.remove(dst)
+        let _: Option<u64> = live.mcp_live_hash.remove(dst)
+        return
+    }
+    let _: bool = component.ComponentInternTable.retain_n(mut live.mcp_table, dst, add_rc)
+    let a: u32 = cur_lr ?? 0u32
+    let b: u32 = add_lr ?? 0u32
+    if b >= MHK_DROP_META_ID_INVALID - a {
+        let _: bool = component.ComponentInternTable.retain_n(mut live.mcp_table, dst, MHK_DROP_META_ID_INVALID)
+        let _: Option<u32> = live.mcp_live_refs.remove(dst)
+        let _: Option<u64> = live.mcp_live_hash.remove(dst)
+    } else {
+        live.mcp_live_refs.insert(dst, a + b)
+    }
+}
+
+/// Atomically rewrites nested item `meta_id`s inside owned `mcp_table` entries (swap-safe for
+/// `1 <-> 2`) and returns any `old_id -> existing_id` merges produced when two entries collapse to
+/// identical bytes.
+priv fn mhk_remap_mcp_table_once(
+    mut live: MekLiveState,
+    step_remap: Map<u32, u32>,
+    mut merges: Map<u32, u32>,
+) -> bool needs { marrow.WorldWrite } {
+    if step_remap.len() == 0u64 || component.ComponentInternTable.is_empty(live.mcp_table) {
+        return false
+    }
+    let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(live.mcp_table)
+    let updates: Vec<MhkNestedMcpUpdate> = Vec.new<MhkNestedMcpUpdate>()
+    let scratch_seen: Set<u32> = Set.new<u32>()
+    let old_sum: u64 = 0u64
+    let new_sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let mid: u32 = ids[i]
+        let lr_opt: Option<u32> = mhk_lookup_mcp_live_refs(live, mid)
+        if lr_opt != .Some(0u32) && !mhk_inflight_uses_meta_id(live, mid) {
+            if component.ComponentInternTable.lookup_owned(live.mcp_table, mid) is .Some((_, old_raw)) {
+                if mhk_remap_owned_mcp1_canon(live.state.canonical_item_hashes, old_raw.view_of(), step_remap, mut scratch_seen) is .Some(new_raw) {
+                    if !std.bytes.eq(old_raw.view_of(), new_raw.view_of()) {
+                        let rc: u32 = component.ComponentInternTable.refcount(live.mcp_table, mid)
+                        old_sum = prim.sat_add_u64(old_sum, old_raw.len())
+                        new_sum = prim.sat_add_u64(new_sum, new_raw.len())
+                        updates.push(MhkNestedMcpUpdate {
+                            mid: mid,
+                            old_raw: move old_raw,
+                            new_raw: move new_raw,
+                            old_rc: rc,
+                            old_lr: lr_opt,
+                        })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if updates.len() == 0u64 {
+        return false
+    }
+    let live_b: u64 = component.ComponentInternTable.live_bytes(live.mcp_table)
+    let max_b: u64 = component.ComponentInternTable.max_bytes(live.mcp_table)
+    let base_b: u64 = if live_b >= old_sum { live_b - old_sum } else { 0u64 }
+    if new_sum > max_b || max_b - base_b < new_sum {
+        return false
+    }
+    // Remove all changed entries before inserting so `1 <-> 2` swaps cannot collide on old bytes.
+    i = 0u64
+    while i < updates.len() {
+        let _: bool = component.ComponentInternTable.remove(mut live.mcp_table, updates[i].mid)
+        i += 1u64
+    }
+    i = 0u64
+    while i < updates.len() {
+        let mid: u32 = updates[i].mid
+        if component.ComponentInternTable.lookup_id_by_bytes(live.mcp_table, updates[i].new_raw.view_of()) is .Some(existing) {
+            mhk_merge_mcp_entry_refs(mut live, existing, updates[i].old_rc, updates[i].old_lr)
+            let _: Option<u32> = live.mcp_live_refs.remove(mid)
+            let _: Option<u64> = live.mcp_live_hash.remove(mid)
+            if live.mcp_legacy_to_alias.lookup(mid) is .Some(ali) {
+                merges.insert(ali, existing)
+            }
+            mhk_clear_legacy_alias(mut live, mid)
+            merges.insert(mid, existing)
+        } else if component.ComponentInternTable.insert_with_id(mut live.mcp_table, mid, updates[i].new_raw.view_of()) {
+            mhk_restore_mcp_entry_rc(mut live, mid, updates[i].old_rc, updates[i].old_lr)
+            if mhk_is_blood_meta_id(mid) {
+                let _: bool = mhk_mirror_mcp1_to_host(mid, updates[i].new_raw.view_of())
+            }
+        } else if component.ComponentInternTable.insert_with_id(mut live.mcp_table, mid, updates[i].old_raw.view_of()) {
+            mhk_restore_mcp_entry_rc(mut live, mid, updates[i].old_rc, updates[i].old_lr)
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mhk_remap_pending_mcp1_queue(
+    canon_map: Map<u32, u64>,
+    mut queue: Vec<MhkPendingMcp1Drop>,
+    remap: Map<u32, u32>,
+    mut seen: Set<u32>,
+) -> bool {
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < queue.len() {
+        if mhk_remap_owned_mcp1_canon(canon_map, queue[i].canon.view_of(), remap, mut seen) is .Some(next) {
+            queue[i].canon = move next
+            changed = true
+        }
+        i += 1u64
+    }
+    changed
+}
+
+priv fn mhk_is_valid_foreign_mcp1(raw: [u8]) -> bool {
+    if raw.len() == 0u64 || raw.len() > marrow.COMPONENT_MAX_PATCH_BYTES {
+        return false
+    }
+    if component.is_empty_canonical_patch(raw) || !component.is_valid_canonical_patch(raw) {
+        return false
+    }
+    // Skip malformed Mekanism-owned wrappers so one bad item cannot poison fallback interning.
+    if mek_is_owned_mcp1(raw) && mek_decode_host_mcp1(raw).is_none() {
+        return false
+    }
+    true
+}
+
+/// `component_read` rather than `component_export`: it keeps loot seeds and has no 64 KiB limit,
+/// which a full shulker box can pass.
+priv fn mhk_export_host_mcp1(meta_id: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == MHK_DROP_META_ID_INVALID {
+        return .None
+    }
+    let probe: [u8; 0] = []
+    let total: i64 = marrow.WorldRead.component_read(meta_id, 0u64, mut probe)
+    if total <= 0i64 || total.to_u64() > marrow.COMPONENT_MAX_PATCH_BYTES {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    if marrow.WorldRead.component_read(meta_id, 0u64, mut buf.view_of_mut()) != total {
+        return .None
+    }
+    if !mhk_is_valid_foreign_mcp1(buf.view_of()) {
+        return .None
+    }
+    .Some(move buf)
+}
+
+/// Components of foreign items in the table blob as it was last saved. When `include_blood_tag1`
+/// is `true`, also includes non-owned rows stored in Mekanism's Blood partition (tag 1) so a dirty
+/// shutdown before the first save can recover adopted fallback entries via `foreign_prev_id`.
+priv fn mhk_saved_foreign_mcp1(include_blood_tag1: bool) -> Vec<(u32, Vec<u8>)> needs { marrow.Save } {
+    let out: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let .Some(buf) = mhk_read_mcp_blob() else {
+        return out
+    }
+    let .Some(r) = save.SaveReader.open(buf.view_of()) else {
+        return out
+    }
+    if save.SaveReader.schema_ver(r) != MHK_MCP_MTLV_VER {
+        return out
+    }
+    let seen_ids: Set<u32> = Set.new<u32>()
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut r) else { break }
+        if f.tag == 3u16 {
+            mhk_read_foreign_row(r, f, false, mut seen_ids, mut out)
+        } else if include_blood_tag1 && f.tag == 1u16 {
+            mhk_read_foreign_row(r, f, true, mut seen_ids, mut out)
+        }
+        save.SaveReader.skip_field(mut r, f)
+    }
+    out
+}
+
+priv fn mhk_foreign_save_room(table: component.ComponentInternTable) -> u64 {
+    let max_blob: u64 = MEK_SAVE_MAX_RAW_BYTES.to_u64()
+    let owned_len: u64 = component.ComponentInternTable.len(table)
+    let owned_bytes: u64 = component.ComponentInternTable.live_bytes(table)
+    let owned_est: u64 = prim.sat_add_u64(
+        prim.sat_add_u64(owned_bytes, 64u64),
+        prim.sat_mul_u64(owned_len, MHK_OWNED_ROW_OVERHEAD_BYTES),
+    )
+    if owned_est >= max_blob {
+        return 0u64
+    }
+    let rem: u64 = max_blob - owned_est
+    if rem < component.DEFAULT_MAX_BYTES { rem } else { component.DEFAULT_MAX_BYTES }
+}
+
+/// Component bytes of every saved item whose `meta_id` is not in `mcp_table`: enchanted, named or
+/// damaged vanilla items and items of other mods. Their IDs mean nothing once the session ends.
+/// The host forgets its components before `HOOK_SHUTDOWN`, so an ID it cannot export is looked up in
+/// the blob saved earlier in this session, or (before the first save) through `foreign_prev_id` from
+/// the blob loaded into this session; an unrelated ID in an older blob is never reused. An ID found
+/// nowhere stays in the save as the bare number, and so does one past the byte budget: a blob too
+/// large to load would take our own components with it.
+priv fn mhk_collect_foreign_mcp1(mut live: MekLiveState, port_bufs: [MhkPortBufEntry]) -> Vec<(u32, Vec<u8>)> needs { marrow.WorldRead, marrow.Save } {
+    let none: Map<u32, u32> = Map.new<u32, u32>()
+    let seen: Set<u32> = Set.new<u32>()
+    mhk_remap_state_ids(mut live.state, none, mut seen)
+    let owned_ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(live.mcp_table)
+    let i: u64 = 0u64
+    while i < owned_ids.len() {
+        let omid: u32 = owned_ids[i]
+        if mhk_lookup_mcp_live_refs(live, omid) != .Some(0u32) {
+            if component.ComponentInternTable.lookup_owned(live.mcp_table, omid) is .Some((_, raw)) {
+                let _: Option<Vec<u8>> = mhk_remap_owned_mcp1_canon(live.state.canonical_item_hashes, raw.view_of(), none, mut seen)
+            }
+        }
+        i += 1u64
+    }
+    let _: bool = mhk_remap_pending_mcp1_queue(live.state.canonical_item_hashes, mut live.pending_uninterned_mcp1, none, mut seen)
+    let _: bool = mhk_remap_pending_mcp1_queue(live.state.canonical_item_hashes, mut live.overflow_uninterned_mcp1, none, mut seen)
+    i = 0u64
+    while i < port_bufs.len() {
+        if port_bufs[i].key.domain == marrow.PORT_DOMAIN_ITEM {
+            let _: u32 = mhk_remap_meta_id(none, mut seen, port_bufs[i].meta_id)
+        }
+        i += 1u64
+    }
+    let raw_ids: [u32] = seen.items_view()
+    let ids: Vec<u32> = Vec.with_capacity<u32>(raw_ids.len())
+    i = 0u64
+    while i < raw_ids.len() {
+        ids.push(raw_ids[i])
+        i += 1u64
+    }
+    ids.sort()
+    let max_rows: u64 = MEK_SAVE_MAX_LIST_LEN.to_u64()
+    let out: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let missing: Vec<u32> = Vec.new<u32>()
+    let room: u64 = mhk_foreign_save_room(live.mcp_table)
+    i = 0u64
+    while i < ids.len() {
+        let mid: u32 = ids[i]
+        if !component.ComponentInternTable.contains(live.mcp_table, mhk_resolve_canonical_meta_id(live, mid)) {
+            if mhk_export_host_mcp1(mid) is .Some(raw) {
+                let cost: u64 = prim.sat_add_u64(raw.len(), MHK_FOREIGN_ROW_OVERHEAD_BYTES)
+                if out.len() < max_rows && cost <= room {
+                    room -= cost
+                    out.push((mid, move raw))
+                }
+            } else {
+                missing.push(mid)
+            }
+        }
+        i += 1u64
+    }
+    if missing.len() == 0u64 || (!live.mcp_saved_this_session && live.foreign_prev_id.len() == 0u64) {
+        return out
+    }
+    let use_prev: bool = !live.mcp_saved_this_session
+    let saved: Vec<(u32, Vec<u8>)> = mhk_saved_foreign_mcp1(use_prev)
+    let saved_idx: Map<u32, u64> = Map.new<u32, u64>()
+    i = 0u64
+    while i < saved.len() {
+        if saved_idx.lookup(saved[i].0).is_none() {
+            saved_idx.insert(saved[i].0, i)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < missing.len() {
+        let mid: u32 = missing[i]
+        let key_opt: Option<u32> = if use_prev {
+            live.foreign_prev_id.lookup(mid)
+        } else {
+            .Some(mid)
+        }
+        if key_opt is .Some(saved_mid) {
+            if saved_idx.lookup(saved_mid) is .Some(si) {
+                let cost: u64 = prim.sat_add_u64(saved[si].1.len(), MHK_FOREIGN_ROW_OVERHEAD_BYTES)
+                if out.len() < max_rows && cost <= room {
+                    room -= cost
+                    out.push((mid, mhk_copy_vec_u8(saved[si].1.view_of())))
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn mhk_host_foreign_id_usable(live: MekLiveState, host_id: u32) -> bool {
+    host_id != component.META_ID_EMPTY
+        && host_id != MHK_DROP_META_ID_INVALID
+        && !mhk_is_blood_meta_id(host_id)
+        && !component.ComponentInternTable.contains(live.mcp_table, host_id)
+        && live.mcp_alias_to_legacy.lookup(host_id).is_none()
+}
+
+priv fn mhk_compose_remap(mut total: Map<u32, u32>, merges: Map<u32, u32>) {
+    let tkeys: [u32] = total.keys_view()
+    let updated: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let i: u64 = 0u64
+    while i < tkeys.len() {
+        let k: u32 = tkeys[i]
+        if total.lookup(k) is .Some(v) {
+            if merges.lookup(v) is .Some(v2) {
+                updated.push((k, v2))
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < updated.len() {
+        total.insert(updated[i].0, updated[i].1)
+        i += 1u64
+    }
+    let mkeys: [u32] = merges.keys_view()
+    i = 0u64
+    while i < mkeys.len() {
+        let k: u32 = mkeys[i]
+        if total.lookup(k).is_none() {
+            if merges.lookup(k) is .Some(v) {
+                total.insert(k, v)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Gives loaded items with foreign components a `meta_id` of this session. The host keeps one ID
+/// per component patch, so its answer comes first: an equal item from elsewhere must still stack.
+/// Without an answer the bytes move into `mcp_table` under one of our IDs, pinned because nothing
+/// counts how many items use it. Pinned foreign patches already saved in Mekanism's Blood range
+/// are re-adopted to the host (and removed in O(1)) when `component_merge` answers, or re-mirrored
+/// to the host otherwise.
+priv fn mhk_renew_foreign_ids(mut live: MekLiveState, foreign: [(u32, Vec<u8>)]) needs { marrow.WorldWrite, marrow.Save } {
+    live.foreign_prev_id.clear()
+    let remap: Map<u32, u32> = Map.new<u32, u32>()
+    let adopted_blood: Vec<u32> = Vec.new<u32>()
+    let kept_blood: Set<u32> = Set.new<u32>()
+
+    // 1. Re-adopt or re-mirror pinned foreign fallback patches already in Mekanism's Blood range.
+    let table_ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(live.mcp_table)
+    let i: u64 = 0u64
+    while i < table_ids.len() {
+        let mid: u32 = table_ids[i]
+        if mhk_is_blood_meta_id(mid)
+            && component.ComponentInternTable.refcount(live.mcp_table, mid) == MHK_DROP_META_ID_INVALID
+            && mhk_lookup_mcp_live_refs(live, mid).is_none()
+            && !mhk_inflight_uses_meta_id(live, mid)
+        {
+            if component.ComponentInternTable.lookup_owned(live.mcp_table, mid) is .Some((_, raw)) {
+                if !mek_is_owned_mcp1(raw.view_of()) {
+                    let host_id: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, raw.view_of())
+                    if mhk_host_foreign_id_usable(live, host_id) {
+                        remap.insert(mid, host_id)
+                        if live.foreign_prev_id.lookup(host_id).is_none() {
+                            live.foreign_prev_id.insert(host_id, mid)
+                        }
+                        adopted_blood.push(mid)
+                    } else {
+                        let _: bool = mhk_mirror_mcp1_to_host(mid, raw.view_of())
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // 2. Renew tag-3 foreign rows from the previous session.
+    let seen_old: Set<u32> = Set.new<u32>()
+    i = 0u64
+    while i < foreign.len() {
+        let old_mid: u32 = foreign[i].0
+        if old_mid == 0u32
+            || old_mid == MHK_DROP_META_ID_INVALID
+            || !seen_old.insert(old_mid)
+            || component.ComponentInternTable.contains(live.mcp_table, old_mid)
+            || live.mcp_alias_to_legacy.lookup(old_mid).is_some()
+            || !mhk_is_valid_foreign_mcp1(foreign[i].1.view_of())
+        {
+            i += 1u64
+            continue
+        }
+        let host_id: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, foreign[i].1.view_of())
+        let new_mid: u32 = 0u32
+        if mhk_host_foreign_id_usable(live, host_id) {
+            new_mid = host_id
+            if live.foreign_prev_id.lookup(host_id).is_none() {
+                live.foreign_prev_id.insert(host_id, old_mid)
+            }
+        } else {
+            new_mid = mhk_intern_mcp1_canonical(mut live, foreign[i].1.view_of())
+            if new_mid != 0u32 {
+                let _: bool = component.ComponentInternTable.retain_n(mut live.mcp_table, new_mid, MHK_DROP_META_ID_INVALID)
+                let _: Option<u32> = live.mcp_live_refs.remove(new_mid)
+                let _: Option<u64> = live.mcp_live_hash.remove(new_mid)
+                let _: bool = kept_blood.insert(new_mid)
+                let _: bool = mhk_mirror_mcp1_to_host(new_mid, foreign[i].1.view_of())
+            }
+        }
+        if new_mid != 0u32 && new_mid != old_mid {
+            remap.insert(old_mid, new_mid)
+        }
+        i += 1u64
+    }
+
+    // Remove adopted Blood-range fallback entries in O(1) after step 2 so IDs cannot be reused mid-pass.
+    let removed_any: bool = false
+    i = 0u64
+    while i < adopted_blood.len() {
+        let mid: u32 = adopted_blood[i]
+        if !kept_blood.contains(mid) {
+            if component.ComponentInternTable.remove(mut live.mcp_table, mid) {
+                let _: Option<u32> = live.mcp_live_refs.remove(mid)
+                let _: Option<u64> = live.mcp_live_hash.remove(mid)
+                mhk_clear_legacy_alias(mut live, mid)
+                removed_any = true
+            }
+        }
+        i += 1u64
+    }
+
+    if remap.len() == 0u64 && !removed_any {
+        return
+    }
+
+    // 3. Rewrite nested Mekanism-owned MCP1 payloads in `mcp_table` and pending drop queues.
+    let step_remap: Map<u32, u32> = Map.new<u32, u32>()
+    mhk_compose_remap(mut step_remap, remap)
+    let nested_seen: Set<u32> = Set.new<u32>()
+    let pass: u64 = 0u64
+    while pass < MHK_NESTED_MCP_MAX_PASSES && step_remap.len() > 0u64 {
+        let merges: Map<u32, u32> = Map.new<u32, u32>()
+        let _: bool = mhk_remap_mcp_table_once(mut live, step_remap, mut merges)
+        let _: bool = mhk_remap_pending_mcp1_queue(live.state.canonical_item_hashes, mut live.pending_uninterned_mcp1, step_remap, mut nested_seen)
+        let _: bool = mhk_remap_pending_mcp1_queue(live.state.canonical_item_hashes, mut live.overflow_uninterned_mcp1, step_remap, mut nested_seen)
+        if merges.len() == 0u64 {
+            break
+        }
+        mhk_compose_remap(mut remap, merges)
+        step_remap = move merges
+        pass += 1u64
+    }
+
+    // 4. Rewrite world state and item-domain saved PortBus buffers in one simultaneous pass.
+    let seen: Set<u32> = Set.new<u32>()
+    mhk_remap_state_ids(mut live.state, remap, mut seen)
+    let old_bufs: Vec<MhkPortBufEntry> = std.mem.replace(mut live.port_saved_bufs, Vec.new<MhkPortBufEntry>())
+    i = 0u64
+    while i < old_bufs.len() {
+        let e: MhkPortBufEntry = old_bufs[i]
+        if e.key.domain == marrow.PORT_DOMAIN_ITEM {
+            let mid: u32 = mhk_remap_meta_id(remap, mut seen, e.meta_id)
+            let rh: u64 = mhk_remap_split_hash(live.state.canonical_item_hashes, e.resource_hash, e.meta_id, mid)
+            mhk_buf_list_push(mut live.port_saved_bufs, e.key, rh, mid, e.amount)
+        } else {
+            mhk_buf_list_push(mut live.port_saved_bufs, e.key, e.resource_hash, e.meta_id, e.amount)
+        }
+        i += 1u64
+    }
+    // Not `live.dirty`: until the next save the blobs still agree with each other, and a clean
+    // shutdown without one leaves them intact.
+    live.foreign_ids_moved = true
+    marrow.Save.mark_dirty()
+}
+
+/// Finishes loading `mcp_table`, `port_saved_bufs`, and foreign component ID renewal after a lazy
+/// world hydration on a hook that lacked `WorldWrite` (such as `on_world_render_instanced`).
+priv fn mhk_flush_pending_mcp_hydrate(mut live: MekLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if !live.pending_mcp_hydrate {
+        return
+    }
+    live.pending_mcp_hydrate = false
+    mhk_drop_registered_ports_raw(mut live)
+    let foreign: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    if mhk_load_mcp_table(mut live, mut foreign) {
+        live.dirty = true
+        marrow.Save.mark_dirty()
+    }
+    mhk_load_port_bufs(mut live.port_saved_bufs)
+    mhk_renew_foreign_ids(mut live, foreign.view_of())
+    let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+}
+
+/// `port_bufs` are the `PortBus` balances saved next to the world.
+priv fn mhk_save_mcp_table(mut live: MekLiveState, port_bufs: [MhkPortBufEntry]) -> bool needs { marrow.WorldRead, marrow.Save } {
+    let foreign: Vec<(u32, Vec<u8>)> = mhk_collect_foreign_mcp1(mut live, port_bufs)
+    if component.ComponentInternTable.is_empty(live.mcp_table) && foreign.len() == 0u64 {
+        let zero: [u8; 0] = []
+        let ok: bool = marrow.Save.save_blob(MEK_SAVE_KEY_MCP_TABLE, zero)
+        if ok {
+            live.mcp_saved_this_session = true
+            live.foreign_ids_moved = false
+            live.foreign_prev_id.clear()
+        }
+        return ok
     }
     let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(live.mcp_table)
     let w: save.SaveWriter = save.SaveWriter.with_capacity(MHK_MCP_MTLV_VER, 128u64)
@@ -8630,35 +9646,88 @@ priv fn mhk_save_mcp_table(live: MekLiveState) -> bool needs { marrow.Save } {
         }
         i += 1u64
     }
+    i = 0u64
+    while i < foreign.len() {
+        save.SaveWriter.begin_nested(mut w, 3u16)
+        save.SaveWriter.put_u32(mut w, 1u16, foreign[i].0)
+        save.SaveWriter.put_bytes(mut w, 2u16, foreign[i].1.view_of())
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
     let blob: Vec<u8> = save.SaveWriter.finish(move w)
-    marrow.Save.save_blob(MEK_SAVE_KEY_MCP_TABLE, blob.view_of())
+    if blob.len() > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
+        return false
+    }
+    let ok: bool = marrow.Save.save_blob(MEK_SAVE_KEY_MCP_TABLE, blob.view_of())
+    if ok {
+        live.mcp_saved_this_session = true
+        live.foreign_ids_moved = false
+        live.foreign_prev_id.clear()
+    }
+    ok
 }
 
-priv fn mhk_load_mcp_table(mut live: MekLiveState) -> bool needs { marrow.Save } {
+priv fn mhk_read_mcp_blob() -> Option<Vec<u8>> needs { marrow.Save } {
+    let probe: [u8; 0] = []
+    let total: i64 = marrow.Save.load_blob(MEK_SAVE_KEY_MCP_TABLE, mut probe)
+    if total <= 0i64 || total.to_u64() > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    if marrow.Save.load_blob(MEK_SAVE_KEY_MCP_TABLE, mut buf.view_of_mut()) != total {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn mhk_read_foreign_row(
+    r: save.SaveReader,
+    f: save.SaveField,
+    blood_non_owned_only: bool,
+    mut seen_ids: Set<u32>,
+    mut out: Vec<(u32, Vec<u8>)>,
+) {
+    if out.len() >= MEK_SAVE_MAX_LIST_LEN.to_u64() {
+        return
+    }
+    if save.SaveReader.read_nested(r, f) is .Some(fr) {
+        let mid: u32 = save.SaveReader.get_optional_u32(fr, 1u16) ?? 0u32
+        if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID || seen_ids.contains(mid) {
+            return
+        }
+        if blood_non_owned_only && !mhk_is_blood_meta_id(mid) {
+            return
+        }
+        if save.SaveReader.get_optional_bytes(fr, 2u16) is .Some(raw) {
+            if !mhk_is_valid_foreign_mcp1(raw) {
+                return
+            }
+            if blood_non_owned_only && mek_is_owned_mcp1(raw) {
+                return
+            }
+            let _: bool = seen_ids.insert(mid)
+            out.push((mid, mhk_copy_vec_u8(raw)))
+        }
+    }
+}
+
+/// Fills `foreign` with the saved components that are not ours, for `mhk_renew_foreign_ids`.
+priv fn mhk_load_mcp_table(mut live: MekLiveState, mut foreign: Vec<(u32, Vec<u8>)>) -> bool needs { marrow.Save } {
     let max_e: u64 = component.ComponentInternTable.max_entries(live.mcp_table)
     let max_b: u64 = component.ComponentInternTable.max_bytes(live.mcp_table)
     live.mcp_table = mhk_new_mcp_table_with_limits(max_e, max_b)
     mhk_reset_mcp_tracking(mut live)
+    live.mcp_saved_this_session = false
+    live.foreign_ids_moved = false
+    live.pending_mcp_hydrate = false
+    live.foreign_prev_id.clear()
     if !mhk_is_blood_meta_id(live.mcp_next_blood_id) {
         live.mcp_next_blood_id = MEK_BLOOD_META_ID_MIN
     }
-    let buf: Vec<u8> = Vec.filled<u8>(8_192u64, 0u8)
-    let total: i64 = marrow.Save.load_blob(MEK_SAVE_KEY_MCP_TABLE, mut buf.view_of_mut())
-    if total <= 0i64 {
+    let .Some(buf) = mhk_read_mcp_blob() else {
         return false
     }
-    let need: u64 = total.to_u64()
-    if need > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
-        return false
-    }
-    if need > buf.len() {
-        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
-        if marrow.Save.load_blob(MEK_SAVE_KEY_MCP_TABLE, mut big.view_of_mut()) != total {
-            return false
-        }
-        buf = move big
-    }
-    let .Some(r) = save.SaveReader.open(buf.view_of()[0u64..need]) else {
+    let .Some(r) = save.SaveReader.open(buf.view_of()) else {
         return false
     }
     if save.SaveReader.schema_ver(r) != MHK_MCP_MTLV_VER {
@@ -8676,6 +9745,7 @@ priv fn mhk_load_mcp_table(mut live: MekLiveState) -> bool needs { marrow.Save }
     let next_queued: Map<u32, u8> = Map.new<u32, u8>()
     let raw_aliases: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
     let legacy_owned: Vec<u32> = Vec.new<u32>()
+    let seen_foreign: Set<u32> = Set.new<u32>()
     let migrated: bool = false
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
@@ -8752,6 +9822,8 @@ priv fn mhk_load_mcp_table(mut live: MekLiveState) -> bool needs { marrow.Save }
                     migrated = true
                 }
             }
+        } else if f.tag == 3u16 {
+            mhk_read_foreign_row(r, f, false, mut seen_foreign, mut foreign)
         }
         save.SaveReader.skip_field(mut r, f)
     }
@@ -11130,18 +12202,23 @@ priv fn mhk_on_shutdown_body(mut live: MekLiveState) -> (u32, bool) needs { marr
         }
         mhk_harvest_remaining_ports_into_saved(mut live)
         if live.dirty {
+            if live.pending_mcp_hydrate {
+                mhk_flush_pending_mcp_hydrate(mut live)
+                mhk_harvest_remaining_ports_into_saved(mut live)
+            }
             saved = MekLiveState.save_world(mut live)
             if saved {
-                let _: bool = mhk_save_mcp_table(live)
+                let port_bufs: Vec<MhkPortBufEntry> = mhk_snapshot_all_port_bufs(live)
+                let _: bool = mhk_save_mcp_table(mut live, port_bufs.view_of())
             }
         }
         if !live.pending_mcp1_save_blocked
-            && (saved || (!live.dirty && live.pending_uninterned_mcp1.len() > 0u64))
+            && (saved || (!live.dirty && !live.foreign_ids_moved && live.pending_uninterned_mcp1.len() > 0u64))
         {
             let _: bool = mhk_save_pending_mcp1(live.pending_uninterned_mcp1.view_of())
         }
         if !live.overflow_mcp1_save_blocked
-            && (saved || (!live.dirty && live.overflow_uninterned_mcp1.len() > 0u64))
+            && (saved || (!live.dirty && !live.foreign_ids_moved && live.overflow_uninterned_mcp1.len() > 0u64))
         {
             let _: bool = mhk_save_pending_mcp1_to_key(MHK_SAVE_KEY_OVERFLOW_MCP1, live.overflow_uninterned_mcp1.view_of())
         }
@@ -11150,7 +12227,7 @@ priv fn mhk_on_shutdown_body(mut live: MekLiveState) -> (u32, bool) needs { marr
         {
             let _: bool = mhk_save_inflight_mcp1(live)
         }
-        if saved || (!live.dirty && live.port_saved_bufs.len() > 0u64) {
+        if saved || (!live.dirty && !live.foreign_ids_moved && live.port_saved_bufs.len() > 0u64) {
             let _: bool = mhk_save_port_bufs(live.port_saved_bufs.view_of())
         }
     } else {
@@ -11290,6 +12367,7 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save } {
 }
 
 priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    mhk_flush_pending_mcp_hydrate(mut live)
     mhk_sync_local_player_id(mut live, 0u64, false)
     // Host streamEntityMirror has republished MID1 item details for this tick.
     live.state.ui.stale_details_mask = 0u64
@@ -11749,6 +12827,7 @@ pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
 }
 
 priv fn mhk_on_block_place_body(mut live: MekLiveState, ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    mhk_flush_pending_mcp_hydrate(mut live)
     if ev.hook_id != 0u16 {
         if mek_block_id_from_hash(ev.block_hash) is .Some(full_id) {
             let placed: bool = MekLiveState.place_block(mut live, full_id, ev.dim, ev.x, ev.y, ev.z)
@@ -11793,6 +12872,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 }
 
 priv fn mhk_on_block_break_body(mut live: MekLiveState, ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    mhk_flush_pending_mcp_hydrate(mut live)
     mhk_flush_pending_player_inv(mut live)
     if ev.hook_id != 0u16 {
         let bpos: world_pool.DimPos = world_pool.DimPos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
@@ -11985,13 +13065,7 @@ priv fn mhk_on_block_interact_body(mut live: MekLiveState, ctx_ev: marrow.EventC
         match mhk_load_world_status(mut live) {
             .Loaded => {
                 live.world_hydrated = true
-                mhk_drop_registered_ports_raw(mut live)
-                if mhk_load_mcp_table(mut live) {
-                    live.dirty = true
-                    marrow.Save.mark_dirty()
-                }
-                mhk_load_port_bufs(mut live.port_saved_bufs)
-                let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+                live.pending_mcp_hydrate = true
             },
             .Absent => {
                 live.world_hydrated = true
@@ -12001,6 +13075,7 @@ priv fn mhk_on_block_interact_body(mut live: MekLiveState, ctx_ev: marrow.EventC
             },
         }
     }
+    mhk_flush_pending_mcp_hydrate(mut live)
     mhk_sync_local_player_id(mut live, ev.player_id, use_live)
     if use_live && ctx_ev.item_hash != 0u64 {
         live.last_held_item_hash = ctx_ev.item_hash
@@ -12242,6 +13317,7 @@ priv fn mhk_on_world_load_body(mut live: MekLiveState) -> bool needs { marrow.Co
     mhk_reset_drop_ops(mut live)
     live.last_break_mcp1_meta_id = 0u32
     live.last_break_mcp1_bytes.clear()
+    live.pending_mcp_hydrate = false
     match mhk_load_world_status(mut live) {
         .Loaded => {
             live.pending_player_inv_flush = false
@@ -12257,7 +13333,8 @@ priv fn mhk_on_world_load_body(mut live: MekLiveState) -> bool needs { marrow.Co
             mhk_reset_player_state(mut live)
             mhk_sync_local_player_id(mut live, 0u64, false)
             mhk_drop_registered_ports_raw(mut live)
-            if mhk_load_mcp_table(mut live) {
+            let foreign: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+            if mhk_load_mcp_table(mut live, mut foreign) {
                 live.dirty = true
                 marrow.Save.mark_dirty()
             }
@@ -12294,6 +13371,7 @@ priv fn mhk_on_world_load_body(mut live: MekLiveState) -> bool needs { marrow.Co
             }
             mhk_sync_next_drop_op_id_from_queues(mut live)
             mhk_load_port_bufs(mut live.port_saved_bufs)
+            mhk_renew_foreign_ids(mut live, foreign.view_of())
             let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
             let blocks: u32 = world_pool.WorldPool.count(live.state.world_pool)
             marrow.Core.log(
@@ -12383,6 +13461,7 @@ priv fn mhk_on_world_save_body(mut live: MekLiveState) -> bool needs { marrow.Co
         marrow.Core.log(marrow.LogLevel.Warn, "mekanism: world save skipped after failed world load")
         return false
     }
+    mhk_flush_pending_mcp_hydrate(mut live)
     let save_pid: u32 = if live.pending_player_inv_pid != 0u32 {
         live.pending_player_inv_pid
     } else {
@@ -12416,7 +13495,7 @@ priv fn mhk_on_world_save_body(mut live: MekLiveState) -> bool needs { marrow.Co
     let buf_snap: Vec<MhkPortBufEntry> = mhk_snapshot_all_port_bufs(live)
     let ok: bool = MekLiveState.save_world(mut live)
     if ok {
-        let _: bool = mhk_save_mcp_table(live)
+        let _: bool = mhk_save_mcp_table(mut live, buf_snap.view_of())
         if !live.pending_mcp1_save_blocked {
             let _: bool = mhk_save_pending_mcp1(live.pending_uninterned_mcp1.view_of())
         }
@@ -12467,6 +13546,7 @@ priv fn mhk_on_world_render_instanced_body(mut live: MekLiveState, host_tick: u6
         match mhk_load_world_status(mut live) {
             .Loaded => {
                 live.world_hydrated = true
+                live.pending_mcp_hydrate = true
             },
             .Absent => {
                 live.world_hydrated = true
@@ -12603,6 +13683,7 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.Save } {
 }
 
 priv fn mhk_on_item_action_body(mut live: MekLiveState, ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    mhk_flush_pending_mcp_hydrate(mut live)
     mhk_flush_pending_player_inv(mut live)
     if ev.hook_id == 0u16 || ev.item_hash == 0u64 {
         let _eid: u64 = live.local_entity_id
