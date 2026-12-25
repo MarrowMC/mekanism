@@ -213,13 +213,14 @@ priv fn mst_render_all_7_screens(
 ) -> (u64, u64) {
     let saved_screen: MekActiveScreen = st.active_screen
     let saved_dark: bool = st.dark
+    let saved_inv: ([u64; 36], [i64; 36]) = (st.ui.player_inv_keys, st.ui.player_inv_amounts)
     st.dark = dark
 
     // Closed screen must emit zero instances.
-    st.active_screen = .None
+    open_screen(mut st, .None)
     let none_ctx: ui.UiContext = ui.UiContext.new()
     ui.begin_frame(mut none_ctx, vw, vh, scale, -100.0f32, -100.0f32, false, false, 0.0f32)
-    mek_on_hud_2d(mut st, mut none_ctx)
+    mmh_test_hud_2d(mut st, mut none_ctx)
     ui.assemble_layers(mut none_ctx)
     assert none_ctx.inst_count == 0u32
     assert none_ctx.inst_bytes.view_of().len() == 0u64
@@ -229,17 +230,18 @@ priv fn mst_render_all_7_screens(
     let total_insts: u64 = 0u64
     let si: u64 = 0u64
     while si < 7u64 {
-        st.active_screen = screens[si]
+        open_screen(mut st, screens[si])
         let ctx: ui.UiContext = ui.UiContext.new()
         ui.begin_frame(mut ctx, vw, vh, scale, -100.0f32, -100.0f32, false, false, 0.0f32)
-        mek_on_hud_2d(mut st, mut ctx)
+        mmh_test_hud_2d(mut st, mut ctx)
         let (d2, cnt): (u64, u64) = mst_assert_hud_sharp(mut ctx, acc, 40u32)
         acc = d2
         total_insts += cnt
         si += 1u64
     }
 
-    st.active_screen = saved_screen
+    open_screen(mut st, saved_screen)
+    assert (st.ui.player_inv_keys, st.ui.player_inv_amounts) == saved_inv
     st.dark = saved_dark
     (acc, total_insts)
 }

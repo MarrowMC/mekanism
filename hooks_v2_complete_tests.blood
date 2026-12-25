@@ -957,7 +957,7 @@ priv fn mhvt_port_amount(
     y: i32,
     z: i32,
     face: u8,
-    domain: u8,
+    domain: u64,
 ) -> i64 {
     match marrow.sim_port_get(sim, marrow.port_endpoint_key(dim, x, y, z, face, domain)) {
         .Some(v) => v.amount,
@@ -972,7 +972,7 @@ priv fn mhvt_port_cap(
     y: i32,
     z: i32,
     face: u8,
-    domain: u8,
+    domain: u64,
 ) -> i64 {
     match marrow.sim_port_get(sim, marrow.port_endpoint_key(dim, x, y, z, face, domain)) {
         .Some(v) => v.capacity,

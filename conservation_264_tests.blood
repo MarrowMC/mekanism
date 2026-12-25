@@ -51,7 +51,7 @@ priv fn mcons_fault_new(drop_budget: i32, allow_slot: bool, allow_carried: bool)
 priv layer MconsFaultWorldWrite(
     sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     log: std.sync.Shared<std.sync.Mutex<MconsFaultLog>>,
-): marrow.WorldWrite {
+): marrow.WorldWrite needs { marrow.WorldWrite } {
     fn set_block(_dim: i32, _x: i32, _y: i32, _z: i32, _state_id: u32) {
         std.sync.Shared.with_mutex<MconsFaultLog, ()>(log, |mut l: MconsFaultLog| {
             l.block_sets += 1u32
@@ -179,6 +179,7 @@ priv layer MconsFaultWorldWrite(
     fn entity_set_pose(_entity: ai.EntityId, _x: f64, _y: f64, _z: f64, _yaw: f32, _pitch: f32) -> bool { false }
     fn act(_player_id: u32, _a: marrow.Act) -> marrow.ActReply { .Invalid }
     fn entity_set_velocity(_entity: ai.EntityId, _vx: f32, _vy: f32, _vz: f32) -> bool { false }
+    ..
 }
 
 priv fn mcons_place(

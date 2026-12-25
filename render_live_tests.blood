@@ -162,7 +162,7 @@ priv fn mrlt_tx_block_id(variant: u8) -> str {
     }
 }
 
-priv layer MrltZeroAllocGpu(next_id: u32): marrow.Gpu {
+priv layer MrltZeroAllocGpu(next_id: u32): marrow.Gpu needs { marrow.Gpu } {
     fn mesh_register(_asset_hash: u64) -> u32 {
         assert false
         0u32
@@ -190,9 +190,10 @@ priv layer MrltZeroAllocGpu(next_id: u32): marrow.Gpu {
         }
     }
     fn mesh_unregister(mesh_id: u32) -> bool { mesh_id != 0u32 }
+    ..
 }
 
-priv layer MrltFailingGpu: marrow.Gpu {
+priv layer MrltFailingGpu: marrow.Gpu needs { marrow.Gpu } {
     fn mesh_register(_asset_hash: u64) -> u32 {
         assert false
         0u32
@@ -214,6 +215,7 @@ priv layer MrltFailingGpu: marrow.Gpu {
         0u32
     }
     fn mesh_unregister(_mesh_id: u32) -> bool { false }
+    ..
 }
 
 @derive(Copy, Eq)
@@ -245,7 +247,7 @@ priv fn mrlt_read_counts(c: std.sync.Shared<std.sync.Mutex<MrltGpuCounts>>) -> M
     std.sync.Shared.with_mutex<MrltGpuCounts, MrltGpuCounts>(c, |mut st: MrltGpuCounts| -> MrltGpuCounts { st })
 }
 
-priv layer MrltCountingGpu(c: std.sync.Shared<std.sync.Mutex<MrltGpuCounts>>): marrow.Gpu {
+priv layer MrltCountingGpu(c: std.sync.Shared<std.sync.Mutex<MrltGpuCounts>>): marrow.Gpu needs { marrow.Gpu } {
     fn mesh_register(_asset_hash: u64) -> u32 {
         std.sync.Shared.with_mutex<MrltGpuCounts, u32>(c, |mut st: MrltGpuCounts| -> u32 {
             st.register_calls += 1u32
@@ -289,6 +291,7 @@ priv layer MrltCountingGpu(c: std.sync.Shared<std.sync.Mutex<MrltGpuCounts>>): m
             true
         })
     }
+    ..
 }
 
 @budget(max_heap_allocs: 0)
@@ -296,10 +299,8 @@ priv fn mrlt_submit_zero_alloc_probe(
     mut cache: MekRenderCache,
     st: MekModState,
     t_sec: f32,
-) -> MekRenderStats {
-    provide { MrltZeroAllocGpu(7u32) } {
-        mek_submit_world_render(mut cache, st, t_sec, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
-    }
+) -> MekRenderStats needs { marrow.Gpu } {
+    mek_submit_world_render(mut cache, st, t_sec, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
 }
 
 test "mek_render_live_record_sizes_and_empty_state" {
@@ -659,6 +660,8 @@ test "mek_render_live_reactors_turbine_miner_wireframe_and_culling" {
 }
 
 test "mek_render_live_zero_handle_guard_and_steady_state_zero_alloc" {
+    let host: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move host)
     let st: MekModState = MekModState.new()
     assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 1i32, 64i32, 0i32)
     st.energy_cubes.cubes[0].energy = 10_000i64
@@ -685,7 +688,7 @@ test "mek_render_live_zero_handle_guard_and_steady_state_zero_alloc" {
 
     // Failing GPU returning handle 0 must never receive a mesh_draw_instanced call.
     let bad_cache: MekRenderCache = MekRenderCache.new()
-    let bad_stats: MekRenderStats = provide { MrltFailingGpu } {
+    let bad_stats: MekRenderStats = provide { marrow.SimHost(host), MrltFailingGpu } {
         mek_submit_world_render(mut bad_cache, st, std.f32.NAN, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert bad_stats.meshes_registered == 0u32
@@ -695,7 +698,7 @@ test "mek_render_live_zero_handle_guard_and_steady_state_zero_alloc" {
 
     // Warm cache on frame 1, then prove zero heap allocations on frame 2 under `@budget(max_heap_allocs: 0)`.
     let cache: MekRenderCache = MekRenderCache.new()
-    let warm: MekRenderStats = provide { MrltZeroAllocGpu(7u32) } {
+    let warm: MekRenderStats = provide { marrow.SimHost(host), MrltZeroAllocGpu(7u32) } {
         mek_submit_world_render(mut cache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert warm.meshes_registered > 0u32
@@ -703,7 +706,9 @@ test "mek_render_live_zero_handle_guard_and_steady_state_zero_alloc" {
     assert warm.line_draw_calls == 1u32
     let rebuilds: u64 = cache.total_rebuilds
 
-    let steady: MekRenderStats = mrlt_submit_zero_alloc_probe(mut cache, st, 0.5f32)
+    let steady: MekRenderStats = provide { marrow.SimHost(host), MrltZeroAllocGpu(7u32) } {
+        mrlt_submit_zero_alloc_probe(mut cache, st, 0.5f32)
+    }
     assert steady.meshes_registered == 0u32
     assert steady.cache_hits > 0u32
     assert steady.draw_calls == warm.draw_calls
@@ -831,16 +836,9 @@ test "mek_render_live_dim_filter_tank_fallbacks_and_docked_robit" {
         != MekRenderCache.transmitter_mesh_id(cache, .LogisticalTransporter, .Basic, TX_FLAG_DIVERSION, 0u8)
 }
 
-@budget(max_heap_allocs: 0)
-priv fn mrlt_submit_counting_zero_alloc_probe(
-    mut cache: MekRenderCache,
-    st: MekModState,
-    t_sec: f32,
-) -> MekRenderStats needs { marrow.Gpu } {
-    mek_submit_world_render(mut cache, st, t_sec, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
-}
-
 test "mek_render_live_v32_uploads_warm_hit_and_release_gpu_handles" {
+    let host: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move host)
     let st: MekModState = MekModState.new()
     assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
     st.energy_cubes.cubes[0].energy = 10_000i64
@@ -872,7 +870,7 @@ test "mek_render_live_v32_uploads_warm_hit_and_release_gpu_handles" {
     defer std.sync.Shared.release_mutex(move counts)
     let cache: MekRenderCache = MekRenderCache.new()
 
-    provide { MrltCountingGpu(counts) } {
+    provide { marrow.SimHost(host), MrltCountingGpu(counts) } {
         let s1: MekRenderStats = mek_submit_world_render(mut cache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
         assert s1.meshes_registered == cache.registered_mesh_count
         assert s1.meshes_registered >= 16u32
@@ -885,7 +883,7 @@ test "mek_render_live_v32_uploads_warm_hit_and_release_gpu_handles" {
         assert g1.total_indices > 0u64 && (g1.total_indices % 3u64) == 0u64
 
         // Warm cache hit under @budget(max_heap_allocs: 0): 0 new uploads.
-        let s2: MekRenderStats = mrlt_submit_counting_zero_alloc_probe(mut cache, st, 0.25f32)
+        let s2: MekRenderStats = mrlt_submit_zero_alloc_probe(mut cache, st, 0.25f32)
         assert s2.meshes_registered == 0u32
         assert mrlt_read_counts(counts).upload_calls == g1.upload_calls
 
