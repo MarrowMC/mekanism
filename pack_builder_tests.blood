@@ -562,13 +562,13 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
     let mcnt = content.clot_content_defs(raw)
 
     // 11 energy cube + 46 transmitter + 1 bucket_drip.png + 22 per-fluid bucket overlay PNGs + 414 items + 38 item models
-    // + 1 blocks atlas + 5 fallback 16x16 PNGs + 6 fluid_tank models + 5 legacy item models
+    // + 1 blocks atlas + 7 fallback 16x16 PNGs + 6 fluid_tank models + 5 legacy item models
     // + 35 marrow_fallback static models (6 energy_cube block + 5 energy_cube item + 2 wind_generator + 1 atomic_disassembler + 9 gear/robit/meka_tool items + 2 personal_chest + 2 qio_redstone_adapter + 3 transmitter bases + 5 fluid_tank items)
     // + 22 marrow_fallback bucket item models
     // + 22 pure-vanilla worldgen JSONs (11 configured_feature + 11 placed_feature)
-    // + 1 non-colliding lang overlay (assets/mekanism_marrow/lang/en_us.json) = 629.
+    // + 1 non-colliding lang overlay (assets/mekanism_marrow/lang/en_us.json) = 631.
     let asset_n = pack.asset_count(raw).to_u64()
-    assert asset_n == 563u64 + (MEK_FLUID_DEF_COUNT.to_u64() * 2u64) + (MEK_WORLDGEN_FEATURE_COUNT.to_u64() * 2u64)
+    assert asset_n == 565u64 + (MEK_FLUID_DEF_COUNT.to_u64() * 2u64) + (MEK_WORLDGEN_FEATURE_COUNT.to_u64() * 2u64)
 
     // Standard machines are NOT shadowed (upstream `active=`/`facing=` blockstates bind directly).
     assert pack.lookup_asset(raw, "assets/mekanism/blockstates/enrichment_chamber.json").is_none()
@@ -730,7 +730,9 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
                 assert std.bytes.eq(path_bytes, MEK_BUCKET_DRIP_TEX_PATH)
                     || std.bytes.eq(path_bytes, MEK_FALLBACK_ENERGY_TEX_PATH)
                     || std.bytes.eq(path_bytes, MEK_FALLBACK_LIQUID_TEX_PATH)
+                    || std.bytes.eq(path_bytes, MEK_FALLBACK_LIQUID_FLOW_TEX_PATH)
                     || std.bytes.eq(path_bytes, MEK_FALLBACK_STEAM_TEX_PATH)
+                    || std.bytes.eq(path_bytes, MEK_FALLBACK_STEAM_FLOW_TEX_PATH)
                     || std.bytes.eq(path_bytes, MEK_FALLBACK_ROBIT_TEX_PATH)
                     || std.bytes.eq(path_bytes, MEK_FALLBACK_XP_UPGRADE_TEX_PATH)
             }
@@ -766,8 +768,12 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
     let .Some(atlas) = pack.lookup_asset(raw, MEK_BLOCKS_ATLAS_PATH) else { assert false; return }
     assert mpb_t_bytes_contains(atlas, "mekanism:liquid/energy")
     assert mpb_t_bytes_contains(atlas, "mekanism:liquid/liquid")
+    assert mpb_t_bytes_contains(atlas, "mekanism:liquid/liquid_flow")
     assert mpb_t_bytes_contains(atlas, "mekanism:liquid/steam")
+    assert mpb_t_bytes_contains(atlas, "mekanism:liquid/steam_flow")
     assert mpb_t_bytes_contains(atlas, "mekanism:entity/robit/robit")
+    assert pack.lookup_asset(raw, MEK_FALLBACK_LIQUID_FLOW_TEX_PATH).is_some()
+    assert pack.lookup_asset(raw, MEK_FALLBACK_STEAM_FLOW_TEX_PATH).is_some()
     assert pack.lookup_asset(raw, "assets/mekanism/models/block/fluid_tank.json").is_some()
     assert pack.lookup_asset(raw, "assets/mekanism/models/block/fluid_tank/basic.json").is_some()
     assert pack.lookup_asset(raw, "assets/mekanism/models/block/fluid_tank/ultimate.json").is_some()
@@ -2658,4 +2664,246 @@ test "module and legacy alias ItemExtras desc_key survive clot export and strict
     mpb_t_assert_item_desc_key_only(mr, mv, MEK_NS, "module_soul_surfer_unit", "module.mekanism.soul_surfer_unit")
     mpb_t_assert_item_desc_key_only(mr, mv, MEKGEN_NS, "module_solar_recharging_unit", "module.mekanismgenerators.solar_recharging_unit")
     mpb_t_assert_no_item_extras(mr, mv, MEK_NS, "upgrade_speed")
+}
+
+priv fn mpb_t_find_fluid_extras(
+    mcnt: [u8],
+    view: content.ContentPackView,
+    fluid_hash: u64,
+) -> Option<content.FluidExtrasEntry> {
+    let n: u32 = view.fluid_extras_count()
+    let i: u32 = 0u32
+    while i < n {
+        if view.fluid_extras_at(mcnt, i) is .Some(fe) {
+            if fe.fluid_hash == fluid_hash {
+                return .Some(fe)
+            }
+        }
+        i += 1u32
+    }
+    .None
+}
+
+priv fn mpb_t_assert_all_fluid_extras(mcnt: [u8], want_total: u32) {
+    assert content.verify_digest(mcnt).is_ok()
+    let .Ok(view) = content.ContentPackView.open(mcnt) else {
+        assert false
+        return
+    }
+    let n: u32 = view.fluid_extras_count()
+    assert n == want_total
+
+    // Strictly ascending `fluid_hash` order (required by `McntDefs.parseFluidExtras`) and
+    // flags confined to Marrow v0.3.8's `MFLX_FLAGS_MASK` (`(1 << 11) - 1`) to match `sdk: "^0.3.8"`.
+    let v038_flags_mask: u32 = (1u32 << 11u32) - 1u32
+    let prev_hash: u64 = 0u64
+    let i: u32 = 0u32
+    while i < n {
+        let .Some(fe) = view.fluid_extras_at(mcnt, i) else {
+            assert false
+            return
+        }
+        if i > 0u32 {
+            assert fe.fluid_hash > prev_hash
+        }
+        assert (fe.flags & (~v038_flags_mask)) == 0u32
+        prev_hash = fe.fluid_hash
+        i += 1u32
+    }
+
+    let fid: u16 = 3u16
+    let checked: u32 = 0u32
+    while fid <= FLUID_DEF_BIOETHANOL {
+        let .Some(pair) = fluid_registry_id(fid) else {
+            assert false
+            return
+        }
+        let fh: u64 = content.id_hash(pair.0, pair.1)
+        assert content.find_index(mcnt, content.TBL_FLUID, fh).is_some()
+        let .Some(fe) = mpb_t_find_fluid_extras(mcnt, view, fh) else {
+            assert false
+            return
+        }
+        let want_still: str = if fid == FLUID_HEAVY_WATER {
+            "minecraft:block/water_still"
+        } else if fid == FLUID_STEAM {
+            "mekanism:liquid/steam"
+        } else {
+            "mekanism:liquid/liquid"
+        }
+        let want_flow: str = if fid == FLUID_HEAVY_WATER {
+            "minecraft:block/water_flow"
+        } else if fid == FLUID_STEAM {
+            "mekanism:liquid/steam_flow"
+        } else {
+            "mekanism:liquid/liquid_flow"
+        }
+        let want_flags: u32 = if fid == FLUID_STEAM { content.MFLX_NO_TINT } else { 0u32 }
+
+        assert std.bytes.eq(view.read_str(mcnt, fe.still_off, fe.still_len), want_still)
+        assert std.bytes.eq(view.read_str(mcnt, fe.flow_off, fe.flow_len), want_flow)
+        assert std.bytes.eq(view.read_str(mcnt, fe.overlay_off, fe.overlay_len), "minecraft:block/water_overlay")
+        assert fe.flags == want_flags
+        assert fe.block_hash == 0u64
+        assert fe.bucket_hash == 0u64
+        assert fe.slope_find_dist == 4u8
+        assert fe.drop_off == 1u8
+        assert fe.tick_delay == 5u16
+        assert fe.explosion_res == 100.0f32
+        assert fe.fall_dist_mult == 1.0f32
+        assert fe.fog_rgba == 0u32
+        assert fe.fire_ignite == 0u16
+        assert fe.fire_burn == 0u16
+        checked += 1u32
+        fid += 1u16
+    }
+    assert checked == MEK_FLUID_DEF_COUNT
+}
+
+priv fn mpb_t_assert_fluid_sprite_in_clot(clot_raw: [u8], atlas_sources: Set<str>, sprite: [u8]) {
+    let .Some((ns, path)) = content.split_content_id(sprite) else {
+        assert false
+        return
+    }
+    if ns == "minecraft" {
+        assert std.bytes.eq(path, "block/water_still")
+            || std.bytes.eq(path, "block/water_flow")
+            || std.bytes.eq(path, "block/water_overlay")
+        return
+    }
+    let id_str: str = "${ns}:${path}"
+    assert atlas_sources.contains(id_str)
+    let tex_path: str = "assets/${ns}/textures/${path}.png"
+    let .Some(png) = pack.lookup_asset(clot_raw, tex_path) else {
+        assert false
+        return
+    }
+    mpb_t_assert_valid_png_16x16(png)
+}
+
+priv fn mpb_t_parse_single_atlas_sources(atlas: [u8]) -> Set<str> {
+    let out: Set<str> = Set.new<str>()
+    let ok: bool = try {
+        let root: std.json.Cursor = std.json.Cursor.new(atlas)
+        let saw_sources: bool = false
+        loop {
+            let .Some(f) = root.next_field()? else { break }
+            let key: str = f.key_str()?
+            assert key == "sources"
+            assert !saw_sources
+            saw_sources = true
+            let arr: std.json.Cursor = f.value
+            loop {
+                let .Some(elem) = arr.next_elem()? else { break }
+                let obj: std.json.Cursor = elem
+                let typ: str = ""
+                let res: str = ""
+                loop {
+                    let .Some(ef) = obj.next_field()? else { break }
+                    let ek: str = ef.key_str()?
+                    let ev: str = ef.value.as_str()?
+                    if ek == "type" {
+                        typ = move ev
+                    } else if ek == "resource" {
+                        res = move ev
+                    } else {
+                        assert false
+                    }
+                }
+                assert typ == "minecraft:single"
+                assert res.len() > 0u64
+                assert out.insert(move res)
+            }
+        }
+        saw_sources
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+    out
+}
+
+test "mekanism fluids declare MFLX still, flow, and overlay textures with atlas coverage" {
+    let def_pack: Vec<u8> = build_mekanism_content_pack()
+    mpb_t_assert_all_fluid_extras(def_pack.view_of(), MEK_FLUID_DEF_COUNT)
+
+    let up_pack: Vec<u8> = build_mekanism_upstream_content_pack()
+    mpb_t_assert_all_fluid_extras(up_pack.view_of(), MEK_FLUID_DEF_COUNT)
+
+    let clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let clot_raw: [u8] = clot.view_of()
+    let clot_mcnt: [u8] = content.clot_content_defs(clot_raw)
+    mpb_t_assert_all_fluid_extras(clot_mcnt, MEK_FLUID_DEF_COUNT)
+
+    // Every non-vanilla MFLX sprite is listed in `assets/minecraft/atlases/blocks.json`
+    // and backed by a valid 16x16 fallback PNG in the companion `.clot`.
+    let .Some(atlas) = pack.lookup_asset(clot_raw, MEK_BLOCKS_ATLAS_PATH) else {
+        assert false
+        return
+    }
+    let sources: Set<str> = mpb_t_parse_single_atlas_sources(atlas)
+    assert sources.len() == 6u64
+    let .Ok(cv) = content.ContentPackView.open(clot_mcnt) else {
+        assert false
+        return
+    }
+    let i: u32 = 0u32
+    while i < cv.fluid_extras_count() {
+        let .Some(fe) = cv.fluid_extras_at(clot_mcnt, i) else {
+            assert false
+            return
+        }
+        mpb_t_assert_fluid_sprite_in_clot(clot_raw, sources, cv.read_str(clot_mcnt, fe.still_off, fe.still_len))
+        mpb_t_assert_fluid_sprite_in_clot(clot_raw, sources, cv.read_str(clot_mcnt, fe.flow_off, fe.flow_len))
+        mpb_t_assert_fluid_sprite_in_clot(clot_raw, sources, cv.read_str(clot_mcnt, fe.overlay_off, fe.overlay_len))
+        i += 1u32
+    }
+
+    // Both strict and keep-first multi-pack merges preserve all 22 MFLX entries and string-pool refs.
+    let dummy: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let d_fluid: content.FluidDef = content.FluidDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        color_rgba: 0x112233FFu32
+        density: 900i32
+        viscosity: 1000u32
+        temp_mk: 300_000u32
+        luminosity: 0u8
+        is_gas: false
+        flags: 0u32
+        block_id: 0u32
+        bucket_id: 0u32
+        tex_still_id: 1u32
+        tex_flow_id: 2u32
+    }
+    content.ContentPackBuilder.add_fluid(mut dummy, "dummy", "oil", d_fluid)
+    let d_ex: content.FluidExtras = content.fluid_extras_default()
+    d_ex.still_tex = "dummy:block/oil_still"
+    d_ex.flow_tex = "dummy:block/oil_flow"
+    content.ContentPackBuilder.set_fluid_extras(mut dummy, "dummy", "oil", d_ex)
+    let dummy_pack: Vec<u8> = content.ContentPackBuilder.finish(move dummy)
+
+    let packs: Vec<Vec<u8>> = [dummy_pack, up_pack]
+    let .Ok(merged_strict) = content.merge_content_packs_strict(packs.view_of()) else {
+        assert false
+        return
+    }
+    mpb_t_assert_all_fluid_extras(merged_strict.view_of(), MEK_FLUID_DEF_COUNT + 1u32)
+
+    let .Ok(merged_kf) = content.merge_content_packs_keep_first(packs.view_of()) else {
+        assert false
+        return
+    }
+    mpb_t_assert_all_fluid_extras(merged_kf.view_of(), MEK_FLUID_DEF_COUNT + 1u32)
+    let .Ok(kfv) = content.ContentPackView.open(merged_kf.view_of()) else {
+        assert false
+        return
+    }
+    let .Some(dfe) = mpb_t_find_fluid_extras(merged_kf.view_of(), kfv, content.id_hash("dummy", "oil")) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(kfv.read_str(merged_kf.view_of(), dfe.still_off, dfe.still_len), "dummy:block/oil_still")
+    assert std.bytes.eq(kfv.read_str(merged_kf.view_of(), dfe.flow_off, dfe.flow_len), "dummy:block/oil_flow")
 }
