@@ -930,7 +930,7 @@ priv fn msn_is_known_top_tag(tag: u16) -> bool {
         || (tag >= 10u16 && tag <= 22u16)
         || (tag >= 30u16 && tag <= 36u16)
         || (tag >= 40u16 && tag <= 54u16)
-        || (tag >= 60u16 && tag <= 74u16)
+        || (tag >= 60u16 && tag <= 75u16)
 }
 
 priv fn msn_all_le_6(a: [u8; 6], max_v: u8) -> bool {
@@ -2736,6 +2736,7 @@ priv const MSN_TLV_MINER_DROP_KEYS: u16 = 71u16
 priv const MSN_TLV_PENDING_SPILLED: u16 = 72u16
 priv const MSN_TLV_MACHINE_EXTRA: u16 = 73u16
 priv const MSN_TLV_MACHINE_POWER: u16 = 74u16
+priv const MSN_TLV_CANON_ITEMS: u16 = 75u16
 
 priv const MSN_SLOT_STACK_BYTES: u64 = 20u64
 priv const MSN_ROBIT_AUX_SLOT_COUNT: u64 = 16u64
@@ -3752,6 +3753,37 @@ priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
     // Optional additive tags (60..=72) for companion pools and pending spilled stacks (omitted when empty).
     if !msn_encode_companion_pools(mut w, st, mut sub_budget, wire_floor) {
         return .None
+    }
+
+    // Optional additive tag (75) for dynamic non-seeded 64-bit canonical item hashes bound to
+    // 28-bit ResourceKey IDs in this world (omitted when empty).
+    let canon_keys: [u32] = st.canonical_item_hashes.keys_view()
+    let dyn_canon_count: u64 = 0u64
+    let cki: u64 = 0u64
+    while cki < canon_keys.len() {
+        if !st.canonical_seeded_ids.contains(canon_keys[cki]) {
+            dyn_canon_count += 1u64
+        }
+        cki += 1u64
+    }
+    if dyn_canon_count > max_list {
+        return .None
+    }
+    if dyn_canon_count > 0u64 {
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_CANON_ITEMS)
+        cki = 0u64
+        while cki < canon_keys.len() {
+            let cid: u32 = canon_keys[cki]
+            if !st.canonical_seeded_ids.contains(cid) {
+                if st.canonical_item_hashes.lookup(cid) is .Some(raw_h) {
+                    if raw_h != 0u64 {
+                        save.SaveWriter.put_u64(mut w, 1u16, raw_h)
+                    }
+                }
+            }
+            cki += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
     }
 
     let .Some(tlv) = save.SaveWriter.try_finish(move w) else {
@@ -6528,6 +6560,23 @@ priv fn msn_decode_mek_mtlv(
                     mach_powers.push((p_idx, resource.stack_new(rk, p_amt)))
                 } else {
                     save.SaveReader.skip_field(mut pr, pf)
+                }
+            }
+        } else if f.tag == MSN_TLV_CANON_ITEMS {
+            let .Some(cr) = save.SaveReader.read_nested(r, f) else { return .Err("bad canon items") }
+            loop {
+                let .Some(cf) = save.SaveReader.next_field(mut cr) else { break }
+                if cf.tag == 1u16 {
+                    if tmp.canonical_item_hashes.len() >= max_list { return .Err("too many canon items") }
+                    let .Some(raw_h) = save.SaveReader.read_u64(cr, cf) else { return .Err("bad canon item hash") }
+                    if raw_h == 0u64 { return .Err("zero canon item hash") }
+                    let id28: u32 = content.canonical_fold_id28(raw_h)
+                    if tmp.canonical_item_hashes.contains(id28) {
+                        return .Err("duplicate canon item id28")
+                    }
+                    tmp.canonical_item_hashes.insert(id28, raw_h)
+                } else {
+                    save.SaveReader.skip_field(mut cr, cf)
                 }
             }
         } else {

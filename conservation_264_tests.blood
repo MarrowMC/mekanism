@@ -17,6 +17,8 @@ priv struct MconsFaultLog {
     priv drop_budget: i32,
     priv allow_set_slot: bool,
     priv allow_set_carried: bool,
+    priv reject_slot: i32,
+    priv reject_meta_invalid: bool,
     priv slot_calls: u32,
     priv carried_calls: u32,
     priv close_calls: u32,
@@ -24,6 +26,7 @@ priv struct MconsFaultLog {
     priv block_sets: u32,
     // 1 = set_carried, 2 = set_player_slot, 3 = drop_item
     priv order: Vec<u8>,
+    priv slot_writes: Vec<u16>,
     priv drops: Vec<(i32, f64, f64, f64, u64, i64)>,
 }
 
@@ -32,12 +35,15 @@ priv fn mcons_fault_new(drop_budget: i32, allow_slot: bool, allow_carried: bool)
         drop_budget: drop_budget,
         allow_set_slot: allow_slot,
         allow_set_carried: allow_carried,
+        reject_slot: -1i32,
+        reject_meta_invalid: false,
         slot_calls: 0u32,
         carried_calls: 0u32,
         close_calls: 0u32,
         last_close_pid: 0u32,
         block_sets: 0u32,
         order: Vec.new<u8>(),
+        slot_writes: Vec.new<u16>(),
         drops: Vec.new<(i32, f64, f64, f64, u64, i64)>(),
     })
 }
@@ -60,12 +66,17 @@ priv layer MconsFaultWorldWrite(
     }
     fn play_sound(_sound_hash: u64, _voice_id: u64, _dim: i32, _pos: marrow.Vec3d, _volume: f32, _pitch: f32, _flags: u16) {}
     fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
-        let ok: bool = std.sync.Shared.with_mutex<MconsFaultLog, bool>(log, |mut l: MconsFaultLog| -> bool {
+        let (ok, check_inv): (bool, bool) = std.sync.Shared.with_mutex<MconsFaultLog, (bool, bool)>(log, |mut l: MconsFaultLog| -> (bool, bool) {
             l.slot_calls += 1u32
             l.order.push(2u8)
-            l.allow_set_slot
+            l.slot_writes.push(slot)
+            let allow: bool = l.allow_set_slot && (l.reject_slot < 0i32 || l.reject_slot != slot.to_i32())
+            (allow, l.reject_meta_invalid)
         })
         if !ok {
+            return false
+        }
+        if check_inv && !marrow.stack_handle_is_empty(stack) && (stack.aux_val & 0xFFFF_FFFFu64).to_u32() == MMH_META_ID_INVALID {
             return false
         }
         std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
@@ -74,6 +85,10 @@ priv layer MconsFaultWorldWrite(
                 if s.players[i].id == player_id {
                     let su: u64 = slot.to_u64()
                     if su < s.players[i].inv.len() {
+                        let prev: marrow.StackHandle = s.players[i].inv[su]
+                        if check_inv && !marrow.stack_handle_is_empty(prev) && (prev.aux_val & 0xFFFF_FFFFu64).to_u32() == MMH_META_ID_INVALID {
+                            return false
+                        }
                         s.players[i].inv[su] = stack
                         return true
                     }
@@ -1574,6 +1589,377 @@ test "conservation_264_cardboard_box_fails_closed_on_dirty_held_slot" {
             assert value.state.ui.player_inv_dirty_mask == 0u64
             mhk_test_put_live(h_box, move value)
         } else { assert false; return }
+        on_shutdown()
+    }
+}
+
+test "conservation_264_meta_id_invalid_clicks_refused_and_no_sync_wedge" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let cobble_raw: u64 = content.id_hash(MC_NS, "cobblestone")
+    let pick_raw: u64 = content.id_hash(MC_NS, "diamond_pickaxe")
+    let paper_raw: u64 = content.id_hash(MC_NS, "paper")
+    let iron_raw: u64 = content.id_hash(MC_NS, "iron_ingot")
+    let inv_meta_u64: u64 = MMH_META_ID_INVALID.to_u64()
+    let flog = mcons_fault_new(10i32, true, true)
+    defer { let _ = std.sync.Shared.release_mutex<MconsFaultLog>(move flog) }
+    std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+        l.reject_meta_invalid = true
+    })
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        mcons_place(sim, pid, "advanced_crushing_factory", 1i32, 64i32, 0i32)
+        // Seed host inventory directly (including META_ID_INVALID in main slot 11 and hotbar slot 2).
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.players[0u64].inv[0u64] = marrow.StackHandle { key: resource.key_from_bits(cobble_raw), amount: 12i64, aux_val: 0u64 }
+            s.players[0u64].inv[1u64] = marrow.StackHandle { key: resource.key_from_bits(pick_raw), amount: 1i64, aux_val: 1u64 }
+            s.players[0u64].inv[2u64] = marrow.StackHandle { key: resource.key_from_bits(paper_raw), amount: 1i64, aux_val: inv_meta_u64 }
+            s.players[0u64].inv[11u64] = marrow.StackHandle { key: resource.key_from_bits(paper_raw), amount: 1i64, aux_val: inv_meta_u64 }
+        })
+        mcons_interact(sim, pid, 1i32, 64i32, 0i32)
+        let h_box: u64 = mhk_load_handle()
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(base) = mhk_active_player_inv_base(live.state.ui) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            // UI index mapping: main 9..36 -> 0..27 (slot 11 = ui 2, slot 20 = ui 11), hotbar 0..9 -> 27..36.
+            let s_inv11: i32 = (base + 2u16).to_i32()
+            let s_empty20: i32 = (base + 11u16).to_i32()
+            let s_cob0: i32 = (base + 27u16).to_i32()
+            let s_pick1: i32 = (base + 28u16).to_i32()
+
+            provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+                // 1. Every action targeting a META_ID_INVALID slot or hotbar swap target is a no-op.
+                let r_pl = MekLiveState.apply_slot_click(mut live, pid, s_inv11, .PickupLeft, 0i32)
+                let r_pr = MekLiveState.apply_slot_click(mut live, pid, s_inv11, .PickupRight, 0i32)
+                let r_qm = MekLiveState.apply_slot_click(mut live, pid, s_inv11, .QuickMove, 0i32)
+                let r_t1 = MekLiveState.apply_slot_click(mut live, pid, s_inv11, .ThrowOne, 0i32)
+                let r_ta = MekLiveState.apply_slot_click(mut live, pid, s_inv11, .ThrowAll, 0i32)
+                let r_sw1 = MekLiveState.apply_slot_click(mut live, pid, s_inv11, .SwapHotbar, 0i32)
+                let r_sw2 = MekLiveState.apply_slot_click(mut live, pid, s_cob0, .SwapHotbar, 2i32)
+                assert r_pl is .Some(c1) && !c1.changed
+                assert r_pr is .Some(c2) && !c2.changed
+                assert r_qm is .Some(c3) && !c3.changed
+                assert r_t1 is .Some(c4) && !c4.changed
+                assert r_ta is .Some(c5) && !c5.changed
+                assert r_sw1 is .Some(c6) && !c6.changed
+                assert r_sw2 is .Some(c7) && !c7.changed
+                assert live.state.ui.player_inv_dirty_mask == 0u64
+                assert !live.pending_player_inv_flush
+
+                // 2. 3-step dupe sequence (slot 11 -> slot 0 -> slot 20) moves cobble once (12 -> 12).
+                let _ = MekLiveState.apply_slot_click(mut live, pid, s_inv11, .PickupLeft, 0i32)
+                let _ = MekLiveState.apply_slot_click(mut live, pid, s_cob0, .PickupLeft, 0i32)
+                let _ = MekLiveState.apply_slot_click(mut live, pid, s_empty20, .PickupLeft, 0i32)
+                assert live.state.ui.player_inv_dirty_mask == 0u64
+                assert !live.pending_player_inv_flush
+                assert mcons_count_player_item(pid, cobble_raw, 0u32) == 12i64
+
+                // 3. 2-step void sequence (pick up pickaxe#1 -> click invalid slot 11 -> close).
+                let rp1 = MekLiveState.apply_slot_click(mut live, pid, s_pick1, .PickupLeft, 0i32)
+                assert rp1 is .Some(cp1) && cp1.changed
+                let rp2 = MekLiveState.apply_slot_click(mut live, pid, s_inv11, .PickupLeft, 0i32)
+                assert rp2 is .Some(cp2) && !cp2.changed
+                assert live.state.ui.active_session.carried.item_hash == pick_raw
+                assert live.state.ui.active_session.carried.meta_id == 1u32
+                mhk_close_active_screen(mut live)
+                assert live.state.ui.player_inv_dirty_mask == 0u64
+                assert !live.pending_player_inv_flush
+                assert mcons_count_player_item(pid, pick_raw, 1u32) == 1i64
+                assert mcons_count_player_item(pid, paper_raw, MMH_META_ID_INVALID) == 2i64
+
+                // 4. A stray dirty META_ID_INVALID slot does not wedge sync, and a valid pending
+                //    credit aimed at a host META_ID_INVALID slot is re-homed without loss.
+                live.state.ui.player_inv_keys[2u64] = iron_raw
+                live.state.ui.player_inv_amounts[2u64] = 7i64
+                live.state.ui.player_inv_metas[2u64] = 0u32
+                live.state.ui.player_inv_keys[29u64] = 0u64
+                live.state.ui.player_inv_amounts[29u64] = 0i64
+                live.state.ui.player_inv_metas[29u64] = 0u32
+                live.state.ui.player_inv_dirty_mask = (1u64 << 2u64) | (1u64 << 29u64)
+                live.pending_player_inv_flush = true
+                live.pending_player_inv_pid = pid
+                mhk_flush_pending_player_inv(mut live)
+                assert live.state.ui.player_inv_dirty_mask == 0u64
+                assert !live.pending_player_inv_flush
+                assert live.state.ui.player_inv_metas[2u64] == MMH_META_ID_INVALID
+                assert live.state.ui.player_inv_metas[29u64] == MMH_META_ID_INVALID
+                assert mcons_count_player_item(pid, iron_raw, 0u32) == 7i64
+                assert mcons_count_player_item(pid, paper_raw, MMH_META_ID_INVALID) == 2i64
+            }
+
+            // 5. Carried META_ID_INVALID refuses clicks and clears cleanly without wedging.
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        // Confirm host-side updates still sync cleanly when reopening the screen.
+        assert marrow.WorldWrite.set_player_slot(pid, 15u16, marrow.StackHandle { key: resource.key_from_bits(iron_raw), amount: 3i64, aux_val: 0u64 })
+        mcons_interact(sim, pid, 1i32, 64i32, 0i32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.ui.player_inv_keys[6u64] == iron_raw
+            assert live.state.ui.player_inv_amounts[6u64] == 3i64
+            live.state.ui.active_session.carried = storage.SlotStack.new(paper_raw, 1i32, 64i32, MMH_META_ID_INVALID)
+            let rc = mek_apply_active_slot_click(mut live.state, 0i32, .PickupLeft, 0i32)
+            assert rc is .Some(cc) && !cc.changed
+            let rqc = mek_apply_active_slot_click(mut live.state, -999i32, .QuickCraft, 0i32)
+            assert rqc is .Some(cqc) && !cqc.changed
+            assert !live.state.ui.active_session.drag_state.active
+            live.pending_player_inv_flush = true
+            live.pending_player_inv_pid = pid
+            mhk_flush_pending_player_inv(mut live)
+            assert !live.pending_player_inv_flush
+            assert storage.SlotStack.is_empty(live.state.ui.active_session.carried)
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+        on_shutdown()
+    }
+}
+
+test "conservation_264_dirty_slot_flush_debits_before_credits_and_swap_rollback" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    let cobble_raw: u64 = content.id_hash(MC_NS, "cobblestone")
+    let iron_raw: u64 = content.id_hash(MC_NS, "iron_ingot")
+    let flog = mcons_fault_new(10i32, true, true)
+    defer { let _ = std.sync.Shared.release_mutex<MconsFaultLog>(move flog) }
+
+    provide { marrow.SimHost(sim) } {
+        let st: MekModState = MekModState.new()
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(cobble_raw), amount: 12i64, aux_val: 0u64 })
+        let _: u32 = mek_sync_player_inv_snapshot(mut st, pid)
+
+        // UI idx 27 = vanilla slot 0 (debit: 12 -> 0); UI idx 0 = vanilla slot 9 (credit: 0 -> 12).
+        // Even though UI idx 0 < 27, the debit on slot 0 must run first and block slot 9 on rejection.
+        st.ui.player_inv_keys[27u64] = 0u64
+        st.ui.player_inv_amounts[27u64] = 0i64
+        st.ui.player_inv_keys[0u64] = cobble_raw
+        st.ui.player_inv_amounts[0u64] = 12i64
+        st.ui.player_inv_dirty_mask = (1u64 << 0u64) | (1u64 << 27u64)
+
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            l.reject_slot = 0i32
+            l.slot_writes.clear()
+        })
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            assert mhk_write_dirty_player_slots(mut st, pid) == 0u32
+        }
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            assert l.slot_writes.len() == 1u64 && l.slot_writes[0u64] == 0u16
+            l.reject_slot = -1i32
+            l.slot_writes.clear()
+        })
+        assert st.ui.player_inv_dirty_mask == ((1u64 << 0u64) | (1u64 << 27u64))
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 12i64
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 9u16))
+
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            assert mhk_write_dirty_player_slots(mut st, pid) == 2u32
+        }
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            assert l.slot_writes.len() == 2u64
+            assert l.slot_writes[0u64] == 0u16 && l.slot_writes[1u64] == 9u16
+        })
+        assert st.ui.player_inv_dirty_mask == 0u64
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 0u16))
+        assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 12i64
+
+        // Two-slot replacement (slot 9: cobble 12 -> iron 5, slot 0: iron 5 -> cobble 12):
+        // rejecting slot 0 rolls slot 9 back to cobble 12 so the host never holds two iron stacks.
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(iron_raw), amount: 5i64, aux_val: 0u64 })
+        let _: u32 = mek_sync_player_inv_snapshot(mut st, pid)
+        st.ui.player_inv_keys[0u64] = iron_raw
+        st.ui.player_inv_amounts[0u64] = 5i64
+        st.ui.player_inv_keys[27u64] = cobble_raw
+        st.ui.player_inv_amounts[27u64] = 12i64
+        st.ui.player_inv_dirty_mask = (1u64 << 0u64) | (1u64 << 27u64)
+
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            l.reject_slot = 0i32
+            l.slot_writes.clear()
+        })
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            assert mhk_write_dirty_player_slots(mut st, pid) == 0u32
+        }
+        assert st.ui.player_inv_dirty_mask == ((1u64 << 0u64) | (1u64 << 27u64))
+        assert marrow.WorldRead.player_slot_get(pid, 9u16).key.bits == cobble_raw
+        assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 12i64
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).key.bits == iron_raw
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 5i64
+
+        std.sync.Shared.with_mutex<MconsFaultLog, ()>(flog, |mut l: MconsFaultLog| {
+            l.reject_slot = -1i32
+        })
+        provide { marrow.WorldWrite = MconsFaultWorldWrite(sim, flog) } {
+            assert mhk_write_dirty_player_slots(mut st, pid) == 2u32
+        }
+        assert st.ui.player_inv_dirty_mask == 0u64
+        assert marrow.WorldRead.player_slot_get(pid, 9u16).key.bits == iron_raw
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).key.bits == cobble_raw
+    }
+}
+
+test "conservation_264_id28_collision_no_transmute_raw_drop_and_world_reset" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    let collide_a: u64 = 0xA123_4567_89AB_CDEFu64
+    let collide_b: u64 = 0xB123_4567_89AB_CDEFu64
+    let shared_id28: u32 = content.canonical_fold_id28(collide_a)
+    assert shared_id28 == content.canonical_fold_id28(collide_b)
+    let folded_bits: u64 = resource.key_new(.Item, shared_id28, 0u32).bits
+    let iron_raw: u64 = content.id_hash(MC_NS, "iron_ingot")
+    let iron_id28: u32 = content.canonical_fold_id28(iron_raw)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        mcons_place(sim, pid, "basic_injecting_factory", 1i32, 64i32, 0i32)
+        assert marrow.WorldWrite.set_player_slot(pid, 12u16, marrow.StackHandle { key: resource.key_from_bits(collide_a), amount: 8i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 13u16, marrow.StackHandle { key: resource.key_from_bits(collide_b), amount: 9i64, aux_val: 0u64 })
+        mcons_interact(sim, pid, 1i32, 64i32, 0i32)
+        let h_box: u64 = mhk_load_handle()
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            // Passive snapshot must not bind either colliding hash before insertion.
+            assert live.state.canonical_item_hashes.lookup(shared_id28).is_none()
+            let .Some(base) = mhk_active_player_inv_base(live.state.ui) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            let s_a: i32 = (base + 3u16).to_i32()
+            let s_b: i32 = (base + 4u16).to_i32()
+            let s_hb0: i32 = (base + 27u16).to_i32()
+
+            // Insert collide_a into factory lane 0: binds shared_id28 -> collide_a.
+            let ra = MekLiveState.apply_slot_click(mut live, pid, s_a, .QuickMove, 0i32)
+            assert ra is .Some(ca) && ca.changed
+            assert live.state.canonical_item_hashes.lookup(shared_id28) == .Some(collide_a)
+
+            // Re-syncing player inventory with collide_b present must NOT overwrite collide_a.
+            let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid)
+            mmh_refresh_open_session_machine_slots(mut live.state)
+            assert live.state.canonical_item_hashes.lookup(shared_id28) == .Some(collide_a)
+            assert storage.ContainerSession.get_slot(live.state.ui.active_session, 0u16).item_hash == collide_a
+
+            // Inserting colliding collide_b into backed factory slots is refused across actions,
+            // while moving collide_b inside the player inventory still succeeds.
+            let rb_qm = MekLiveState.apply_slot_click(mut live, pid, s_b, .QuickMove, 0i32)
+            assert rb_qm is .Some(cb1) && !cb1.changed
+            let rb_pick = MekLiveState.apply_slot_click(mut live, pid, s_b, .PickupLeft, 0i32)
+            assert rb_pick is .Some(cb2) && cb2.changed
+            let rb_put_fac = MekLiveState.apply_slot_click(mut live, pid, 1i32, .PickupLeft, 0i32)
+            assert rb_put_fac is .Some(cb3) && !cb3.changed
+            let rb_put_hb = MekLiveState.apply_slot_click(mut live, pid, s_hb0, .PickupLeft, 0i32)
+            assert rb_put_hb is .Some(cb4) && cb4.changed
+            let rb_swap = MekLiveState.apply_slot_click(mut live, pid, 1i32, .SwapHotbar, 0i32)
+            assert rb_swap is .Some(cb5) && !cb5.changed
+
+            // PortBus insertion of collide_b into 28-bit storage is also refused.
+            let bpos: world_pool.DimPos = world_pool.DimPos.new(0i32, 1i32, 64i32, 0i32)
+            assert mhk_insert_block_any(mut live.state, .Machine, 0u32, bpos, .Input, marrow.PORT_DOMAIN_ITEM, collide_b, 0u32, 4i64, false, false) == 0i64
+
+            // Extract collide_a back out: zero transmutation into collide_b.
+            let rex = MekLiveState.apply_slot_click(mut live, pid, 0i32, .QuickMove, 0i32)
+            assert rex is .Some(cex) && cex.changed
+            assert mcons_count_player_item(pid, collide_a, 0u32) == 8i64
+            assert mcons_count_player_item(pid, collide_b, 0u32) == 9i64
+
+            // Re-insert collide_a so we can verify MTLV tag 75 persistence and raw 64-bit break drop.
+            let rein_idx: i32 = -1i32
+            let ui_i: u64 = 0u64
+            while ui_i < 36u64 {
+                if live.state.ui.player_inv_keys[ui_i] == collide_a {
+                    rein_idx = (base + ui_i.to_u16()).to_i32()
+                    break
+                }
+                ui_i += 1u64
+            }
+            assert rein_idx >= 0i32
+            let rre = MekLiveState.apply_slot_click(mut live, pid, rein_idx, .QuickMove, 0i32)
+            assert rre is .Some(cre) && cre.changed
+            mhk_close_active_screen(mut live)
+            mhk_test_put_live(h_box, move live)
+        } else { assert false; return }
+
+        // Save -> cold reset -> reload preserves collide_a binding via MTLV tag 75.
+        assert on_world_save()
+        mek_reset_live_state()
+        on_init()
+        assert on_world_load()
+
+        let d0: u64 = mgp264_drops_len(sim)
+        mcons_break(sim, pid, 1i32, 64i32, 0i32)
+        let (drop_a, drop_folded): (i64, i64) = std.sync.Shared.with_mutex<marrow.SimState, (i64, i64)>(sim, |mut s: marrow.SimState| -> (i64, i64) {
+            let sa: i64 = 0i64
+            let sf: i64 = 0i64
+            let i: u64 = d0
+            while i < s.dropped_items.len() {
+                let kb: u64 = s.dropped_items[i].stack.key.bits
+                if kb == collide_a { sa += s.dropped_items[i].stack.amount }
+                if kb == folded_bits { sf += s.dropped_items[i].stack.amount }
+                i += 1u64
+            }
+            (sa, sf)
+        })
+        assert drop_a == 8i64 && drop_folded == 0i64
+
+        // Detaching to a fresh world clears transient collide_a while keeping static seeded items,
+        // allowing collide_b to bind and drop as its full 64-bit hash.
+        let h2: u64 = mhk_load_handle()
+        if mhk_test_claim_live(h2) is .Some(value) {
+            let live: MekLiveState = move value
+            mhk_detach_world_state(mut live)
+            assert live.state.canonical_item_hashes.lookup(shared_id28).is_none()
+            assert live.state.canonical_item_hashes.lookup(iron_id28) == .Some(iron_raw)
+            mhk_test_put_live(h2, move live)
+        } else { assert false; return }
+
+        mcons_place(sim, pid, "basic_injecting_factory", 2i32, 64i32, 0i32)
+        mcons_interact(sim, pid, 2i32, 64i32, 0i32)
+        if mhk_test_claim_live(h2) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(base) = mhk_active_player_inv_base(live.state.ui) else {
+                mhk_test_put_live(h2, move live)
+                assert false
+                return
+            }
+            let rb = MekLiveState.apply_slot_click(mut live, pid, (base + 27u16).to_i32(), .QuickMove, 0i32)
+            assert rb is .Some(cb) && cb.changed
+            assert live.state.canonical_item_hashes.lookup(shared_id28) == .Some(collide_b)
+            mhk_test_put_live(h2, move live)
+        } else { assert false; return }
+
+        let d1: u64 = mgp264_drops_len(sim)
+        mcons_break(sim, pid, 2i32, 64i32, 0i32)
+        let (drop_b, drop_folded_b): (i64, i64) = std.sync.Shared.with_mutex<marrow.SimState, (i64, i64)>(sim, |mut s: marrow.SimState| -> (i64, i64) {
+            let sb: i64 = 0i64
+            let sf: i64 = 0i64
+            let i: u64 = d1
+            while i < s.dropped_items.len() {
+                let kb: u64 = s.dropped_items[i].stack.key.bits
+                if kb == collide_b { sb += s.dropped_items[i].stack.amount }
+                if kb == folded_bits { sf += s.dropped_items[i].stack.amount }
+                i += 1u64
+            }
+            (sb, sf)
+        })
+        assert drop_b == 9i64 && drop_folded_b == 0i64
         on_shutdown()
     }
 }

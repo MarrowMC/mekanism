@@ -2750,15 +2750,21 @@ pub fn mek_apply_slot_event(
     access: MekSessionAccess,
 ) -> Option<storage.ClickResult> {
     match mek_slot_event_to_action(ev) {
-        .Some(act) => .Some(storage.apply_click(
-            mut session,
-            session.screen_rev,
-            slot_id.to_i32(),
-            act,
-            0i32,
-            access.is_creative,
-            access.can_reach,
-        )),
+        .Some(act) => {
+            if access.can_reach && mmh_session_click_touches_invalid_meta(session, slot_id.to_i32(), act, 0i32) {
+                .Some(mmh_click_no_change(session.screen_rev))
+            } else {
+                .Some(storage.apply_click(
+                    mut session,
+                    session.screen_rev,
+                    slot_id.to_i32(),
+                    act,
+                    0i32,
+                    access.is_creative,
+                    access.can_reach,
+                ))
+            }
+        },
         .None => .None,
     }
 }

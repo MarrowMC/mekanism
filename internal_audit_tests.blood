@@ -1467,8 +1467,8 @@ test "miat_break_dedup_survival_creative_and_mcp1_cancel" {
         marrow.sim_set_event_cancelled(sim, false)
         marrow.sim_set_event_context(sim, miat_ev_break(0i32, 2i32, 64i32, 0i32, 0u32))
         on_block_break()
-        assert miat_sum_drops_since(sim, d1, k_enr).1 == 1i64
-        assert miat_sum_drops_since(sim, d1, k_iron.bits).1 == 5i64
+        assert miat_sum_drops_since(sim, d1, content.id_hash(MEK_NS, "enrichment_chamber")).1 == 1i64
+        assert miat_sum_drops_since(sim, d1, content.id_hash("minecraft", "iron_ingot")).1 == 5i64
         assert !marrow.sim_event_cancelled(sim)
 
         // 3. Stateful Energy Cube in Survival: drops 1 stateful MCP1 cube, removes block to air, cancels vanilla event.
@@ -2030,8 +2030,9 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         assert !marrow.sim_event_cancelled(sim)
         assert marrow.WorldRead.get_block(0i32, 10i32, 64i32, 0i32) == 888u32
         assert mek_live_port_snapshot().registered_count < ports_after_c12
-        assert miat_sum_drops_since(sim, drops_2, k_iron.bits).1 == 3i64
+        assert miat_sum_drops_since(sim, drops_2, content.id_hash("minecraft", "iron_ingot")).1 == 3i64
         assert miat_sum_drops_since(sim, drops_2, k_cube).1 == 0i64
+        assert miat_sum_drops_since(sim, drops_2, content.id_hash(MEK_NS, "basic_energy_cube")).1 == 0i64
         assert miat_pending_mcp1_len(h_box) == 1u64
         if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
