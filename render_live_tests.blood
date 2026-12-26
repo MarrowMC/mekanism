@@ -617,7 +617,13 @@ test "mek_render_live_reactors_turbine_miner_wireframe_and_culling" {
     assert st0.turbines_drawn == 1u32
     assert st0.fusion_reactors_drawn == 0u32
     assert cache.fusion_plasma_id == 0u32
+    // Digital Miner submits only its 12-edge bounds wireframe; no procedural body mesh is uploaded.
     assert st0.digital_miners_drawn == 1u32
+    assert st0.meshes_registered == 2u32
+    assert st0.draw_calls == 2u32
+    assert st0.instances_submitted == 2u32
+    assert mrlt_count_part(s, MEK_PART_FISSION_CORE) == 1u64
+    assert mrlt_count_part(s, MEK_PART_TURBINE_ROTOR) == 1u64
     assert st0.energy_cubes_drawn == 0u32
     assert st0.wind_gens_drawn == 0u32
     assert cache.energy_cube_frame_ids[0] == 0u32
@@ -625,8 +631,8 @@ test "mek_render_live_reactors_turbine_miner_wireframe_and_culling" {
     assert st0.culled_count == 2u32
     assert st0.line_draw_calls == 1u32
     assert st0.line_segments_submitted == MEK_RENDER_MINER_BOX_EDGES
-    let (_, _, _, bd0, bs0): (u64, u64, u64, u64, u64) = mrlt_sim_counts(s)
-    assert bd0 == 1u64 && bs0 == 12u64
+    let (mh0, md0, mi0, bd0, bs0): (u64, u64, u64, u64, u64) = mrlt_sim_counts(s)
+    assert mh0 == 2u64 && md0 == 2u64 && mi0 == 2u64 && bd0 == 1u64 && bs0 == 12u64
 
     let .Some(tr0) = mrlt_find_first_part(s, MEK_PART_TURBINE_ROTOR) else { assert false; return }
 
@@ -641,13 +647,17 @@ test "mek_render_live_reactors_turbine_miner_wireframe_and_culling" {
     assert cache.fusion_plasma_id != 0u32
     assert st1.meshes_registered == 1u32
     assert cache.last_built_quads == MEK_RENDER_FUSION_TORUS_MAJOR * MEK_RENDER_FUSION_TORUS_MINOR
+    assert st1.digital_miners_drawn == 0u32
+    assert st1.draw_calls == 3u32
+    assert st1.instances_submitted == 3u32
     assert st1.line_draw_calls == 0u32
     assert st1.line_segments_submitted == 0u32
     let .Some(tr1) = mrlt_find_first_part(s, MEK_PART_TURBINE_ROTOR) else { assert false; return }
     assert std.f32.abs(tr1.quat[1] - tr0.quat[1]) > 0.1f32
     mrlt_assert_no_zero_handles(s)
 
-    // Invalidate cache and verify handles reset to 0 and re-register cleanly on next frame.
+    // Invalidate cache and verify handles reset to 0 and re-register cleanly on next frame
+    // (fission core, turbine rotor, and fusion plasma only; no Digital Miner chassis mesh).
     MekRenderCache.invalidate(mut cache)
     assert cache.registered_mesh_count == 0u32
     assert cache.fusion_plasma_id == 0u32
@@ -655,8 +665,80 @@ test "mek_render_live_reactors_turbine_miner_wireframe_and_culling" {
     let st2: MekRenderStats = provide { marrow.SimHost(s) } {
         mek_submit_world_render(mut cache, st, 0.2f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
-    assert st2.meshes_registered == 4u32
+    assert st2.meshes_registered == 3u32
     mrlt_assert_no_zero_handles(s)
+}
+
+test "mek_render_live_digital_miner_no_body_mesh_keeps_bounds_wireframe" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 0i32, 64i32, 2i32)
+    st.miners[0u64].running = false
+    st.miners[0u64].config.radius = 6u8
+    st.miners[0u64].config.min_y = 50i16
+    st.miners[0u64].config.max_y = 70i16
+
+    let cache: MekRenderCache = MekRenderCache.new()
+    let s_idle: MekRenderStats = provide { marrow.SimHost(s) } {
+        mek_submit_world_render(mut cache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+    }
+    assert s_idle.meshes_registered == 0u32
+    assert s_idle.draw_calls == 0u32
+    assert s_idle.instances_submitted == 0u32
+    assert cache.registered_mesh_count == 0u32
+    assert marrow.sim_live_custom_tex_count(s) == 0u32
+    assert s_idle.digital_miners_drawn == 1u32
+    assert s_idle.line_draw_calls == 1u32
+    assert s_idle.line_segments_submitted == MEK_RENDER_MINER_BOX_EDGES
+    let (ih, id, ii, ibd, ibs): (u64, u64, u64, u64, u64) = mrlt_sim_counts(s)
+    assert ih == 0u64 && id == 0u64 && ii == 0u64 && ibd == 1u64 && ibs == 12u64
+    let idle_col: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut ss: marrow.SimState| -> u32 {
+        assert ss.mesh_uploads.len() == 0u64
+        ss.beam_draws[0u64].segments[0u64].rgba_start
+    })
+    assert idle_col == mek_pack_rgba_le(MRL_COLOR_MINER_BOX_IDLE)
+
+    // Running miner switches wireframe color without uploading or drawing a body mesh.
+    marrow.sim_advance_frame(s)
+    st.miners[0u64].running = true
+    let s_run: MekRenderStats = provide { marrow.SimHost(s) } {
+        mek_submit_world_render(mut cache, st, 0.25f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+    }
+    assert s_run.meshes_registered == 0u32 && s_run.draw_calls == 0u32 && s_run.instances_submitted == 0u32
+    assert marrow.sim_live_custom_tex_count(s) == 0u32
+    assert s_run.digital_miners_drawn == 1u32
+    assert s_run.line_draw_calls == 1u32
+    assert s_run.line_segments_submitted == MEK_RENDER_MINER_BOX_EDGES
+    let run_col: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut ss: marrow.SimState| -> u32 {
+        assert ss.mesh_uploads.len() == 0u64
+        ss.beam_draws[0u64].segments[0u64].rgba_start
+    })
+    assert run_col == mek_pack_rgba_le(MRL_COLOR_MINER_BOX_RUN)
+
+    // Disabling show_miner_bounds suppresses the wireframe and emits zero GPU work.
+    marrow.sim_advance_frame(s)
+    cache.show_miner_bounds = false
+    let s_off: MekRenderStats = provide { marrow.SimHost(s) } {
+        mek_submit_world_render(mut cache, st, 0.5f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+    }
+    assert s_off.digital_miners_drawn == 0u32
+    assert s_off.line_draw_calls == 0u32 && s_off.line_segments_submitted == 0u32
+    assert s_off.culled_count == 0u32
+    let (oh, od, oi, obd, obs): (u64, u64, u64, u64, u64) = mrlt_sim_counts(s)
+    assert oh == 0u64 && od == 0u64 && oi == 0u64 && obd == 0u64 && obs == 0u64
+
+    // Out-of-range miner with show_miner_bounds enabled is culled cleanly.
+    marrow.sim_advance_frame(s)
+    cache.show_miner_bounds = true
+    let s_far: MekRenderStats = provide { marrow.SimHost(s) } {
+        mek_submit_world_render(mut cache, st, 0.75f32, 500.0f32, 64.0f32, 0.0f32, 64.0f32)
+    }
+    assert s_far.digital_miners_drawn == 0u32
+    assert s_far.line_draw_calls == 0u32 && s_far.line_segments_submitted == 0u32
+    assert s_far.culled_count == 1u32
+    let (fh, fd, fi, fbd, fbs): (u64, u64, u64, u64, u64) = mrlt_sim_counts(s)
+    assert fh == 0u64 && fd == 0u64 && fi == 0u64 && fbd == 0u64 && fbs == 0u64
 }
 
 test "mek_render_live_zero_handle_guard_and_steady_state_zero_alloc" {
@@ -907,6 +989,7 @@ test "mek_render_live_v32_uploads_warm_hit_and_release_gpu_handles" {
                 let il: u64 = ss.mesh_uploads[i].indices.len()
                 if ss.mesh_uploads[i].mesh_id == 0u32
                     || ss.mesh_uploads[i].asset_hash == 0u64
+                    || ss.mesh_uploads[i].asset_hash == mrl_asset_hash("mekanism:block/digital_miner")
                     || vl == 0u64
                     || (vl % 32u64) != 0u64
                     || il == 0u64

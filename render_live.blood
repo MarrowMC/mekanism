@@ -119,9 +119,6 @@ pub const MEK_PART_TURBINE_ROTOR: u16 = 17u16
 /// `MeshInstance.meta[3]` part tag for an ignited Fusion Reactor glowing plasma torus core.
 pub const MEK_PART_FUSION_PLASMA: u16 = 18u16
 
-/// `MeshInstance.meta[3]` part tag for a Digital Miner chassis mesh.
-pub const MEK_PART_DIGITAL_MINER: u16 = 19u16
-
 priv const MRL_NONE_U32: u32 = 0xFFFF_FFFFu32
 priv const MRL_MESH_FLAG_UNSHADED: u16 = 1u16 << 4u16
 priv const MRL_MESH_FLAG_TRANSLUCENT: u16 = 1u16 << 5u16
@@ -154,7 +151,6 @@ priv const MRL_COLOR_FUSION_PLASMA: u32 = 0xFF77_FFFFu32
 priv const MRL_COLOR_FUSION_HOT: u32 = 0xFFCC_FFFFu32
 priv const MRL_COLOR_MINER_BOX_RUN: u32 = 0x33FF_88FFu32
 priv const MRL_COLOR_MINER_BOX_IDLE: u32 = 0x38BD_F8FFu32
-priv const MRL_COLOR_MINER_BODY_RUN: u32 = 0xE0FF_F0FFu32
 priv const MRL_COLOR_ROBIT_WHEEL: u32 = 0x2E32_38FFu32
 priv const MRL_COLOR_SOLAR_LIT: u32 = 0xFFFF_FFFFu32
 priv const MRL_COLOR_SOLAR_DARK: u32 = 0x8C96_A6FFu32
@@ -228,7 +224,7 @@ pub struct MekRenderStats {
     pub turbines_drawn: u32,
     /// Number of visible formed, ignited Fusion Reactors submitted during this frame.
     pub fusion_reactors_drawn: u32,
-    /// Number of visible Digital Miners submitted during this frame.
+    /// Number of visible Digital Miners whose mining-bounds wireframe was submitted during this frame.
     pub digital_miners_drawn: u32,
 }
 
@@ -307,8 +303,6 @@ pub struct MekRenderCache {
     pub turbine_rotor_id: u32,
     /// Lazy-registered mesh handle for the Fusion Reactor glowing plasma torus core.
     pub fusion_plasma_id: u32,
-    /// Lazy-registered mesh handle for the Digital Miner chassis.
-    pub digital_miner_id: u32,
     /// Active dimension rendered when `filter_dim` is `true` (default `0`, Overworld).
     pub active_dim: i32,
     /// `true` to skip objects outside `active_dim` (default `true`).
@@ -400,7 +394,6 @@ pub fn MekRenderCache.with_capacity(inst_cap: u64, line_cap: u64) -> MekRenderCa
         fission_core_id: 0u32,
         turbine_rotor_id: 0u32,
         fusion_plasma_id: 0u32,
-        digital_miner_id: 0u32,
         active_dim: 0i32,
         filter_dim: true,
         show_miner_bounds: true,
@@ -488,7 +481,6 @@ priv fn mrl_zero_handle_slots(mut cache: MekRenderCache) {
     cache.fission_core_id = 0u32
     cache.turbine_rotor_id = 0u32
     cache.fusion_plasma_id = 0u32
-    cache.digital_miner_id = 0u32
     cache.registered_mesh_count = 0u32
     cache.white_tex_id = 0u32
     cache.palette_tex_id = 0u32
@@ -575,7 +567,6 @@ pub fn MekRenderCache.invalidate(mut cache: MekRenderCache) {
     let s12: u32 = cache.fission_core_id
     let s13: u32 = cache.turbine_rotor_id
     let s14: u32 = cache.fusion_plasma_id
-    let s15: u32 = cache.digital_miner_id
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s0)
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s1)
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s2)
@@ -591,7 +582,6 @@ pub fn MekRenderCache.invalidate(mut cache: MekRenderCache) {
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s12)
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s13)
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s14)
-    mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s15)
     let wt: u32 = cache.white_tex_id
     let pt: u32 = cache.palette_tex_id
     let at: u32 = cache.atlas_tex_id
@@ -636,7 +626,6 @@ pub fn MekRenderCache.release_gpu_handles(mut cache: MekRenderCache) needs { mar
     mrl_unregister_if_nonzero(cache.fission_core_id)
     mrl_unregister_if_nonzero(cache.turbine_rotor_id)
     mrl_unregister_if_nonzero(cache.fusion_plasma_id)
-    mrl_unregister_if_nonzero(cache.digital_miner_id)
     mrl_delete_tex_if_nonzero(cache.white_tex_id)
     mrl_delete_tex_if_nonzero(cache.palette_tex_id)
     mrl_delete_tex_if_nonzero(cache.atlas_tex_id)
@@ -1224,31 +1213,6 @@ pub fn mek_emit_fusion_plasma_torus_v32(mut vb: mesh.Vertex32Builder, uv: mesh.S
         u += 1u32
     }
     q
-}
-
-priv fn mrl_emit_digital_miner_faces_v32(
-    mut vb: mesh.Vertex32Builder,
-    f_chassis: mesh.FaceUvs,
-    f_drill: mesh.FaceUvs,
-    f_hood: mesh.FaceUvs,
-    f_screen: mesh.FaceUvs,
-) -> u32 {
-    let q: u32 = 0u32
-    // Central main chassis.
-    q += vb.emit_box_px(-14.0f32, 2.0f32, -14.0f32, 30.0f32, 26.0f32, 30.0f32, f_chassis, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    // Lower teleporting drill head.
-    q += vb.emit_box_px(2.0f32, 0.0f32, 2.0f32, 14.0f32, 2.0f32, 14.0f32, f_drill, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, 0u8)
-    // Upper cooling hood.
-    q += vb.emit_box_px(-8.0f32, 26.0f32, -8.0f32, 24.0f32, 32.0f32, 24.0f32, f_hood, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
-    // Front console screen panel.
-    q += vb.emit_box_px(1.0f32, 10.0f32, 30.0f32, 15.0f32, 22.0f32, 31.5f32, f_screen, mesh.FACE_MASK_ALL, MEK_MAT_PORT_OUTPUT, 0u8)
-    q
-}
-
-/// Appends the 3x2x3 Digital Miner chassis, drill core, upper hood, and console monitor into `vb`.
-pub fn mek_emit_digital_miner_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
-    let f = mesh.FaceUvs.uniform(uv)
-    mrl_emit_digital_miner_faces_v32(mut vb, f, f, f, f)
 }
 
 // ---------------------------------------------------------------------------
@@ -2254,48 +2218,6 @@ priv fn mrl_ensure_fusion_plasma(mut cache: MekRenderCache, mut stats: MekRender
     id
 }
 
-priv fn mrl_ensure_digital_miner(mut cache: MekRenderCache, mut stats: MekRenderStats) -> u32 needs { marrow.Gpu, marrow.Assets } {
-    if cache.digital_miner_id != 0u32 {
-        stats.cache_hits += 1u32
-        return cache.digital_miner_id
-    }
-    let use_atlas: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
-    let (f_chassis, f_drill, f_hood, f_screen) = if use_atlas {
-        let dm: u32 = MEK_ATLAS_SPR_DIGITAL_MINER
-        let e1: u32 = MEK_ATLAS_SPR_DM_EL1
-        let e2: u32 = MEK_ATLAS_SPR_DM_EL2
-        let ch_front = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 0.0f32, 12.0f32, 32.0f32, 41.0f32, 64.0f32, 64.0f32, MRL_PAL_DARK_STEEL)
-        let ch_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 32.0f32, 0.0f32, 44.0f32, 29.0f32, 64.0f32, 64.0f32, MRL_PAL_DARK_STEEL)
-        let ch_top = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 0.0f32, 0.0f32, 32.0f32, 12.0f32, 64.0f32, 64.0f32, MRL_PAL_DARK_STEEL)
-        let ch_bot = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 0.0f32, 41.0f32, 32.0f32, 53.0f32, 64.0f32, 64.0f32, MRL_PAL_GUNMETAL)
-        let dr_dn = MekRenderAtlas.sub_uv_or_pal(cache.atlas, e2, 22.0f32, 25.0f32, 32.0f32, 32.0f32, 32.0f32, 32.0f32, MRL_PAL_GUNMETAL)
-        let dr_up = MekRenderAtlas.sub_uv_or_pal(cache.atlas, e2, 22.0f32, 18.0f32, 32.0f32, 25.0f32, 32.0f32, 32.0f32, MRL_PAL_GUNMETAL)
-        let hd_top = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 40.0f32, 36.0f32, 56.0f32, 49.0f32, 64.0f32, 64.0f32, MRL_PAL_STEEL)
-        let hd_side = MekRenderAtlas.sub_uv_or_pal(cache.atlas, dm, 32.0f32, 34.0f32, 64.0f32, 49.0f32, 64.0f32, 64.0f32, MRL_PAL_STEEL)
-        let sc_front = MekRenderAtlas.sprite_uv_or_pal(cache.atlas, MEK_ATLAS_SPR_DM_SCREEN, MRL_PAL_PORT_CYAN)
-        let sc_back = MekRenderAtlas.sub_uv_or_pal(cache.atlas, e1, 16.0f32, 0.0f32, 30.0f32, 10.0f32, 32.0f32, 32.0f32, MRL_PAL_GUNMETAL)
-        let sc_rim = MekRenderAtlas.sub_uv_or_pal(cache.atlas, e1, 0.0f32, 10.0f32, 14.0f32, 12.0f32, 32.0f32, 32.0f32, MRL_PAL_GUNMETAL)
-        (
-            mesh.FaceUvs { faces: [ch_bot, ch_top, ch_front, ch_front, ch_side, ch_side] },
-            mesh.FaceUvs.top_bottom_side(dr_up, dr_dn, dr_up),
-            mesh.FaceUvs.top_bottom_side(hd_top, hd_top, hd_side),
-            mesh.FaceUvs { faces: [sc_rim, sc_rim, sc_back, sc_front, sc_rim, sc_rim] },
-        )
-    } else {
-        (
-            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_DARK_STEEL)),
-            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_GUNMETAL)),
-            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_STEEL)),
-            mesh.FaceUvs.uniform(mrl_pal_uv(MRL_PAL_PORT_CYAN)),
-        )
-    }
-    mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mrl_emit_digital_miner_faces_v32(mut cache.scratch_vb, f_chassis, f_drill, f_hood, f_screen)
-    let id: u32 = mrl_finalize_register_atlas_or_palette(mut cache, mut stats, mrl_asset_hash("mekanism:block/digital_miner"), q, use_atlas)
-    cache.digital_miner_id = id
-    id
-}
-
 // ---------------------------------------------------------------------------
 // 7. Per-subsystem submission passes
 // ---------------------------------------------------------------------------
@@ -3220,9 +3142,10 @@ priv fn mrl_submit_world_blocks(
     cz: f64,
     max_sq: f64,
 ) needs { marrow.Gpu, marrow.Assets } {
-    // Advanced Solar Generators -> buf_a, Digital Miners -> buf_b (+ optional wireframe lines -> line_buf).
+    // Advanced Solar Generators -> buf_a.
+    // Digital Miners use their upstream JSON block model (rotated by horizontal `facing` in the
+    // chunk renderer), so only optional mining-bounds wireframe lines are emitted here -> line_buf.
     cache.inst_buf_a.clear()
-    cache.inst_buf_b.clear()
     cache.line_buf.clear()
     let adv_kind: u16 = mek_block_kind_to_u16(.AdvancedSolarGenerator)
     let miner_kind: u16 = mek_block_kind_to_u16(.DigitalMiner)
@@ -3238,7 +3161,7 @@ priv fn mrl_submit_world_blocks(
     let i: u64 = 0u64
     while i < n {
         let dk: u16 = st.world_pool.dense_kind[i]
-        if dk == adv_kind || dk == miner_kind {
+        if dk == adv_kind || (dk == miner_kind && cache.show_miner_bounds) {
             let pos: world_pool.DimPos = st.world_pool.dense_pos[i]
             if !cache.filter_dim || pos.dim == cache.active_dim {
                 let bx: i32 = pos.x
@@ -3263,27 +3186,11 @@ priv fn mrl_submit_world_blocks(
                         stats.culled_count += 1u32
                     }
                 } else {
-                    if mrl_in_range(bx.to_f64() + 0.5f64, by.to_f64() + 1.0f64, bz.to_f64() + 0.5f64, cx, cy, cz, max_sq) {
-                        let has_miner: bool = i < st.world_payload.len()
-                        let p_idx: u64 = if has_miner { st.world_payload[i].to_u64() } else { MRL_NONE_U32.to_u64() }
-                        let valid_miner: bool = p_idx < st.miners.len()
-                        let running: bool = valid_miner && st.miners[p_idx].running
-                        let dm_textured: bool = mrl_ensure_atlas_tex(mut cache) != 0u32
-                            && MekRenderAtlas.has(cache.atlas, MEK_ATLAS_SPR_DIGITAL_MINER)
-                        let dm_col: u32 = if running && !dm_textured { MRL_COLOR_MINER_BODY_RUN } else { MRL_COLOR_WHITE }
-                        cache.inst_buf_b.push(mrl_make_inst(
-                            (bx.to_f64() - cx).to_f32(),
-                            (by.to_f64() - cy).to_f32(),
-                            (bz.to_f64() - cz).to_f32(),
-                            1.0f32, 1.0f32, 1.0f32,
-                            MRL_QUAT_IDENTITY,
-                            mek_pack_rgba_le(dm_col),
-                            if running { MRL_LIGHT_SOFT_GLOW } else { MRL_LIGHT_DEFAULT },
-                            if running { 1u16 } else { 0u16 },
-                            0u16,
-                            MEK_PART_DIGITAL_MINER,
-                        ))
-                        if cache.show_miner_bounds && valid_miner {
+                    let has_miner: bool = i < st.world_payload.len()
+                    let p_idx: u64 = if has_miner { st.world_payload[i].to_u64() } else { MRL_NONE_U32.to_u64() }
+                    if p_idx < st.miners.len() {
+                        if mrl_in_range(bx.to_f64() + 0.5f64, by.to_f64() + 1.0f64, bz.to_f64() + 0.5f64, cx, cy, cz, max_sq) {
+                            let running: bool = st.miners[p_idx].running
                             let r: i32 = MinerConfig.clamped_radius(st.miners[p_idx].config).to_i32()
                             let lo_y: i32 = st.miners[p_idx].config.min_y.to_i32()
                             let raw_hi: i32 = st.miners[p_idx].config.max_y.to_i32()
@@ -3296,10 +3203,10 @@ priv fn mrl_submit_world_blocks(
                             let z1: f32 = ((bz.to_i64() + r.to_i64() + 1i64).to_f64() - cz).to_f32()
                             let lcol: u32 = mek_pack_rgba_le(if running { MRL_COLOR_MINER_BOX_RUN } else { MRL_COLOR_MINER_BOX_IDLE })
                             mrl_push_box_lines(mut cache.line_buf, x0, y0, z0, x1, y1, z1, lcol, lw)
+                            stats.digital_miners_drawn += 1u32
+                        } else {
+                            stats.culled_count += 1u32
                         }
-                        stats.digital_miners_drawn += 1u32
-                    } else {
-                        stats.culled_count += 1u32
                     }
                 }
             }
@@ -3309,10 +3216,6 @@ priv fn mrl_submit_world_blocks(
     if cache.inst_buf_a.len() > 0u64 {
         let aid: u32 = mrl_ensure_adv_solar_gen(mut cache, mut stats)
         mrl_flush_buf(aid, mut cache.inst_buf_a, mut stats)
-    }
-    if cache.inst_buf_b.len() > 0u64 {
-        let mid: u32 = mrl_ensure_digital_miner(mut cache, mut stats)
-        mrl_flush_buf(mid, mut cache.inst_buf_b, mut stats)
     }
     if cache.line_buf.len() > 0u64 {
         marrow.Gpu.line_draw(cache.line_buf.view_of(), false)
