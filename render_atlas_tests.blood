@@ -416,6 +416,8 @@ test "mek_render_live_atlas_wires_all_meshes_tints_orientations_and_warm_zero_al
     assert stats.solar_gens_drawn == 1u32
     assert stats.adv_solar_gens_drawn == 1u32
     assert stats.digital_miners_drawn == 1u32
+    assert stats.line_draw_calls == 1u32
+    assert stats.line_segments_submitted == MEK_RENDER_MINER_BOX_EDGES
 
     let atid: u32 = MekRenderCache.atlas_tex_handle(cache)
     assert atid != 0u32
@@ -444,8 +446,12 @@ test "mek_render_live_atlas_wires_all_meshes_tints_orientations_and_warm_zero_al
                 }
                 bi += 1u64
             }
+            let dm_hash: u64 = mrl_asset_hash("mekanism:block/digital_miner")
             let mi: u64 = 0u64
             while mi < ss.mesh_uploads.len() {
+                if ss.mesh_uploads[mi].asset_hash == dm_hash {
+                    mok = false
+                }
                 let vb: [u8] = ss.mesh_uploads[mi].verts_32b.view_of()
                 let vn: u64 = vb.len() / 32u64
                 let umin: f32 = 1.0f32
@@ -489,7 +495,6 @@ test "mek_render_live_atlas_wires_all_meshes_tints_orientations_and_warm_zero_al
                         || tag == MEK_PART_TRANSMITTER
                         || tag == MEK_PART_WIND_BASE
                         || tag == MEK_PART_WIND_ROTOR
-                        || tag == MEK_PART_DIGITAL_MINER
                     {
                         if inst.rgba_le != white_le {
                             cok = false
@@ -615,14 +620,26 @@ test "mek_render_live_atlas_empty_and_partial_and_corrupt_fallback" {
     let empty_sim = marrow.sim_new()
     defer marrow.sim_close(move empty_sim)
     let c0: MekRenderCache = MekRenderCache.new()
-    provide { marrow.SimHost(empty_sim) } {
-        let _ = mek_submit_world_render(mut c0, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+    let s0: MekRenderStats = provide { marrow.SimHost(empty_sim) } {
+        mek_submit_world_render(mut c0, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
     }
     assert MekRenderCache.atlas_tex_handle(c0) == 0u32
     assert MekRenderCache.atlas_loaded_count(c0) == 0u32
     assert marrow.sim_live_custom_tex_count(empty_sim) == 2u32
-    let .Some(dm_fb) = mrlt_find_first_part(empty_sim, MEK_PART_DIGITAL_MINER) else { assert false; return }
-    assert dm_fb.rgba_le == mek_pack_rgba_le(MRL_COLOR_MINER_BODY_RUN)
+    assert s0.digital_miners_drawn == 1u32
+    assert s0.line_segments_submitted == MEK_RENDER_MINER_BOX_EDGES
+    let has_dm_mesh: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(empty_sim, |mut ss: marrow.SimState| -> bool {
+        let dm_hash: u64 = mrl_asset_hash("mekanism:block/digital_miner")
+        let i: u64 = 0u64
+        while i < ss.mesh_uploads.len() {
+            if ss.mesh_uploads[i].asset_hash == dm_hash {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+    assert !has_dm_mesh
     let .Some(pl_fb) = mrlt_find_first_part(empty_sim, MEK_PART_ENERGY_CUBE_IO_PLATE) else { assert false; return }
     assert pl_fb.rgba_le != mek_pack_rgba_le(MRL_COLOR_WHITE)
 
@@ -644,7 +661,7 @@ test "mek_render_live_atlas_empty_and_partial_and_corrupt_fallback" {
     assert MekRenderAtlas.has(c1.atlas, MEK_ATLAS_SPR_EC_FRAME)
     assert !MekRenderAtlas.has(c1.atlas, MEK_ATLAS_SPR_WIND_GEN)
     assert c1.palette_tex_id == 0u32
-    // Atlas (for frame, wind, miner) + 1x1 white (for missing core and IO plates) = 2 textures.
+    // Atlas (for frame, wind) + 1x1 white (for missing core and IO plates) = 2 textures.
     assert marrow.sim_live_custom_tex_count(part_sim) == 2u32
     assert marrow.sim_mesh_texture(part_sim, c1.wind_gen_base_id) == atid
     assert marrow.sim_mesh_texture(part_sim, c1.energy_cube_frame_ids[0u64]) == atid

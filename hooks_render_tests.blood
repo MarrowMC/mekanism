@@ -559,3 +559,31 @@ test "mek_hooks_world_render_hydrates_saved_world_and_cleans_textures" {
         on_shutdown()
     }
 }
+
+test "mek_hooks_world_render_digital_miner_wireframe_only" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let seed: MekLiveState = MekLiveState.new()
+    assert MekLiveState.place_block(mut seed, "mekanism:digital_miner", 0i32, 0i32, 64i32, 4i32)
+    seed.state.miners[0u64].running = true
+
+    provide { marrow.SimHost(sim) } {
+        assert MekLiveState.save_world(mut seed)
+        on_init()
+        assert on_world_load()
+        assert mek_stage_render_camera(MekRenderCamera { dim: 0i32, x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+        on_world_render_instanced()
+        let snap: MekRenderSnapshot = mek_live_render_snapshot()
+        assert snap.present
+        assert snap.registered_mesh_count == 0u32
+        assert snap.last_stats.meshes_registered == 0u32
+        assert snap.last_stats.draw_calls == 0u32
+        assert snap.last_stats.instances_submitted == 0u32
+        assert snap.last_stats.digital_miners_drawn == 1u32
+        assert snap.last_stats.line_draw_calls == 1u32
+        assert snap.last_stats.line_segments_submitted == MEK_RENDER_MINER_BOX_EDGES
+        assert marrow.sim_live_custom_tex_count(sim) == 0u32
+        on_shutdown()
+    }
+    assert mhrt_sim_gpu_counts(sim) == (0u64, 0u64, 0u64)
+}
