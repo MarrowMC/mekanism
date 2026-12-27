@@ -2742,6 +2742,9 @@ priv const MSN_TLV_CANON_ITEMS: u16 = 75u16
 priv const MSN_TLV_MINER_FILTERS: u16 = 76u16
 priv const MSN_TLV_MACHINE_MODES: u16 = 77u16
 priv const MSN_TLV_TANK_MODES: u16 = 78u16
+priv const MSN_TLV_OREDICT_INVS: u16 = 79u16
+priv const MSN_TLV_OREDICT_FILTERS: u16 = 80u16
+priv const MSN_TLV_SECURITY_DESKS: u16 = 81u16
 
 priv const MSN_SLOT_STACK_BYTES: u64 = 20u64
 priv const MSN_ROBIT_AUX_SLOT_COUNT: u64 = 16u64
@@ -3861,6 +3864,68 @@ priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
             tmi += 1u64
         }
         save.SaveWriter.put_bytes(mut w, MSN_TLV_TANK_MODES, tb.view_of())
+    }
+
+    let has_any_oredict_inv: bool = false
+    let oii: u64 = 0u64
+    while oii < st.oredict_invs.len() {
+        let s0: resource.ResourceStack = resource.Inventory.get(st.oredict_invs[oii], 0u64)
+        let s1: resource.ResourceStack = resource.Inventory.get(st.oredict_invs[oii], 1u64)
+        if s0.amount > 0i64 || s1.amount > 0i64 {
+            has_any_oredict_inv = true
+            break
+        }
+        oii += 1u64
+    }
+    if has_any_oredict_inv {
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_OREDICT_INVS)
+        oii = 0u64
+        while oii < st.oredict_invs.len() {
+            let ib: Vec<u8> = resource.Inventory.serialize_bin(st.oredict_invs[oii])
+            save.SaveWriter.put_bytes(mut w, 1u16, ib.view_of())
+            oii += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    let has_any_oredict_filter: bool = false
+    let ofi: u64 = 0u64
+    while ofi < st.oredict_filters.len() {
+        if !st.oredict_filters[ofi].is_empty() {
+            has_any_oredict_filter = true
+            break
+        }
+        ofi += 1u64
+    }
+    if has_any_oredict_filter {
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_OREDICT_FILTERS)
+        ofi = 0u64
+        while ofi < st.oredict_filters.len() {
+            let fb: Vec<u8> = msn_encode_oredict_filters(st.oredict_filters[ofi].view_of())
+            save.SaveWriter.put_bytes(mut w, 1u16, fb.view_of())
+            ofi += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    let has_any_sec_desk: bool = false
+    let sdi: u64 = 0u64
+    while sdi < st.security_desks.len() {
+        if st.security_desks[sdi].override_enabled || !st.security_desks[sdi].trusted_players.is_empty() {
+            has_any_sec_desk = true
+            break
+        }
+        sdi += 1u64
+    }
+    if has_any_sec_desk {
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_SECURITY_DESKS)
+        sdi = 0u64
+        while sdi < st.security_desks.len() {
+            let sb: Vec<u8> = msn_encode_security_desk(st.security_desks[sdi])
+            save.SaveWriter.put_bytes(mut w, 1u16, sb.view_of())
+            sdi += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
     }
 
     let .Some(tlv) = save.SaveWriter.try_finish(move w) else {
@@ -6715,6 +6780,45 @@ priv fn msn_decode_mek_mtlv(
                 ti += 1u64
             }
             has_tank_modes = true
+        } else if f.tag == MSN_TLV_OREDICT_INVS {
+            let .Some(oir) = save.SaveReader.read_nested(r, f) else { return .Err("bad oredict invs") }
+            loop {
+                let .Some(oif) = save.SaveReader.next_field(mut oir) else { break }
+                if oif.tag == 1u16 {
+                    if tmp.oredict_invs.len() >= max_list { return .Err("too many oredict invs") }
+                    let .Some(ib) = save.SaveReader.read_bytes(oir, oif) else { return .Err("bad oredict inv bytes") }
+                    let .Some(inv) = msn_decode_fixed_inv(ib, MEK_OREDICT_INV_SLOTS) else { return .Err("bad oredict inv") }
+                    tmp.oredict_invs.push(move inv)
+                } else {
+                    save.SaveReader.skip_field(mut oir, oif)
+                }
+            }
+        } else if f.tag == MSN_TLV_OREDICT_FILTERS {
+            let .Some(ofr) = save.SaveReader.read_nested(r, f) else { return .Err("bad oredict filters") }
+            loop {
+                let .Some(off_f) = save.SaveReader.next_field(mut ofr) else { break }
+                if off_f.tag == 1u16 {
+                    if tmp.oredict_filters.len() >= max_list { return .Err("too many oredict filter lists") }
+                    let .Some(fb) = save.SaveReader.read_bytes(ofr, off_f) else { return .Err("bad oredict filter bytes") }
+                    let .Some(fl) = msn_decode_oredict_filters(fb) else { return .Err("bad oredict filter entry") }
+                    tmp.oredict_filters.push(move fl)
+                } else {
+                    save.SaveReader.skip_field(mut ofr, off_f)
+                }
+            }
+        } else if f.tag == MSN_TLV_SECURITY_DESKS {
+            let .Some(sdr) = save.SaveReader.read_nested(r, f) else { return .Err("bad security desks") }
+            loop {
+                let .Some(sdf) = save.SaveReader.next_field(mut sdr) else { break }
+                if sdf.tag == 1u16 {
+                    if tmp.security_desks.len() >= max_list { return .Err("too many security desks") }
+                    let .Some(sb) = save.SaveReader.read_bytes(sdr, sdf) else { return .Err("bad security desk bytes") }
+                    let .Some(sd) = msn_decode_security_desk(sb) else { return .Err("bad security desk entry") }
+                    tmp.security_desks.push(move sd)
+                } else {
+                    save.SaveReader.skip_field(mut sdr, sdf)
+                }
+            }
         } else {
             save.SaveReader.skip_field(mut r, f)
         }
@@ -6748,6 +6852,15 @@ priv fn msn_decode_mek_mtlv(
     }
     if tmp.miner_filters.len() > tmp.miners.len() {
         return .Err("too many miner filter lists")
+    }
+    if tmp.oredict_invs.len() > tmp.utilities.len() {
+        return .Err("too many oredict invs")
+    }
+    if tmp.oredict_filters.len() > tmp.utilities.len() {
+        return .Err("too many oredict filter lists")
+    }
+    if tmp.security_desks.len() > tmp.utilities.len() {
+        return .Err("too many security desks")
     }
     let sp_i: u64 = 0u64
     while sp_i < decoded_spilled.len() {

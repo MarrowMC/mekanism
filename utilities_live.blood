@@ -1,0 +1,963 @@
+namespace mekanism
+
+// Live-world stepping, Oredictionificator tag conversion, SecurityDesk access control,
+// and legacy `kit_vanilla` utility panel rendering for Mekanism utility blocks (#43).
+
+/// Number of inventory slots in an `Oredictionificator` (`0` = input, `1` = output).
+pub const MEK_OREDICT_INV_SLOTS: u64 = 2u64
+/// Maximum number of tag filters stored on one `Oredictionificator`.
+pub const MEK_OREDICT_MAX_FILTERS: u64 = 16u64
+/// Maximum UTF-8 byte length of one `Oredictionificator` filter tag string.
+pub const MEK_OREDICT_MAX_TAG_BYTES: u64 = 128u64
+/// Maximum number of trusted player IDs stored on one `SecurityDesk`.
+pub const MEK_SECURITY_MAX_TRUSTED: u64 = 64u64
+
+/// FE consumed per active tick per enabled chunk on a `DimensionalStabilizer`.
+priv const MHK_STABILIZER_FE_PER_CHUNK: i64 = 50i64
+/// Non-persistent ticking chunk-ticket lease duration in server ticks (10 s at 20 TPS).
+priv const MHK_STABILIZER_TICKET_TICKS: u32 = 200u32
+/// Renewal interval in server ticks for active `DimensionalStabilizer` chunk tickets.
+priv const MHK_STABILIZER_RENEW_INTERVAL: u64 = 100u64
+/// FE consumed per active tick on a `SeismicVibrator`.
+priv const MHK_SEISMIC_FE_PER_TICK: i64 = 50i64
+/// Interval in server ticks between `IndustrialAlarm` one-shot server sound pulses.
+priv const MHK_ALARM_SOUND_INTERVAL_TICKS: u64 = 20u64
+/// Registered vanilla `SoundEvent` used by `IndustrialAlarm` (`CMD_SERVER_SOUND`).
+/// `defs.blood` does not yet register a custom `mekanism:tile.machine.industrial_alarm` sound.
+priv const MHK_ALARM_SOUND_ID: str = "minecraft:block.note_block.bell"
+/// Valid 25-bit mask for a 5x5 `DimensionalStabilizer` chunk grid.
+priv const MHK_STABILIZER_MASK_25: u32 = 0x01FF_FFFFu32
+
+/// One tag-based unification rule configured on a placed `mekanism:oredictionificator`.
+pub struct MekOredictFilter {
+    /// Item tag identifier without leading `#` (for example `"c:ingots/iron"`).
+    pub tag: str,
+    /// Preferred canonical `xxh64("ns:path", 0)` output item hash, or `0` for the first tag member.
+    pub target_item_hash: u64,
+}
+
+/// Creates a new `MekOredictFilter` targeting `target_item_hash` (`0` = first tag member).
+pub fn MekOredictFilter.new(tag: str, target_item_hash: u64) -> MekOredictFilter {
+    let clean: str = if tag.starts_with("#") {
+        tag[1u64..tag.len()].clone()
+    } else {
+        tag.clone()
+    }
+    MekOredictFilter { tag: move clean, target_item_hash: target_item_hash }
+}
+
+/// Per-desk security override and trusted-player state for a placed `mekanism:security_desk`.
+pub struct MekSecurityDeskState {
+    /// When `true`, this desk's `security_mode` overrides the owner's other owned utility blocks.
+    pub override_enabled: bool,
+    /// Trusted player IDs permitted when the effective security mode is `MEK_SECURITY_TRUSTED`.
+    pub trusted_players: Vec<u64>,
+}
+
+/// Creates an empty `MekSecurityDeskState` with override disabled and no trusted players.
+pub fn MekSecurityDeskState.new() -> MekSecurityDeskState {
+    MekSecurityDeskState {
+        override_enabled: false,
+        trusted_players: Vec.new<u64>(),
+    }
+}
+
+/// Ensures parallel utility companion buffers match `st.utilities.len()`.
+priv fn mmh_ensure_utility_buffers(mut st: MekModState) {
+    let n: u64 = st.utilities.len()
+    while st.oredict_invs.len() < n {
+        st.oredict_invs.push(resource.Inventory.new(MEK_OREDICT_INV_SLOTS, 64i64))
+    }
+    while st.oredict_filters.len() < n {
+        st.oredict_filters.push(Vec.new<MekOredictFilter>())
+    }
+    while st.security_desks.len() < n {
+        st.security_desks.push(MekSecurityDeskState.new())
+    }
+}
+
+/// Returns the `(kind, util_idx)` of the currently selected utility block, or `.None`.
+priv fn mmh_selected_utility(st: MekModState) -> Option<(MekBlockKind, u64)> {
+    if !world_pool.WorldHandle.is_valid(st.selected_handle) {
+        return .None
+    }
+    let .Some(dense) = world_pool.WorldPool.dense_of(st.world_pool, st.selected_handle) else {
+        return .None
+    }
+    let du: u64 = dense.to_u64()
+    if du >= st.world_pool.dense_kind.len() || du >= st.world_payload.len() {
+        return .None
+    }
+    let .Some(bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[du]) else {
+        return .None
+    }
+    if !mmh_is_utility_kind(bk) {
+        return .None
+    }
+    let pu: u64 = st.world_payload[du].to_u64()
+    if pu >= st.utilities.len() {
+        return .None
+    }
+    .Some((bk, pu))
+}
+
+/// Returns `true` when `actor_id` is allowed to access a block owned by `owner_id`
+/// with local `block_mode`, honoring any `SecurityDesk` owned by `owner_id` (override
+/// mode and trusted-player list).
+pub fn mek_security_can_access(st: MekModState, owner_id: u64, block_mode: u8, actor_id: u64) -> bool {
+    if owner_id == 0u64 || actor_id == owner_id {
+        return true
+    }
+    let eff_mode: u8 = block_mode % MEK_SECURITY_MODE_COUNT
+    let is_trusted: bool = false
+    let i: u64 = 0u64
+    while i < st.utilities.len() {
+        let u: MekUtilityBlockState = st.utilities[i]
+        if u.kind == .SecurityDesk && u.owner_id == owner_id && i < st.security_desks.len() {
+            if st.security_desks[i].override_enabled {
+                eff_mode = u.security_mode % MEK_SECURITY_MODE_COUNT
+            }
+            if !is_trusted && actor_id != 0u64 && st.security_desks[i].trusted_players.contains(actor_id) {
+                is_trusted = true
+            }
+        }
+        i += 1u64
+    }
+    if eff_mode == MEK_SECURITY_PUBLIC {
+        true
+    } else if eff_mode == MEK_SECURITY_TRUSTED {
+        is_trusted
+    } else {
+        false
+    }
+}
+
+priv fn mmh_security_actor_is_owner(st: MekModState, util_idx: u64, actor_id: u64) -> bool {
+    if util_idx >= st.utilities.len() || actor_id == 0u64 {
+        return false
+    }
+    let owner: u64 = st.utilities[util_idx].owner_id
+    owner == 0u64 || owner == actor_id
+}
+
+/// Sets `override_enabled` on the `SecurityDesk` at `util_idx` when `actor_id` is the owner
+/// (or claims an unassigned desk). Returns `true` when updated.
+pub fn mek_security_desk_set_override(mut st: MekModState, util_idx: u64, actor_id: u64, enabled: bool) -> bool {
+    if util_idx >= st.utilities.len() || st.utilities[util_idx].kind != .SecurityDesk {
+        return false
+    }
+    if !mmh_security_actor_is_owner(st, util_idx, actor_id) {
+        return false
+    }
+    mmh_ensure_utility_buffers(mut st)
+    if st.utilities[util_idx].owner_id == 0u64 {
+        st.utilities[util_idx].owner_id = actor_id
+    }
+    st.security_desks[util_idx].override_enabled = enabled
+    true
+}
+
+/// Adds `target_id` to the trusted-player list of the `SecurityDesk` at `util_idx`
+/// when `actor_id` is the owner (or claims an unassigned desk). Returns `true` if added.
+pub fn mek_security_desk_add_trusted(mut st: MekModState, util_idx: u64, actor_id: u64, target_id: u64) -> bool {
+    if target_id == 0u64 || util_idx >= st.utilities.len() || st.utilities[util_idx].kind != .SecurityDesk {
+        return false
+    }
+    if !mmh_security_actor_is_owner(st, util_idx, actor_id) {
+        return false
+    }
+    mmh_ensure_utility_buffers(mut st)
+    if st.utilities[util_idx].owner_id == 0u64 {
+        st.utilities[util_idx].owner_id = actor_id
+    }
+    if st.security_desks[util_idx].trusted_players.contains(target_id) {
+        return false
+    }
+    if st.security_desks[util_idx].trusted_players.len() >= MEK_SECURITY_MAX_TRUSTED {
+        return false
+    }
+    st.security_desks[util_idx].trusted_players.push(target_id)
+    true
+}
+
+/// Removes `target_id` from the trusted-player list of the `SecurityDesk` at `util_idx`
+/// when `actor_id` is the owner. Returns `true` if removed.
+pub fn mek_security_desk_remove_trusted(mut st: MekModState, util_idx: u64, actor_id: u64, target_id: u64) -> bool {
+    if target_id == 0u64 || util_idx >= st.utilities.len() || st.utilities[util_idx].kind != .SecurityDesk {
+        return false
+    }
+    if !mmh_security_actor_is_owner(st, util_idx, actor_id) {
+        return false
+    }
+    if util_idx >= st.security_desks.len() {
+        return false
+    }
+    let n: u64 = st.security_desks[util_idx].trusted_players.len()
+    let i: u64 = 0u64
+    while i < n {
+        if st.security_desks[util_idx].trusted_players[i] == target_id {
+            let j: u64 = i
+            while j + 1u64 < n {
+                st.security_desks[util_idx].trusted_players[j] = st.security_desks[util_idx].trusted_players[j + 1u64]
+                j += 1u64
+            }
+            let _: Option<u64> = try { .Some(st.security_desks[util_idx].trusted_players.pop()?) } catch { std.NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Adds or updates a tag filter on the `Oredictionificator` at `util_idx`.
+/// Returns `true` when accepted.
+pub fn mek_oredict_add_filter(mut st: MekModState, util_idx: u64, tag: str, target_item_hash: u64) -> bool {
+    if util_idx >= st.utilities.len() || st.utilities[util_idx].kind != .Oredictionificator {
+        return false
+    }
+    let f: MekOredictFilter = MekOredictFilter.new(tag, target_item_hash)
+    if f.tag.is_empty() || f.tag.len() > MEK_OREDICT_MAX_TAG_BYTES {
+        return false
+    }
+    mmh_ensure_utility_buffers(mut st)
+    let i: u64 = 0u64
+    while i < st.oredict_filters[util_idx].len() {
+        if st.oredict_filters[util_idx][i].tag == f.tag {
+            st.oredict_filters[util_idx][i].target_item_hash = f.target_item_hash
+            return true
+        }
+        i += 1u64
+    }
+    if st.oredict_filters[util_idx].len() >= MEK_OREDICT_MAX_FILTERS {
+        return false
+    }
+    st.oredict_filters[util_idx].push(move f)
+    true
+}
+
+/// Removes the filter at `row` from the `Oredictionificator` at `util_idx`.
+pub fn mek_oredict_remove_filter(mut st: MekModState, util_idx: u64, row: u64) -> bool {
+    if util_idx >= st.utilities.len() || st.utilities[util_idx].kind != .Oredictionificator {
+        return false
+    }
+    if util_idx >= st.oredict_filters.len() || row >= st.oredict_filters[util_idx].len() {
+        return false
+    }
+    let next: Vec<MekOredictFilter> = Vec.new<MekOredictFilter>()
+    let i: u64 = 0u64
+    while i < st.oredict_filters[util_idx].len() {
+        if i != row {
+            next.push(MekOredictFilter {
+                tag: st.oredict_filters[util_idx][i].tag.clone(),
+                target_item_hash: st.oredict_filters[util_idx][i].target_item_hash,
+            })
+        }
+        i += 1u64
+    }
+    st.oredict_filters[util_idx] = move next
+    true
+}
+
+priv fn mhk_sync_oredict_gui_labels(mut live: MekLiveState, util_idx: u64) {
+    live.gui_sdk.oredict_filters.clear()
+    live.gui_sdk.oredict_selected = -1i32
+    if util_idx < live.state.oredict_filters.len() {
+        let i: u64 = 0u64
+        while i < live.state.oredict_filters[util_idx].len() {
+            live.gui_sdk.oredict_filters.push(live.state.oredict_filters[util_idx][i].tag.clone())
+            i += 1u64
+        }
+    }
+}
+
+priv fn mhk_sync_placed_utility_owner(mut st: MekModState, ev: marrow.EventContext) {
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Some((_, _, bk, _, pay)) = mmh_lookup_world(st, ev.dim, ev.x, ev.y, ev.z) else {
+        return
+    }
+    if !mmh_is_utility_kind(bk) {
+        return
+    }
+    let pu: u64 = pay.to_u64()
+    if pu < st.utilities.len() && st.utilities[pu].owner_id == 0u64 {
+        st.utilities[pu].owner_id = ev.player_id.to_u64()
+    }
+}
+
+priv fn mhk_collect_stabilizer_chunks(pos: world_pool.DimPos, mask: u32, mut desired: Set<world_pool.DimPos>) {
+    let eff: u32 = mask & MHK_STABILIZER_MASK_25
+    if eff == 0u32 {
+        return
+    }
+    let base_cx: i32 = prim.floor_div_i32(pos.x, 16i32)
+    let base_cz: i32 = prim.floor_div_i32(pos.z, 16i32)
+    let b: u32 = 0u32
+    while b < 25u32 {
+        if (eff & (1u32 << b)) != 0u32 {
+            let dx: i32 = (b % 5u32).to_i32() - 2i32
+            let dz: i32 = (b / 5u32).to_i32() - 2i32
+            let cx64: i64 = base_cx.to_i64() + dx.to_i64()
+            let cz64: i64 = base_cz.to_i64() + dz.to_i64()
+            if cx64 >= -1_875_000i64 && cx64 <= 1_875_000i64 && cz64 >= -1_875_000i64 && cz64 <= 1_875_000i64 {
+                let _: bool = desired.insert(world_pool.DimPos.new(pos.dim, cx64.to_i32(), 0i32, cz64.to_i32()))
+            }
+        }
+        b += 1u32
+    }
+}
+
+priv fn mhk_apply_stabilizer_tickets(
+    mut live: MekLiveState,
+    desired: Set<world_pool.DimPos>,
+    tick: u64,
+    acquire: bool,
+) needs { marrow.WorldWrite } {
+    if live.stabilizer_tickets.len() > 0u64 {
+        let to_release: Vec<world_pool.DimPos> = Vec.new<world_pool.DimPos>()
+        let keys: [world_pool.DimPos] = live.stabilizer_tickets.keys_view()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k: world_pool.DimPos = keys[i]
+            if !desired.contains(k) {
+                to_release.push(k)
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < to_release.len() {
+            let k: world_pool.DimPos = to_release[j]
+            if !mhk_chunk_list_contains(live.anchored_chunks.view_of(), k.dim, k.x, k.z) {
+                let _: bool = marrow.WorldWrite.chunk_ticket_ticking(k.dim, k.x, k.z, 0u8, 0u32)
+            }
+            let _: Option<u64> = live.stabilizer_tickets.remove(k)
+            j += 1u64
+        }
+    }
+    if acquire && desired.len() > 0u64 {
+        let items: [world_pool.DimPos] = desired.items_view()
+        let i: u64 = 0u64
+        while i < items.len() {
+            let k: world_pool.DimPos = items[i]
+            let need_issue: bool = match live.stabilizer_tickets.lookup(k) {
+                .None => true,
+                .Some(last_t) => tick < last_t || (tick - last_t) >= MHK_STABILIZER_RENEW_INTERVAL,
+            }
+            if need_issue {
+                if marrow.WorldWrite.chunk_ticket_ticking(k.dim, k.x, k.z, 0u8, MHK_STABILIZER_TICKET_TICKS) {
+                    live.stabilizer_tickets.insert(k, tick)
+                }
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Immediately releases any `DimensionalStabilizer` ticking chunk tickets no longer backed
+/// by a remaining active stabilizer (called on block break).
+priv fn mhk_reconcile_stabilizer_tickets_after_break(mut live: MekLiveState) needs { marrow.WorldWrite } {
+    if live.stabilizer_tickets.len() == 0u64 {
+        return
+    }
+    let desired: Set<world_pool.DimPos> = Set.new<world_pool.DimPos>()
+    if live.state.utilities.len() > 0u64 {
+        let dku: u16 = mek_block_kind_to_u16(.DimensionalStabilizer)
+        let wn: u64 = live.state.world_pool.dense_kind.len()
+        let d: u64 = 0u64
+        while d < wn && d < live.state.world_payload.len() && d < live.state.world_pool.dense_pos.len() {
+            if live.state.world_pool.dense_kind[d] == dku {
+                let pu: u64 = live.state.world_payload[d].to_u64()
+                if pu < live.state.utilities.len() && live.state.utilities[pu].active {
+                    mhk_collect_stabilizer_chunks(live.state.world_pool.dense_pos[d], live.state.utilities[pu].chunk_mask_25, mut desired)
+                }
+            }
+            d += 1u64
+        }
+    }
+    mhk_apply_stabilizer_tickets(mut live, desired, live.state.tick, false)
+}
+
+priv fn mhk_step_oredict_one(mut st: MekModState, util_idx: u64) -> bool needs { marrow.Data } {
+    if util_idx >= st.oredict_invs.len() || util_idx >= st.oredict_filters.len() {
+        return false
+    }
+    if st.oredict_filters[util_idx].is_empty() {
+        return false
+    }
+    let in_st: resource.ResourceStack = resource.Inventory.get(st.oredict_invs[util_idx], 0u64)
+    if in_st.key.bits == 0u64 || in_st.amount <= 0i64 {
+        return false
+    }
+    // Never strip custom component metadata (enchantments, durability, NBT) during unification.
+    if resource.key_kind_raw(in_st.key) == 0u8 && resource.key_meta_hash(in_st.key) != 0u32 {
+        return false
+    }
+    mmh_seed_canonical_item_hashes(mut st)
+    let (in_raw, in_meta): (u64, u32) = mhk_canonical_item_hash_for(mut st, in_st.key.bits, 0u32)
+    if in_meta != 0u32 || in_raw == 0u64 {
+        return false
+    }
+    let in_raw_key: resource.ResourceKey = resource.key_from_bits(in_raw)
+    let fi: u64 = 0u64
+    while fi < st.oredict_filters[util_idx].len() {
+        let tag_str: str = st.oredict_filters[util_idx][fi].tag.clone()
+        let pref_raw: u64 = st.oredict_filters[util_idx][fi].target_item_hash
+        if !tag_str.is_empty() {
+            let tag_hash: u64 = prim.id_hash_full(tag_str)
+            let matches_in: bool = marrow.Data.tag_has(tag_hash, in_raw_key)
+                || marrow.Data.tag_has(tag_hash, in_st.key)
+            if matches_in {
+                let target_raw: u64 = if pref_raw != 0u64 {
+                    if marrow.Data.tag_has(tag_hash, resource.key_from_bits(pref_raw)) {
+                        pref_raw
+                    } else {
+                        0u64
+                    }
+                } else {
+                    let entries: [u64; 32] = [0u64; 32]
+                    let cnt: i64 = marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tag_hash, mut entries)
+                    if cnt > 0i64 { entries[0u64] } else { 0u64 }
+                }
+                if target_raw != 0u64 && mhk_miner_can_record_raw_hash(st.canonical_item_hashes, target_raw, 0u32) {
+                    let target_key: resource.ResourceKey = mhk_port_to_res_key(target_raw, 0u32)
+                    if resource.key_is_valid(target_key) {
+                        let out_st: resource.ResourceStack = resource.Inventory.get(st.oredict_invs[util_idx], 1u64)
+                        let can_fit: bool = out_st.key.bits == 0u64
+                            || out_st.amount <= 0i64
+                            || (out_st.key.bits == target_key.bits && out_st.amount < 64i64)
+                        if can_fit {
+                            let taken: resource.ResourceStack = resource.Inventory.extract_at(mut st.oredict_invs[util_idx], 0u64, 1i64, false)
+                            if taken.amount == 1i64 {
+                                let ins: i64 = resource.Inventory.insert_at(mut st.oredict_invs[util_idx], 1u64, target_key, 1i64, false)
+                                if ins == 1i64 {
+                                    if mmh_is_raw_canonical_hash(target_raw, 0u32) {
+                                        mmh_record_canonical_item_hash(mut st.canonical_item_hashes, target_raw)
+                                    }
+                                    return true
+                                }
+                                let _: i64 = resource.Inventory.insert_at(mut st.oredict_invs[util_idx], 0u64, taken.key, 1i64, false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fi += 1u64
+    }
+    false
+}
+
+/// Steps all placed utility blocks against live `WorldRead`, `WorldWrite`, and `Data` services.
+priv fn mhk_step_utilities_live(mut live: MekLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let tick: u64 = live.state.tick
+    if live.state.utilities.len() == 0u64 {
+        if live.stabilizer_tickets.len() > 0u64 {
+            let empty: Set<world_pool.DimPos> = Set.new<world_pool.DimPos>()
+            mhk_apply_stabilizer_tickets(mut live, empty, tick, false)
+        }
+        return false
+    }
+    mmh_ensure_utility_buffers(mut live.state)
+    let desired_chunks: Set<world_pool.DimPos> = Set.new<world_pool.DimPos>()
+    let has_stabilizer: bool = false
+    let changed: bool = false
+    let wn: u64 = live.state.world_pool.dense_kind.len()
+    let d: u64 = 0u64
+    while d < wn && d < live.state.world_payload.len() && d < live.state.world_pool.dense_pos.len() {
+        if mek_block_kind_from_u16(live.state.world_pool.dense_kind[d]) is .Some(bk) {
+            if mmh_is_utility_kind(bk) {
+                let pu: u64 = live.state.world_payload[d].to_u64()
+                if pu < live.state.utilities.len() {
+                    let pos: world_pool.DimPos = live.state.world_pool.dense_pos[d]
+                    let u: MekUtilityBlockState = live.state.utilities[pu]
+                    let prev_active: bool = u.active
+                    let prev_alarm: bool = u.alarm_sounding
+                    let prev_energy: i64 = u.energy
+                    if u.kind == .DimensionalStabilizer {
+                        has_stabilizer = true
+                        let rs_ok: bool = if u.redstone_mode == world_pool.REDSTONE_IGNORE {
+                            true
+                        } else {
+                            world_pool.redstone_allows(u.redstone_mode, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8)
+                        }
+                        let mask: u32 = u.chunk_mask_25 & MHK_STABILIZER_MASK_25
+                        let chunks: u32 = std.u32.popcount(mask)
+                        let draw: i64 = chunks.to_i64() * MHK_STABILIZER_FE_PER_CHUNK
+                        if rs_ok && chunks > 0u32 && u.energy >= draw {
+                            u.energy = u.energy - draw
+                            u.active = true
+                            u.ticks_active = prim.sat_add_u64(u.ticks_active, 1u64)
+                            mhk_collect_stabilizer_chunks(pos, mask, mut desired_chunks)
+                        } else {
+                            u.active = false
+                        }
+                    } else if u.kind == .SeismicVibrator {
+                        let rs_ok: bool = if u.redstone_mode == world_pool.REDSTONE_IGNORE {
+                            true
+                        } else {
+                            world_pool.redstone_allows(u.redstone_mode, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8)
+                        }
+                        if rs_ok && u.energy >= MHK_SEISMIC_FE_PER_TICK {
+                            u.energy = u.energy - MHK_SEISMIC_FE_PER_TICK
+                            u.active = true
+                            u.ticks_active = prim.sat_add_u64(u.ticks_active, 1u64)
+                        } else {
+                            u.active = false
+                        }
+                    } else if u.kind == .IndustrialAlarm {
+                        let rs_high: bool = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8
+                        let triggered: bool = if u.redstone_mode == world_pool.REDSTONE_NEVER {
+                            false
+                        } else if u.redstone_mode == world_pool.REDSTONE_LOW {
+                            !rs_high
+                        } else {
+                            // Both REDSTONE_IGNORE (default on newly placed/legacy alarms) and REDSTONE_HIGH
+                            // sound when powered by world redstone, matching upstream Industrial Alarm.
+                            rs_high
+                        }
+                        if triggered {
+                            let pulse_now: bool = !prev_alarm || (u.ticks_active % MHK_ALARM_SOUND_INTERVAL_TICKS == 0u64)
+                            u.active = true
+                            u.alarm_sounding = true
+                            u.ticks_active = prim.sat_add_u64(u.ticks_active, 1u64)
+                            if pulse_now {
+                                let spos: marrow.Vec3d = marrow.Vec3d {
+                                    x: pos.x.to_f64() + 0.5f64,
+                                    y: pos.y.to_f64() + 0.5f64,
+                                    z: pos.z.to_f64() + 0.5f64,
+                                }
+                                marrow.WorldWrite.play_sound(
+                                    prim.id_hash_full(MHK_ALARM_SOUND_ID),
+                                    0u64,
+                                    pos.dim,
+                                    spos,
+                                    1.0f32,
+                                    1.5f32,
+                                    0u16,
+                                )
+                            }
+                        } else {
+                            u.active = false
+                            u.alarm_sounding = false
+                        }
+                    } else if u.kind == .Oredictionificator {
+                        let rs_ok: bool = if u.redstone_mode == world_pool.REDSTONE_IGNORE {
+                            true
+                        } else {
+                            world_pool.redstone_allows(u.redstone_mode, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8)
+                        }
+                        if rs_ok && mhk_step_oredict_one(mut live.state, pu) {
+                            u.active = true
+                            u.ticks_active = prim.sat_add_u64(u.ticks_active, 1u64)
+                            changed = true
+                        } else {
+                            u.active = false
+                        }
+                    }
+                    if u.active != prev_active || u.alarm_sounding != prev_alarm || u.energy != prev_energy {
+                        changed = true
+                    }
+                    live.state.utilities[pu] = u
+                }
+            }
+        }
+        d += 1u64
+    }
+    if has_stabilizer || live.stabilizer_tickets.len() > 0u64 {
+        mhk_apply_stabilizer_tickets(mut live, desired_chunks, tick, true)
+    }
+    changed
+}
+
+/// Applies `.OredictionificatorAction` against both `live.gui_sdk` and the selected placed block.
+priv fn mhk_apply_oredict_action(mut live: MekLiveState, act: MekGuiSdkAction) -> bool {
+    let sel_pu: Option<u64> = match mmh_selected_utility(live.state) {
+        .Some((.Oredictionificator, pu)) => .Some(pu),
+        _ => .None,
+    }
+    if act.index == 0u8 {
+        live.gui_sdk.oredict_prefix_idx = act.value_u8 % MEK_GUI_SDK_OREDICT_PREFIX_COUNT
+        return true
+    }
+    if act.index == 1u8 {
+        let pfx: str = mgs_oredict_prefix(live.gui_sdk.oredict_prefix_idx)
+        let tag_s: str = mgs_cat2(pfx, "/iron")
+        let target_h: u64 = if act.value_i64 != 0i64 { act.value_i64.to_u64() } else { 0u64 }
+        if sel_pu is .Some(pu) {
+            let ok: bool = mek_oredict_add_filter(mut live.state, pu, tag_s, target_h)
+            mhk_sync_oredict_gui_labels(mut live, pu)
+            return ok
+        }
+        return true
+    }
+    if act.index == 2u8 && act.value_i32 >= 0i32 {
+        let row: u64 = act.value_i32.to_u64()
+        if sel_pu is .Some(pu) {
+            let _: bool = mek_oredict_remove_filter(mut live.state, pu, row)
+            mhk_sync_oredict_gui_labels(mut live, pu)
+            return true
+        }
+        let _: bool = mhk_remove_str_at(mut live.gui_sdk.oredict_filters, row)
+        live.gui_sdk.oredict_selected = -1i32
+        return true
+    }
+    if act.index == 3u8 {
+        live.gui_sdk.oredict_selected = act.value_i32
+        return true
+    }
+    if act.index == 4u8 && act.value_i32 >= 0i32 {
+        let .Some(pu) = sel_pu else { return false }
+        let row: u64 = act.value_i32.to_u64()
+        if pu >= live.state.oredict_filters.len() || row >= live.state.oredict_filters[pu].len() {
+            return false
+        }
+        // Validated against marrow.Data.tag_has during mhk_step_oredict_one (0 = first tag member).
+        live.state.oredict_filters[pu][row].target_item_hash = act.value_i64.to_u64()
+        return true
+    }
+    true
+}
+
+/// Applies `.SecurityDeskAction` (`0` toggle override, `1` add trusted, `2` remove trusted, `3` claim owner).
+priv fn mhk_apply_security_desk_action(mut live: MekLiveState, act: MekGuiSdkAction, player_id: u32) -> bool {
+    let .Some((.SecurityDesk, pu)) = mmh_selected_utility(live.state) else {
+        return false
+    }
+    let actor: u64 = player_id.to_u64()
+    if actor == 0u64 {
+        return false
+    }
+    if act.index == 0u8 {
+        mmh_ensure_utility_buffers(mut live.state)
+        let next_ov: bool = if act.value_u8 == 1u8 {
+            act.flag
+        } else {
+            !live.state.security_desks[pu].override_enabled
+        }
+        return mek_security_desk_set_override(mut live.state, pu, actor, next_ov)
+    }
+    let target: u64 = if act.value_i64 > 0i64 { act.value_i64.to_u64() } else { act.value_u32.to_u64() }
+    if act.index == 1u8 {
+        return mek_security_desk_add_trusted(mut live.state, pu, actor, target)
+    }
+    if act.index == 2u8 {
+        return mek_security_desk_remove_trusted(mut live.state, pu, actor, target)
+    }
+    if act.index == 3u8 {
+        if live.state.utilities[pu].owner_id == 0u64 {
+            live.state.utilities[pu].owner_id = actor
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// Handles direct slot transfers on the `Oredictionificator` screen (`0` = input, `1` = output,
+/// `MHK_PLAYER_INV_SLOT_BASE..+36` = player inventory).
+priv fn mhk_handle_oredict_slot_click(
+    mut live: MekLiveState,
+    player_id: u32,
+    slot_index: u16,
+    sa: storage.SlotAction,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if sa != .PickupLeft && sa != .PickupRight && sa != .QuickMove && sa != .PickupAll {
+        return false
+    }
+    let .Some((.Oredictionificator, pu)) = mmh_selected_utility(live.state) else {
+        return false
+    }
+    mmh_ensure_utility_buffers(mut live.state)
+    mmh_seed_canonical_item_hashes(mut live.state)
+    if slot_index >= MHK_PLAYER_INV_SLOT_BASE && slot_index < MHK_PLAYER_INV_SLOT_BASE + 36u16 {
+        let ui_idx: u64 = (slot_index - MHK_PLAYER_INV_SLOT_BASE).to_u64()
+        let host_slot: u16 = mhk_ui_inv_to_player_slot(ui_idx)
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, host_slot)
+        if sh.key.bits == 0u64 || sh.amount <= 0i64 {
+            return false
+        }
+        if sh.aux_val > 0xFFFF_FFFFu64 {
+            return false
+        }
+        let meta_id: u32 = sh.aux_val.to_u32()
+        if meta_id == marrow.META_ID_INVALID {
+            return false
+        }
+        if !mhk_miner_can_record_raw_hash(live.state.canonical_item_hashes, sh.key.bits, meta_id) {
+            return false
+        }
+        let rk: resource.ResourceKey = mhk_port_to_res_key(sh.key.bits, meta_id)
+        if !resource.key_is_valid(rk) {
+            return false
+        }
+        let want: i64 = if sa == .PickupRight { 1i64 } else { sh.amount }
+        let can_ins: i64 = resource.Inventory.insert_at(mut live.state.oredict_invs[pu], 0u64, rk, want, true)
+        if can_ins <= 0i64 {
+            return false
+        }
+        let rem: i64 = sh.amount - can_ins
+        let next_sh: marrow.StackHandle = if rem > 0i64 {
+            marrow.StackHandle { key: sh.key, amount: rem, aux_val: sh.aux_val }
+        } else {
+            marrow.stack_handle_empty()
+        }
+        if !marrow.WorldWrite.set_player_slot(player_id, host_slot, next_sh) {
+            return false
+        }
+        let _: i64 = resource.Inventory.insert_at(mut live.state.oredict_invs[pu], 0u64, rk, can_ins, false)
+        if mmh_is_raw_canonical_hash(sh.key.bits, meta_id) {
+            mmh_record_canonical_item_hash(mut live.state.canonical_item_hashes, sh.key.bits)
+        }
+        if ui_idx < 36u64 {
+            live.state.ui.player_inv_keys[ui_idx] = if rem > 0i64 { sh.key.bits } else { 0u64 }
+            live.state.ui.player_inv_amounts[ui_idx] = rem
+            live.state.ui.player_inv_metas[ui_idx] = if rem > 0i64 { meta_id } else { 0u32 }
+        }
+        return true
+    }
+    if slot_index == 0u16 || slot_index == 1u16 {
+        let si: u64 = slot_index.to_u64()
+        let cur: resource.ResourceStack = resource.Inventory.get(live.state.oredict_invs[pu], si)
+        if cur.key.bits == 0u64 || cur.amount <= 0i64 {
+            return false
+        }
+        let (wire_h, eff_meta): (u64, u32) = mhk_canonical_item_hash_for(mut live.state, cur.key.bits, resource.key_meta_hash(cur.key))
+        let want: i64 = if sa == .PickupRight { 1i64 } else { cur.amount }
+        let rem: i64 = want
+        let moved: i64 = 0i64
+        let pass: u8 = 0u8
+        while pass < 2u8 && rem > 0i64 {
+            let ui_idx: u64 = 0u64
+            while ui_idx < 36u64 && rem > 0i64 {
+                let host_slot: u16 = mhk_ui_inv_to_player_slot(ui_idx)
+                let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, host_slot)
+                let is_empty: bool = sh.key.bits == 0u64 || sh.amount <= 0i64
+                if pass == 0u8 && !is_empty && sh.key.bits == wire_h && sh.aux_val == eff_meta.to_u64() && sh.amount < 64i64 {
+                    let space: i64 = 64i64 - sh.amount
+                    let add: i64 = if rem < space { rem } else { space }
+                    let next_sh: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(wire_h), amount: sh.amount + add, aux_val: eff_meta.to_u64() }
+                    if marrow.WorldWrite.set_player_slot(player_id, host_slot, next_sh) {
+                        live.state.ui.player_inv_keys[ui_idx] = wire_h
+                        live.state.ui.player_inv_amounts[ui_idx] = sh.amount + add
+                        live.state.ui.player_inv_metas[ui_idx] = eff_meta
+                        rem -= add
+                        moved += add
+                    }
+                } else if pass == 1u8 && is_empty {
+                    let add: i64 = if rem < 64i64 { rem } else { 64i64 }
+                    let next_sh: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(wire_h), amount: add, aux_val: eff_meta.to_u64() }
+                    if marrow.WorldWrite.set_player_slot(player_id, host_slot, next_sh) {
+                        live.state.ui.player_inv_keys[ui_idx] = wire_h
+                        live.state.ui.player_inv_amounts[ui_idx] = add
+                        live.state.ui.player_inv_metas[ui_idx] = eff_meta
+                        rem -= add
+                        moved += add
+                    }
+                }
+                ui_idx += 1u64
+            }
+            pass += 1u8
+        }
+        if moved > 0i64 {
+            let _: resource.ResourceStack = resource.Inventory.extract_at(mut live.state.oredict_invs[pu], si, moved, false)
+            return true
+        }
+    }
+    false
+}
+
+/// Renders the `SecurityDesk` screen on the legacy `ui.UiContext` path with real controls.
+priv fn mmh_render_security_desk_panel(mut st: MekModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let pr: marrow.Rect = mek_gui_center_rect(ctx.width, ctx.height, 176.0f32, 166.0f32)
+    kit_vanilla.container_panel(mut ctx, th, "mek_security_desk_panel", "Security Desk", pr)
+    let sel_pu: Option<u64> = match mmh_selected_utility(st) {
+        .Some((.SecurityDesk, pu)) => .Some(pu),
+        _ => .None,
+    }
+    let owner_id: u64 = 0u64
+    let mode: u8 = st.ui.machine_security_mode
+    let ov: bool = false
+    let trusted_n: u64 = 0u64
+    if sel_pu is .Some(pu) {
+        owner_id = st.utilities[pu].owner_id
+        mode = st.utilities[pu].security_mode
+        if pu < st.security_desks.len() {
+            ov = st.security_desks[pu].override_enabled
+            trusted_n = st.security_desks[pu].trusted_players.len()
+        }
+    }
+    let pid: u64 = st.ui.active_player_id
+    let can_edit: bool = st.ui.can_reach && pid != 0u64 && (owner_id == 0u64 || owner_id == pid)
+    let owner_lbl: str = if owner_id != 0u64 { "Owner: #${owner_id}" } else { "Owner: Unassigned" }
+    let mode_lbl: str = "Mode: ${mek_gui_security_mode_name(mode)}"
+    let trust_lbl: str = "Trusted: ${trusted_n}"
+    let ink: u32 = th.tokens.text_primary
+    ui.glyph_run(mut ctx, "mek_sec_owner", owner_lbl, pr.x + 10.0f32, pr.y + 20.0f32, 0u8, 1.0f32, ink, 0u8)
+    ui.glyph_run(mut ctx, "mek_sec_mode", mode_lbl, pr.x + 10.0f32, pr.y + 32.0f32, 0u8, 1.0f32, ink, 0u8)
+    ui.glyph_run(mut ctx, "mek_sec_trusted", trust_lbl, pr.x + 10.0f32, pr.y + 44.0f32, 0u8, 1.0f32, ink, 0u8)
+    if kit_vanilla.mc_button(mut ctx, th, "mek_sec_cycle", "Cycle Mode", can_edit, marrow.rect(pr.x + 10.0f32, pr.y + 56.0f32, 76.0f32, 16.0f32)) {
+        if can_edit {
+            let next_m: u8 = mek_gui_next_security_mode(mode)
+            st.ui.machine_security_mode = next_m
+            if sel_pu is .Some(pu) {
+                if st.utilities[pu].owner_id == 0u64 {
+                    st.utilities[pu].owner_id = pid
+                }
+                st.utilities[pu].security_mode = next_m
+            }
+        }
+    }
+    let ov_lbl: str = if ov { "Override: ON" } else { "Override: OFF" }
+    if kit_vanilla.mc_button(mut ctx, th, "mek_sec_override", ov_lbl, can_edit, marrow.rect(pr.x + 90.0f32, pr.y + 56.0f32, 76.0f32, 16.0f32)) {
+        if can_edit {
+            if sel_pu is .Some(pu) {
+                let _: bool = mek_security_desk_set_override(mut st, pu, pid, !ov)
+            }
+        }
+    }
+    kit_vanilla.mc_player_inventory(mut ctx, th, pr.x + 7.0f32, pr.y + 76.0f32, st.ui.player_inv_keys, st.ui.player_inv_amounts)
+}
+
+/// Renders the `Oredictionificator` screen on the legacy `ui.UiContext` path with real slots and filters.
+priv fn mmh_render_oredict_panel(mut st: MekModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let pr: marrow.Rect = mek_gui_center_rect(ctx.width, ctx.height, 176.0f32, 166.0f32)
+    kit_vanilla.container_panel(mut ctx, th, "mek_oredictionificator_panel", "Oredictionificator", pr)
+    let sel_pu: Option<u64> = match mmh_selected_utility(st) {
+        .Some((.Oredictionificator, pu)) => .Some(pu),
+        _ => .None,
+    }
+    let in_k: u64 = 0u64
+    let in_a: i64 = 0i64
+    let out_k: u64 = 0u64
+    let out_a: i64 = 0i64
+    if sel_pu is .Some(pu) {
+        if pu < st.oredict_invs.len() {
+            let s0: resource.ResourceStack = resource.Inventory.get(st.oredict_invs[pu], 0u64)
+            let s1: resource.ResourceStack = resource.Inventory.get(st.oredict_invs[pu], 1u64)
+            in_k = s0.key.bits
+            in_a = s0.amount
+            out_k = s1.key.bits
+            out_a = s1.amount
+        }
+    }
+    let _: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, "mek_ored_in", in_k, in_a, 0.0f32, 0.0f32, marrow.rect(pr.x + 10.0f32, pr.y + 20.0f32, 18.0f32, 18.0f32))
+    kit_vanilla.mc_progress_arrow(mut ctx, "mek_ored_arrow", 1.0f32, pr.x + 10.0f32, pr.y + 40.0f32)
+    let _: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, "mek_ored_out", out_k, out_a, 0.0f32, 0.0f32, marrow.rect(pr.x + 10.0f32, pr.y + 56.0f32, 18.0f32, 18.0f32))
+    let can_edit: bool = st.ui.can_reach && sel_pu.is_some()
+    if kit_vanilla.mc_button(mut ctx, th, "mek_ored_add", "+Iron", can_edit, marrow.rect(pr.x + 36.0f32, pr.y + 18.0f32, 64.0f32, 14.0f32)) {
+        if sel_pu is .Some(pu) {
+            let _: bool = mek_oredict_add_filter(mut st, pu, "c:ingots/iron", 0u64)
+        }
+    }
+    if kit_vanilla.mc_button(mut ctx, th, "mek_ored_del", "-Last", can_edit, marrow.rect(pr.x + 104.0f32, pr.y + 18.0f32, 64.0f32, 14.0f32)) {
+        if sel_pu is .Some(pu) {
+            if pu < st.oredict_filters.len() && !st.oredict_filters[pu].is_empty() {
+                let last_r: u64 = st.oredict_filters[pu].len() - 1u64
+                let _: bool = mek_oredict_remove_filter(mut st, pu, last_r)
+            }
+        }
+    }
+    let inner: marrow.Rect = kit_vanilla.mc_list_well(mut ctx, th, "mek_ored_well", marrow.rect(pr.x + 36.0f32, pr.y + 34.0f32, 132.0f32, 40.0f32))
+    if sel_pu is .Some(pu) {
+        if pu < st.oredict_filters.len() {
+            let fi: u64 = 0u64
+            while fi < st.oredict_filters[pu].len() && fi < 3u64 {
+                let rr: marrow.Rect = marrow.rect(inner.x, inner.y + fi.to_f32() * 12.0f32, inner.w, 11.0f32)
+                let _: bool = kit_vanilla.mc_list_row(mut ctx, th, "mek_ored_row_${fi}", st.oredict_filters[pu][fi].tag, false, rr)
+                fi += 1u64
+            }
+        }
+    }
+    kit_vanilla.mc_player_inventory(mut ctx, th, pr.x + 7.0f32, pr.y + 76.0f32, st.ui.player_inv_keys, st.ui.player_inv_amounts)
+}
+
+/// Encodes one `Oredictionificator` filter list into compact binary bytes for `MTLV`.
+priv fn msn_encode_oredict_filters(filters: [MekOredictFilter]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = if filters.len() > MEK_OREDICT_MAX_FILTERS { MEK_OREDICT_MAX_FILTERS } else { filters.len() }
+    out.push_u16_le(n.to_u16())
+    let i: u64 = 0u64
+    while i < n {
+        let tb: Vec<u8> = std.bytes.of_str(filters[i].tag)
+        let tlen: u64 = if tb.len() > MEK_OREDICT_MAX_TAG_BYTES { MEK_OREDICT_MAX_TAG_BYTES } else { tb.len() }
+        out.push_u16_le(tlen.to_u16())
+        out.push_bytes(tb.view_of()[0u64..tlen])
+        out.push_u64_le(filters[i].target_item_hash)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one `Oredictionificator` filter list from `MTLV` bytes, failing closed on truncation.
+priv fn msn_decode_oredict_filters(raw: [u8]) -> Option<Vec<MekOredictFilter>> {
+    if raw.len() < 2u64 {
+        return .None
+    }
+    let n: u64 = wire.get_u16_le(raw, 0u64).to_u64()
+    if n > MEK_OREDICT_MAX_FILTERS {
+        return .None
+    }
+    let off: u64 = 2u64
+    let out: Vec<MekOredictFilter> = Vec.with_capacity<MekOredictFilter>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if off + 2u64 > raw.len() {
+            return .None
+        }
+        let tlen: u64 = wire.get_u16_le(raw, off).to_u64()
+        off += 2u64
+        if tlen > MEK_OREDICT_MAX_TAG_BYTES || off + tlen + 8u64 > raw.len() {
+            return .None
+        }
+        let tag_s: str = try { std.text.from_utf8_slice(raw[off..(off + tlen)])? } catch { std.Malformed { .. } => return .None }
+        off += tlen
+        let target_h: u64 = wire.get_u64_le(raw, off)
+        off += 8u64
+        out.push(MekOredictFilter { tag: move tag_s, target_item_hash: target_h })
+        i += 1u64
+    }
+    if off != raw.len() {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Encodes one `MekSecurityDeskState` into compact binary bytes for `MTLV`.
+priv fn msn_encode_security_desk(sd: MekSecurityDeskState) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(if sd.override_enabled { 1u8 } else { 0u8 })
+    let n: u64 = if sd.trusted_players.len() > MEK_SECURITY_MAX_TRUSTED { MEK_SECURITY_MAX_TRUSTED } else { sd.trusted_players.len() }
+    out.push_u16_le(n.to_u16())
+    let i: u64 = 0u64
+    while i < n {
+        out.push_u64_le(sd.trusted_players[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one `MekSecurityDeskState` from `MTLV` bytes, failing closed on truncation.
+priv fn msn_decode_security_desk(raw: [u8]) -> Option<MekSecurityDeskState> {
+    if raw.len() < 3u64 {
+        return .None
+    }
+    let ov_b: u8 = raw[0u64]
+    if ov_b > 1u8 {
+        return .None
+    }
+    let n: u64 = wire.get_u16_le(raw, 1u64).to_u64()
+    if n > MEK_SECURITY_MAX_TRUSTED || 3u64 + n * 8u64 != raw.len() {
+        return .None
+    }
+    let trusted: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let pid: u64 = wire.get_u64_le(raw, 3u64 + i * 8u64)
+        if pid != 0u64 && !trusted.contains(pid) {
+            trusted.push(pid)
+        }
+        i += 1u64
+    }
+    .Some(MekSecurityDeskState { override_enabled: ov_b == 1u8, trusted_players: move trusted })
+}

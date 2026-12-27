@@ -3308,7 +3308,7 @@ pub fn SeismicReaderState.scan_column(
         let y: i32 = lo_y
         while y <= hi_y {
             let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
-            if sid != 0u32 {
+            if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
                 out.push((y, sid))
             }
             if y == hi_y {
