@@ -654,6 +654,12 @@ pub struct MekMachinePool {
     pub dump_mode_right: Vec<u8>,
     /// Per-machine Rotary Condensentrator direction mode (`MEK_ROTARY_*`).
     pub rotary_mode: Vec<u8>,
+    /// `true` when `env_override[m]` holds a live per-block `MekEnv` sampled from `WorldRead`.
+    pub has_env_override: Vec<bool>,
+    /// Transient per-block `MekEnv` (dimension clock/weather/Y-bounds and sky visibility).
+    pub env_override: Vec<MekEnv>,
+    /// Transient FE generated during the most recent server tick (for generator GUIs).
+    pub last_gen_fe: Vec<i64>,
 }
 
 /// Rotary Condensentrator mode: accept either direction (default for standalone pools).
@@ -711,7 +717,50 @@ pub fn MekMachinePool.new() -> MekMachinePool {
         dump_mode_left: Vec.new<u8>(),
         dump_mode_right: Vec.new<u8>(),
         rotary_mode: Vec.new<u8>(),
+        has_env_override: Vec.new<bool>(),
+        env_override: Vec.new<MekEnv>(),
+        last_gen_fe: Vec.new<i64>(),
     }
+}
+
+/// Returns the effective `MekEnv` for machine row `m`, preferring a live per-block override when present.
+pub fn MekMachinePool.effective_env(pool: MekMachinePool, m: u64, fallback: MekEnv) -> MekEnv {
+    if m < pool.has_env_override.len() && pool.has_env_override[m] && m < pool.env_override.len() {
+        pool.env_override[m]
+    } else {
+        fallback
+    }
+}
+
+/// Computes solar generator output in `FE/t` for `base_fe` under `env` (including rain scaling).
+pub fn mek_solar_gen_rate(base_fe: i64, env: MekEnv) -> i64 {
+    if base_fe <= 0i64 || !env.is_day || !env.sky_visible {
+        return 0i64
+    }
+    let rain: i64 = if env.rain_pct > 100u8 { 100i64 } else { env.rain_pct.to_i64() }
+    base_fe * (200i64 - rain) / 200i64
+}
+
+/// Computes wind generator output in `FE/t` at `pos_y` using `env.dim_min_y..=env.dim_max_y`.
+pub fn mek_wind_gen_rate(pos_y: i32, env: MekEnv) -> i64 {
+    let lo: i32 = env.dim_min_y
+    let hi: i32 = if env.dim_max_y < lo { lo } else { env.dim_max_y }
+    let y: i32 = safe_clamp_i32(pos_y, lo, hi)
+    let span: i64 = hi.to_i64() - lo.to_i64()
+    if span <= 0i64 {
+        24i64
+    } else {
+        let num: i64 = y.to_i64() - lo.to_i64()
+        24i64 + (168i64 * num) / span
+    }
+}
+
+/// Computes the live display temperature in milli-Kelvin for a `HeatGenerator` producing `rate_fe` `FE/t`.
+pub fn mek_heat_gen_temp_mk(rate_fe: i64) -> i64 {
+    if rate_fe <= 0i64 {
+        return thermo.TEMP_AMBIENT_MK
+    }
+    thermo.clamp_temp_mk(thermo.sat_add_i64(thermo.TEMP_AMBIENT_MK, thermo.sat_mul_i64(rate_fe, 2_000i64)))
 }
 
 priv fn fac_default_machine_side_cfg(kind: MekMachineKind) -> u32 {
@@ -843,6 +892,9 @@ pub fn MekMachinePool.add_machine_in_dim(
     pool.dump_mode_left.push(0u8)
     pool.dump_mode_right.push(0u8)
     pool.rotary_mode.push(MEK_ROTARY_AUTO)
+    pool.has_env_override.push(false)
+    pool.env_override.push(MekEnv.default())
+    pool.last_gen_fe.push(0i64)
     idx
 }
 
@@ -923,6 +975,9 @@ pub fn MekMachinePool.swap_pop_row(mut pool: MekMachinePool, idx: u64) -> Option
     world_pool.swap_pop_u8(mut pool.dump_mode_left, sw)
     world_pool.swap_pop_u8(mut pool.dump_mode_right, sw)
     world_pool.swap_pop_u8(mut pool.rotary_mode, sw)
+    world_pool.swap_pop_bool(mut pool.has_env_override, sw)
+    world_pool.swap_pop<MekEnv>(mut pool.env_override, sw)
+    world_pool.swap_pop_i64(mut pool.last_gen_fe, sw)
     moved_handle
 }
 
@@ -1474,6 +1529,7 @@ priv fn safe_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
 }
 
 priv fn step_generator(mut pool: MekMachinePool, m: u64, kind: MekMachineKind, env: MekEnv) {
+    pool.last_gen_fe[m] = 0i64
     let cap: i64 = pool.energy_cap[m]
     if cap <= 0i64 {
         pool.active[m] = false
@@ -1482,22 +1538,10 @@ priv fn step_generator(mut pool: MekMachinePool, m: u64, kind: MekMachineKind, e
     let gen: i64 = 0i64
     match kind {
         .SolarGen => {
-            if env.is_day && env.sky_visible {
-                let rain: i64 = if env.rain_pct > 100u8 { 100i64 } else { env.rain_pct.to_i64() }
-                gen = 50i64 * (200i64 - rain) / 200i64
-            }
+            gen = mek_solar_gen_rate(50i64, env)
         },
         .WindGen => {
-            let lo: i32 = env.dim_min_y
-            let hi: i32 = if env.dim_max_y < lo { lo } else { env.dim_max_y }
-            let y: i32 = safe_clamp_i32(pool.pos_y[m], lo, hi)
-            let span: i64 = hi.to_i64() - lo.to_i64()
-            if span <= 0i64 {
-                gen = 24i64
-            } else {
-                let num: i64 = y.to_i64() - lo.to_i64()
-                gen = 24i64 + (168i64 * num) / span
-            }
+            gen = mek_wind_gen_rate(pool.pos_y[m], env)
         },
         .HeatGen => {
             fac_prime_heat_gen_fuel(mut pool, m)
@@ -1555,6 +1599,7 @@ priv fn step_generator(mut pool: MekMachinePool, m: u64, kind: MekMachineKind, e
     if gen > 0i64 {
         let added: i64 = MekMachinePool.insert_energy(mut pool, m, gen)
         pool.active[m] = added > 0i64
+        pool.last_gen_fe[m] = if added > 0i64 { added } else { 0i64 }
     } else {
         pool.active[m] = false
     }
@@ -3523,10 +3568,11 @@ pub fn step_all(mut pool: MekMachinePool, recipes: craft.RecipeIndex, env: MekEn
     let m: u64 = 0u64
     while m < n {
         let kind: MekMachineKind = pool.kind[m]
+        let menv: MekEnv = MekMachinePool.effective_env(pool, m, env)
         if machine_is_generator(kind) {
-            step_generator(mut pool, m, kind, env)
+            step_generator(mut pool, m, kind, menv)
         } else {
-            step_processing_machine_tags(mut pool, m, kind, recipes, empty_ids, empty_offs, empty_mem, env)
+            step_processing_machine_tags(mut pool, m, kind, recipes, empty_ids, empty_offs, empty_mem, menv)
         }
         m += 1u64
     }
@@ -3547,10 +3593,11 @@ pub fn step_all_with_tags(
     let m: u64 = 0u64
     while m < n {
         let kind: MekMachineKind = pool.kind[m]
+        let menv: MekEnv = MekMachinePool.effective_env(pool, m, env)
         if machine_is_generator(kind) {
-            step_generator(mut pool, m, kind, env)
+            step_generator(mut pool, m, kind, menv)
         } else {
-            step_processing_machine_tags(mut pool, m, kind, recipes, tag_ids, member_offs, members, env)
+            step_processing_machine_tags(mut pool, m, kind, recipes, tag_ids, member_offs, members, menv)
         }
         m += 1u64
     }
@@ -3565,10 +3612,11 @@ pub fn step_all_with_index(mut pool: MekMachinePool, recipes: MekRecipeIndex, en
     let m: u64 = 0u64
     while m < n {
         let kind: MekMachineKind = pool.kind[m]
+        let menv: MekEnv = MekMachinePool.effective_env(pool, m, env)
         if machine_is_generator(kind) {
-            step_generator(mut pool, m, kind, env)
+            step_generator(mut pool, m, kind, menv)
         } else {
-            step_processing_machine_index(mut pool, m, kind, recipes, env)
+            step_processing_machine_index(mut pool, m, kind, recipes, menv)
         }
         m += 1u64
     }

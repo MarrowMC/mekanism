@@ -1,0 +1,252 @@
+namespace mekanism
+
+// Live SimHost integration tests for live world environment syncing, per-block
+// sky visibility, dimension flags, and live Generator GUI readouts (#44).
+
+priv fn m44_set_world_info(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    dim: i32,
+    day_time: i64,
+    rain: f32,
+    min_y: i32,
+    height: i32,
+) {
+    let wi: marrow.WorldInfo = marrow.WorldInfo {
+        game_time: day_time,
+        day_time: day_time,
+        rain: rain,
+        thunder: 0.0f32,
+        difficulty: marrow.DIFFICULTY_NORMAL,
+        hardcore: false,
+        min_y: min_y,
+        height: height,
+    }
+    marrow.sim_set_world_info(sim, dim, wi)
+}
+
+priv fn m44_glyph_text(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> str {
+    std.sync.Shared.with_mutex<marrow.SimState, str>(sim, |mut s: marrow.SimState| -> str {
+        let i: u64 = 0u64
+        while i < s.glyphs.len() {
+            if s.glyphs[i].id == id {
+                return s.glyphs[i].content.clone()
+            }
+            i += 1u64
+        }
+        ""
+    })
+}
+
+priv fn m44_tick_live(mut live: MekLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let _: u64 = mhk_on_server_tick_body(mut live)
+}
+
+test "mek_env44_solar_and_adv_solar_live_time_rain_sky_and_dim" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let live: MekLiveState = MekLiveState.new()
+    // Overworld open & covered SolarGen, Nether SolarGen, End SolarGen, Overworld WindGen.
+    assert mek_on_block_place(mut live.state, "mekanismgenerators:solar_generator", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanismgenerators:solar_generator", 0i32, 4i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanismgenerators:solar_generator", -1i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanismgenerators:solar_generator", 1i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanismgenerators:wind_generator", 0i32, 8i32, 128i32, 0i32)
+    // Overworld open & covered AdvancedSolarGenerator.
+    assert mek_on_block_place(mut live.state, "mekanismgenerators:advanced_solar_generator", 0i32, 12i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanismgenerators:advanced_solar_generator", 0i32, 16i32, 64i32, 0i32)
+
+    assert live.state.machines.kind.len() == 5u64
+    assert live.state.advanced_solars.len() == 2u64
+
+    m44_set_world_info(sim, 0i32, 6_000i64, 0.0f32, -64i32, 384i32)
+    m44_set_world_info(sim, -1i32, 6_000i64, 0.0f32, 0i32, 256i32)
+    m44_set_world_info(sim, 1i32, 6_000i64, 0.0f32, 0i32, 256i32)
+
+    provide { marrow.SimHost(sim) } {
+        // Cover (4, 64, 0) and (16, 64, 0) with a solid block above them.
+        marrow.WorldWrite.set_block(0i32, 4i32, 70i32, 0i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 16i32, 70i32, 0i32, 1u32)
+        // 1. Clear noon: only open-sky Overworld solars generate at full rate.
+        m44_tick_live(mut live)
+        assert live.state.env.is_day && live.state.env.sky_visible && live.state.env.rain_pct == 0u8
+        assert live.state.env.dim_min_y == -64i32 && live.state.env.dim_max_y == 320i32
+        assert live.state.machines.energy[0u64] == 50i64 && live.state.machines.last_gen_fe[0u64] == 50i64
+        assert live.state.machines.energy[1u64] == 0i64 && !live.state.machines.active[1u64]
+        assert live.state.machines.energy[2u64] == 0i64 && !live.state.machines.active[2u64]
+        assert live.state.machines.energy[3u64] == 0i64 && !live.state.machines.active[3u64]
+        // WindGen at y=128 in [-64, 320] (midpoint): 24 + 168 * 192 / 384 = 108 FE/t.
+        assert live.state.machines.energy[4u64] == 108i64 && live.state.machines.last_gen_fe[4u64] == 108i64
+        assert live.state.advanced_solars[0u64].energy == 120i64 && live.state.advanced_solars[0u64].active
+        assert live.state.advanced_solars[1u64].energy == 0i64 && !live.state.advanced_solars[1u64].active
+
+        // 2. Full rain at noon: solar output scales down by (200 - 100) / 200 = 50%.
+        m44_set_world_info(sim, 0i32, 6_000i64, 1.0f32, 0i32, 256i32)
+        m44_tick_live(mut live)
+        assert live.state.env.rain_pct == 100u8
+        assert live.state.env.dim_min_y == 0i32 && live.state.env.dim_max_y == 256i32
+        assert live.state.machines.energy[0u64] == 75i64 && live.state.machines.last_gen_fe[0u64] == 25i64
+        assert live.state.advanced_solars[0u64].energy == 180i64
+
+        // 3. Midnight: all solar generators stop completely.
+        m44_set_world_info(sim, 0i32, 18_000i64, 0.0f32, -64i32, 384i32)
+        m44_tick_live(mut live)
+        assert !live.state.env.is_day
+        assert live.state.machines.energy[0u64] == 75i64 && live.state.machines.last_gen_fe[0u64] == 0i64
+        assert !live.state.machines.active[0u64]
+        assert live.state.advanced_solars[0u64].energy == 180i64 && !live.state.advanced_solars[0u64].active
+    }
+}
+
+test "mek_env44_sna_and_evap_live_sky_time_and_rain" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let live: MekLiveState = MekLiveState.new()
+    register_chemical_chain_recipes(mut live.state.recipes)
+    craft.RecipeIndex.build(mut live.state.recipes)
+
+    // Open and covered Solar Neutron Activators (lithium gas -> tritium).
+    assert mek_on_block_place(mut live.state, "mekanism:solar_neutron_activator", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:solar_neutron_activator", 0i32, 4i32, 64i32, 0i32)
+    let gli: u64 = chemical_key(CHEM_LITHIUM).bits
+    let _: i64 = MekMachinePool.insert_chem_in(mut live.state.machines, 0u64, gli, 100i64)
+    let _: i64 = MekMachinePool.insert_chem_in(mut live.state.machines, 1u64, gli, 100i64)
+    // Open and covered Thermal Evaporation Plants with 4 solar panels each.
+    m39_build_evap(mut live.state, 10i32, 64i32, 0i32)
+    m39_build_evap(mut live.state, 20i32, 64i32, 0i32)
+    assert live.state.multiblocks.evaps.len() == 2u64
+    let ev0: EvapWrap = live.state.multiblocks.evaps[0u64]
+    let ev1: EvapWrap = live.state.multiblocks.evaps[1u64]
+    EvapWrap.set_solar_panels(mut ev0, 4u8)
+    EvapWrap.set_solar_panels(mut ev1, 4u8)
+    live.state.multiblocks.evaps[0u64] = ev0
+    live.state.multiblocks.evaps[1u64] = ev1
+
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 0i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 21i32, 72i32, 1i32, 1u32)
+        // Clear noon: open SNA runs and open Evap heats up; covered ones do not.
+        m44_set_world_info(sim, 0i32, 6_000i64, 0.0f32, -64i32, 384i32)
+        m44_tick_live(mut live)
+        let sna_out_1: i64 = live.state.machines.chem_out_mb[0u64]
+        assert sna_out_1 > 0i64
+        assert live.state.machines.chem_out_mb[1u64] == 0i64
+        let clear_dt: i64 = live.state.multiblocks.evaps[0u64].inner.temp_mk - thermo.TEMP_AMBIENT_MK
+        assert clear_dt > 0i64
+        assert live.state.multiblocks.evaps[1u64].inner.temp_mk == thermo.TEMP_AMBIENT_MK
+
+        // Rain at noon: open SNA pauses; Evap gains strictly less solar heat than clear noon.
+        let ev_reset: EvapWrap = live.state.multiblocks.evaps[0u64]
+        ev_reset.inner.temp_mk = thermo.TEMP_AMBIENT_MK
+        live.state.multiblocks.evaps[0u64] = ev_reset
+        m44_set_world_info(sim, 0i32, 6_000i64, 1.0f32, -64i32, 384i32)
+        m44_tick_live(mut live)
+        assert live.state.machines.chem_out_mb[0u64] == sna_out_1
+        let rain_dt: i64 = live.state.multiblocks.evaps[0u64].inner.temp_mk - thermo.TEMP_AMBIENT_MK
+        assert rain_dt > 0i64 && rain_dt < clear_dt
+
+        // Midnight: open SNA stays paused and Evap gains zero solar heat.
+        let ev_reset2: EvapWrap = live.state.multiblocks.evaps[0u64]
+        ev_reset2.inner.temp_mk = thermo.TEMP_AMBIENT_MK
+        live.state.multiblocks.evaps[0u64] = ev_reset2
+        m44_set_world_info(sim, 0i32, 18_000i64, 0.0f32, -64i32, 384i32)
+        m44_tick_live(mut live)
+        assert live.state.machines.chem_out_mb[0u64] == sna_out_1
+        assert live.state.multiblocks.evaps[0u64].inner.temp_mk == thermo.TEMP_AMBIENT_MK
+    }
+}
+
+test "mek_env44_generator_guis_show_live_telemetry" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: MekModState = MekModState.new()
+    let sdk: MekGuiSdkState = MekGuiSdkState.new()
+    let h_idx: u64 = MekMachinePool.add_machine(mut st.machines, .HeatGen, .Basic, false, 0i32, 64i32, 0i32)
+    let s_idx: u64 = MekMachinePool.add_machine(mut st.machines, .SolarGen, .Basic, false, 2i32, 64i32, 0i32)
+    let w_idx: u64 = MekMachinePool.add_machine(mut st.machines, .WindGen, .Basic, false, 4i32, 128i32, 0i32)
+    let b_idx: u64 = MekMachinePool.add_machine(mut st.machines, .BioGen, .Basic, false, 6i32, 64i32, 0i32)
+    let g_idx: u64 = MekMachinePool.add_machine(mut st.machines, .GasBurningGen, .Basic, false, 8i32, 64i32, 0i32)
+    let n_idx: u64 = MekMachinePool.add_machine(mut st.machines, .SolarNeutronActivator, .Basic, false, 10i32, 64i32, 0i32)
+
+    // Idle HeatGen, BioGen, GasBurningGen all show 0 FE/t (not 160 / 140 / 800).
+    st.selected_id = h_idx.to_u32()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.HeatGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.hgen.out") == "Out: 0 FE/t"
+    assert m44_glyph_text(sim, "mgs.hgen.t") == "300 K"
+
+    st.selected_id = b_idx.to_u32()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.BioGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.bgen.out") == "" && m44_glyph_text(sim, "mgs.bgen.rate") == "Out: 0 FE/t"
+
+    st.selected_id = g_idx.to_u32()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.GasBurningGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.ggen.rate") == "Out: 0 FE/t"
+    assert m44_glyph_text(sim, "mgs.ggen.burn") == "Burn: 0 mB/t"
+
+    // Feed fuels and step once -> live rates and temperature appear in GUIs.
+    let _: i64 = MekMachinePool.insert_fluid_in(mut st.machines, h_idx, fluid_key(FLUID_LAVA).bits, 100i64)
+    let _: i64 = resource.Inventory.insert_at(mut st.machines.input_inv[b_idx], 0u64, recipe_item_key(MEK_NS, "bio_fuel"), 2i64, false)
+    let _: i64 = MekMachinePool.insert_chem_in(mut st.machines, g_idx, chemical_key(CHEM_HYDROGEN).bits, 10i64)
+    mek_on_server_tick(mut st)
+
+    st.selected_id = h_idx.to_u32()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.HeatGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.hgen.out") == "Out: 80 FE/t"
+    assert m44_glyph_text(sim, "mgs.hgen.t") == "460 K"
+
+    st.selected_id = b_idx.to_u32()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.BioGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.bgen.rate") == "Out: 140 FE/t"
+
+    st.selected_id = g_idx.to_u32()
+    let expected_gg: str = mgs_cat2("Out: ", mgs_fmt_fe_rate(st.machines.last_gen_fe[g_idx]))
+    assert st.machines.last_gen_fe[g_idx] > 0i64
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.GasBurningGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.ggen.rate") == expected_gg
+
+    // SolarGen GUI reflects clear (50), 100% rain (25), and per-block covered (0 / NO SUN).
+    st.selected_id = s_idx.to_u32()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.SolarGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.sgen.sun") == "SEES SUN"
+    assert m44_glyph_text(sim, "mgs.sgen.rate") == "Out: 50 FE/t"
+
+    let rainy: MekEnv = MekEnv.default()
+    rainy.rain_pct = 100u8
+    st.machines.env_override[s_idx] = rainy
+    st.machines.has_env_override[s_idx] = true
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.SolarGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.sgen.rate") == "Out: 25 FE/t"
+
+    rainy.sky_visible = false
+    st.machines.env_override[s_idx] = rainy
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.SolarGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.sgen.sun") == "NO SUN"
+    assert m44_glyph_text(sim, "mgs.sgen.rate") == "Out: 0 FE/t"
+
+    // WindGen GUI uses dim_min_y..dim_max_y (-64..320 -> 108 FE/t at y=128).
+    st.selected_id = w_idx.to_u32()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.WindGenerator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.wgen.rate") == "Out: 108 FE/t"
+
+    // SNA GUI shows DARK in rain.
+    st.selected_id = n_idx.to_u32()
+    let sna_rain: MekEnv = MekEnv.default()
+    sna_rain.rain_pct = 50u8
+    st.machines.env_override[n_idx] = sna_rain
+    st.machines.has_env_override[n_idx] = true
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { let _ = mek_gui_sdk_render_variant(.SolarNeutronActivator, mut st, mut sdk) }
+    assert m44_glyph_text(sim, "mgs.sna.sun") == "DARK"
+}
