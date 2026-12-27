@@ -1206,6 +1206,8 @@ pub struct MekModState {
     pub mb_role_scratch: Vec<u8>,
     /// Reusable BFS coordinate queue for bounded multiblock bounds discovery.
     pub mb_bfs_scratch: Vec<world_pool.DimPos>,
+    /// Reusable flags by cluster ID: `true` once `mmh_step_conductor_heat` stepped that cluster this tick.
+    pub heat_cluster_seen: Vec<bool>,
     /// Anchor metadata for every open session in `sessions` (multiblock bounds, entity bits, portable flag).
     pub session_anchors: Vec<MekSessionAnchor>,
     /// Companion 5-tab UI and furnace state aligned with `robits` for spawned Robits.
@@ -2161,6 +2163,7 @@ pub fn MekModState.new() -> MekModState {
         closed_players_scratch: Vec.new<u64>(),
         mb_role_scratch: Vec.new<u8>(),
         mb_bfs_scratch: Vec.new<world_pool.DimPos>(),
+        heat_cluster_seen: Vec.new<bool>(),
         session_anchors: Vec.with_capacity<MekSessionAnchor>(8u64),
         robit_aux: Vec.new<RobitAuxState>(),
         chargepads: Vec.new<ChargepadState>(),
@@ -7174,14 +7177,20 @@ priv fn mmh_step_conductor_heat(mut st: MekModState) {
         return
     }
     let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
-    let seen: Set<u32> = Set.new<u32>()
+    st.heat_cluster_seen.clear()
+    let nc: u64 = st.transmitters.clusters.len()
+    i = 0u64
+    while i < nc {
+        st.heat_cluster_seen.push(false)
+        i += 1u64
+    }
     i = 0u64
     while i < nn {
         let node: u32 = i.to_u32()
         if st.transmitters.node_kind[i] == cond_u8 && graph.GridManager.is_node_alive(st.transmitters.gm, node) {
-            let cid: u32 = TransmitterGrid.cluster_id_of(st.transmitters, node)
-            if cid != graph.COMP_NONE && !seen.contains(cid) {
-                let _: bool = seen.insert(cid)
+            let cid: u64 = TransmitterGrid.cluster_id_of(st.transmitters, node).to_u64()
+            if cid < nc && !st.heat_cluster_seen[cid] {
+                st.heat_cluster_seen[cid] = true
                 // ClusterBuffer.stored holds excess heat above ambient (0 == TEMP_AMBIENT_MK).
                 let _: i64 = tx_conductor_step_heat(mut st.transmitters, node, 0i64)
             }
