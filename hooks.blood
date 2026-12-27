@@ -5389,6 +5389,7 @@ pub struct MekLiveState {
     priv tp_portal_guards: Map<u32, MhkTpPortalGuard>,
     priv laser_dig: Map<world_pool.DimPos, MhkLaserDig>,
     priv laser_amp_rs_out: Map<world_pool.DimPos, u8>,
+    priv robit_owners: Map<u64, u32>,
 }
 
 /// Creates a fresh empty `MekLiveState`.
@@ -5505,6 +5506,7 @@ pub fn MekLiveState.new() -> MekLiveState {
         tp_portal_guards: Map.new<u32, MhkTpPortalGuard>(),
         laser_dig: Map.new<world_pool.DimPos, MhkLaserDig>(),
         laser_amp_rs_out: Map.new<world_pool.DimPos, u8>(),
+        robit_owners: Map.new<u64, u32>(),
     }
 }
 
@@ -7060,6 +7062,762 @@ priv fn mhk_step_teleporters_live(mut live: MekLiveState) -> bool needs { marrow
             marrow.Core.log(marrow.LogLevel.Info, "mekanism: portal teleport player=${pid} -> (${dst.dim}, ${dst.x}, ${dst.y}, ${dst.z})")
             changed = true
         }
+    }
+    changed
+}
+
+priv fn mhk_robit_resolve_owner_pos(
+    mut live: MekLiveState,
+    robit_eid_bits: u64,
+    rdim: i32,
+    fallback: RobitPos,
+    ids: [u32; 256],
+    lim: u64,
+) -> RobitPos needs { marrow.WorldRead } {
+    if lim == 0u64 {
+        return fallback
+    }
+    let owner_pid: u32 = 0u32
+    if live.robit_owners.lookup(robit_eid_bits) is .Some(saved_pid) {
+        if saved_pid != 0u32 && mhk_player_in_list(ids, lim, saved_pid) {
+            owner_pid = saved_pid
+        }
+    }
+    if owner_pid == 0u32 {
+        let active: u32 = mhk_active_player_id_u32(live)
+        if active != 0u32 && mhk_player_in_list(ids, lim, active) {
+            owner_pid = active
+        }
+    }
+    if owner_pid == 0u32 {
+        let i: u64 = 0u64
+        while i < lim {
+            if ids[i] != 0u32 {
+                owner_pid = ids[i]
+                break
+            }
+            i += 1u64
+        }
+    }
+    if owner_pid == 0u32 || marrow.WorldRead.player_dim(owner_pid) != rdim {
+        return fallback
+    }
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos(owner_pid)
+    if !std.f64.is_finite(pp.x) || !std.f64.is_finite(pp.y) || !std.f64.is_finite(pp.z) {
+        return fallback
+    }
+    let pos: RobitPos = robit_pos(pp.x, pp.y, pp.z)
+    live.owner_pos = pos
+    pos
+}
+
+priv fn mhk_robit_collect_and_scan_drops(
+    mut live: MekLiveState,
+    ri: u64,
+    rdim: i32,
+    mut far_drops: Vec<DroppedItem>,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rx: f64 = live.state.robits[ri].pos_x
+    let ry: f64 = live.state.robits[ri].pos_y
+    let rz: f64 = live.state.robits[ri].pos_z
+    if !std.f64.is_finite(rx) || !std.f64.is_finite(ry) || !std.f64.is_finite(rz) {
+        return false
+    }
+    let self_bits: u64 = live.state.robits[ri].entity_id.bits
+    let min_p: marrow.Vec3d = marrow.Vec3d {
+        x: rx - ROBIT_SEARCH_RANGE,
+        y: ry - ROBIT_SEARCH_RANGE,
+        z: rz - ROBIT_SEARCH_RANGE,
+    }
+    let max_p: marrow.Vec3d = marrow.Vec3d {
+        x: rx + ROBIT_SEARCH_RANGE,
+        y: ry + ROBIT_SEARCH_RANGE,
+        z: rz + ROBIT_SEARCH_RANGE,
+    }
+    let ent_ids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let found_n: u32 = marrow.WorldRead.entity_query_box(rdim, min_p, max_p, mut ent_ids)
+    let lim: u64 = if found_n.to_u64() < ent_ids.len() { found_n.to_u64() } else { ent_ids.len() }
+    if lim == 0u64 {
+        return false
+    }
+    let item_type_hash: u64 = content.id_hash("minecraft", "item")
+    let pickup_sq: f64 = ROBIT_PICKUP_RANGE * ROBIT_PICKUP_RANGE
+    let search_sq: f64 = ROBIT_SEARCH_RANGE * ROBIT_SEARCH_RANGE
+    let seeded: bool = false
+    let picked_any: bool = false
+    let ei: u64 = 0u64
+    while ei < lim {
+        let eid: ai.EntityId = ent_ids[ei]
+        ei += 1u64
+        if ai.EntityId.is_null(eid) || eid.bits == self_bits {
+            continue
+        }
+        let .Some(info) = marrow.WorldRead.entity_get(eid) else { continue }
+        if info.dim != rdim
+            || info.type_hash != item_type_hash
+            || (info.flags & marrow.ENTITY_FLAG_DEAD) != 0u32
+        {
+            continue
+        }
+        if !std.f64.is_finite(info.pos.x) || !std.f64.is_finite(info.pos.y) || !std.f64.is_finite(info.pos.z) {
+            continue
+        }
+        let dsq: f64 = robit_dist_sq(rx, ry, rz, info.pos.x, info.pos.y, info.pos.z)
+        if !std.f64.is_finite(dsq) || dsq > search_sq {
+            continue
+        }
+        let sh: marrow.StackHandle = marrow.WorldRead.entity_item(eid, marrow.ENTITY_HAND_MAIN)
+        if marrow.stack_handle_is_empty(sh) || sh.amount <= 0i64 {
+            continue
+        }
+        let meta: u32 = mhk_stack_handle_meta(sh)
+        if meta == marrow.META_ID_INVALID {
+            continue
+        }
+        let rk: resource.ResourceKey = mhk_port_to_res_key(sh.key.bits, meta)
+        if !resource.key_is_valid(rk) {
+            continue
+        }
+        if !seeded {
+            mmh_seed_canonical_item_hashes(mut live.state)
+            seeded = true
+        }
+        if !mhk_miner_can_record_raw_hash(live.state.canonical_item_hashes, sh.key.bits, meta) {
+            continue
+        }
+        // Simulate fit before touching the live ItemEntity so full inventories never void or pull drops.
+        let can_fit: i64 = resource.Inventory.insert(mut live.state.robits[ri].inv, rk, sh.amount, true)
+        if can_fit <= 0i64 {
+            continue
+        }
+        if dsq <= pickup_sq {
+            let want_i64: i64 = if can_fit < sh.amount { can_fit } else { sh.amount }
+            let max_u32_i64: i64 = std.u32.MAX.to_i64()
+            let want_u32: u32 = if want_i64 > max_u32_i64 { std.u32.MAX } else { want_i64.to_u32() }
+            let taken: marrow.StackHandle = marrow.WorldWrite.entity_item_take(eid, want_u32)
+            if marrow.stack_handle_is_empty(taken) || taken.amount <= 0i64 {
+                continue
+            }
+            let t_meta: u32 = mhk_stack_handle_meta(taken)
+            let t_rk: resource.ResourceKey = mhk_port_to_res_key(taken.key.bits, t_meta)
+            let ins: i64 = if t_meta != marrow.META_ID_INVALID
+                && resource.key_is_valid(t_rk)
+                && mhk_miner_can_record_raw_hash(live.state.canonical_item_hashes, taken.key.bits, t_meta)
+            {
+                resource.Inventory.insert(mut live.state.robits[ri].inv, t_rk, taken.amount, false)
+            } else {
+                0i64
+            }
+            if ins > 0i64 {
+                if mmh_is_raw_canonical_hash(taken.key.bits, t_meta) {
+                    mmh_record_canonical_item_hash(mut live.state.canonical_item_hashes, taken.key.bits)
+                }
+                picked_any = true
+            }
+            if ins < taken.amount {
+                // Race fallback: return any unaccepted remainder to the world so nothing is voided.
+                let rem_sh: marrow.StackHandle = marrow.StackHandle {
+                    key: taken.key,
+                    amount: taken.amount - ins,
+                    aux_val: taken.aux_val,
+                }
+                let zero_v: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+                let _: bool = marrow.WorldWrite.drop_item_ex(rdim, info.pos, zero_v, rem_sh, 10i32)
+            }
+        } else {
+            // Strictly outside ROBIT_PICKUP_RANGE so step_robit only steers toward it without
+            // inserting into r.inv prior to an atomic entity_item_take on a later tick.
+            far_drops.push(dropped_item(info.pos.x, info.pos.y, info.pos.z, resource.stack_new(rk, can_fit)))
+        }
+    }
+    picked_any
+}
+
+priv fn mhk_robit_sync_host_entity(
+    eid: ai.EntityId,
+    prev_x: f64,
+    prev_y: f64,
+    prev_z: f64,
+    cur_x: f64,
+    cur_y: f64,
+    cur_z: f64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ai.EntityId.is_null(eid)
+        || !std.f64.is_finite(cur_x)
+        || !std.f64.is_finite(cur_y)
+        || !std.f64.is_finite(cur_z)
+    {
+        return false
+    }
+    let dx: f64 = cur_x - prev_x
+    let dy: f64 = cur_y - prev_y
+    let dz: f64 = cur_z - prev_z
+    let moved_sq: f64 = dx * dx + dy * dy + dz * dz
+    if std.f64.is_finite(moved_sq) && moved_sq > 1.0e-12f64 {
+        let horiz_sq: f64 = dx * dx + dz * dz
+        let yaw: f32 = if horiz_sq > 1.0e-10f64 {
+            let ydeg: f64 = (std.f64.atan2(-dx, dz) * 180.0f64) / std.f64.PI
+            let yf: f32 = ydeg.to_f32()
+            if std.f32.is_finite(yf) { yf } else { 0.0f32 }
+        } else {
+            match marrow.WorldRead.entity_get(eid) {
+                .Some(hinfo) => if std.f32.is_finite(hinfo.yaw) { hinfo.yaw } else { 0.0f32 },
+                .None => 0.0f32,
+            }
+        }
+        let _: bool = marrow.WorldWrite.entity_set_pose(eid, cur_x, cur_y, cur_z, yaw, 0.0f32)
+        let vx: f32 = dx.to_f32()
+        let vy: f32 = dy.to_f32()
+        let vz: f32 = dz.to_f32()
+        if std.f32.is_finite(vx) && std.f32.is_finite(vy) && std.f32.is_finite(vz) {
+            let _: bool = marrow.WorldWrite.entity_set_velocity(eid, vx, vy, vz)
+        }
+        return true
+    }
+    if marrow.WorldRead.entity_get(eid) is .Some(hinfo) {
+        let drift_sq: f64 = robit_dist_sq(hinfo.pos.x, hinfo.pos.y, hinfo.pos.z, cur_x, cur_y, cur_z)
+        if std.f64.is_finite(drift_sq) && drift_sq > 1.0e-6f64 {
+            let yaw: f32 = if std.f32.is_finite(hinfo.yaw) { hinfo.yaw } else { 0.0f32 }
+            let _: bool = marrow.WorldWrite.entity_set_pose(eid, cur_x, cur_y, cur_z, yaw, 0.0f32)
+            let _: bool = marrow.WorldWrite.entity_set_velocity(eid, 0.0f32, 0.0f32, 0.0f32)
+        } else {
+            let vsq: f64 = hinfo.vel.x * hinfo.vel.x + hinfo.vel.y * hinfo.vel.y + hinfo.vel.z * hinfo.vel.z
+            if std.f64.is_finite(vsq) && vsq > 1.0e-8f64 {
+                let _: bool = marrow.WorldWrite.entity_set_velocity(eid, 0.0f32, 0.0f32, 0.0f32)
+            }
+        }
+    }
+    false
+}
+
+priv fn mhk_step_robits_live(mut live: MekLiveState) -> (bool, Vec<i64>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if live.state.last_robit_tick == live.state.tick {
+        return (false, Vec.new<i64>())
+    }
+    if live.state.robits.len() == 0u64 {
+        live.state.last_robit_tick = live.state.tick
+        return (false, Vec.new<i64>())
+    }
+    mmh_ensure_robit_aux(mut live.state, 0i32)
+    let pad_spent: Vec<i64> = if live.state.chargepads.len() > 0u64 {
+        Vec.filled<i64>(live.state.chargepads.len(), 0i64)
+    } else {
+        Vec.new<i64>()
+    }
+    let ids: [u32; 256] = [0u32; 256]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    let lim: u64 = if n.to_u64() < ids.len() { n.to_u64() } else { ids.len() }
+    let use_full_index: bool = MekRecipeIndex.recipe_count(live.state.recipe_index) > 0u32
+    let far_drops: Vec<DroppedItem> = Vec.new<DroppedItem>()
+    let changed: bool = false
+    let ri: u64 = 0u64
+    while ri < live.state.robits.len() && ri < live.state.robit_aux.len() {
+        let eid: ai.EntityId = live.state.robits[ri].entity_id
+        let rdim: i32 = live.state.robit_aux[ri].cur_dim
+        let prev_x: f64 = live.state.robits[ri].pos_x
+        let prev_y: f64 = live.state.robits[ri].pos_y
+        let prev_z: f64 = live.state.robits[ri].pos_z
+        let prev_e: i64 = live.state.robits[ri].energy
+        let prev_smelt: i32 = live.state.robits[ri].smelting_progress
+        let owner_p: RobitPos = mhk_robit_resolve_owner_pos(
+            mut live,
+            eid.bits,
+            rdim,
+            robit_pos(prev_x, prev_y, prev_z),
+            ids,
+            lim,
+        )
+        far_drops.clear()
+        if (live.state.robits[ri].mode is .DropPickup)
+            && !RobitState.is_low_energy(live.state.robits[ri])
+            && live.state.robits[ri].energy > 0i64
+        {
+            if mhk_robit_collect_and_scan_drops(mut live, ri, rdim, mut far_drops) {
+                changed = true
+            }
+        }
+        let pad_idx: u64 = mmh_find_chargepad_for_robit(live.state, live.state.robits[ri])
+        if pad_idx != MMH_INDEX_NONE {
+            let pad_before: i64 = live.state.chargepads[pad_idx].energy
+            let _: RobitStepResult = robit_step_live(
+                mut live.state.robits[ri],
+                mut live.state.robit_aux[ri],
+                mut live.state.chargepads[pad_idx],
+                true,
+                owner_p,
+                mut far_drops.view_of_mut(),
+                live.state.tick,
+            )
+            let spent: i64 = pad_before - live.state.chargepads[pad_idx].energy
+            if spent > 0i64 && pad_idx < pad_spent.len() {
+                pad_spent[pad_idx] = prim.sat_add_i64(pad_spent[pad_idx], spent)
+                changed = true
+            }
+        } else {
+            let dummy_pad: ChargepadState = ChargepadState.new(0i32, 0i32, 0i32, 0i32)
+            let _: RobitStepResult = robit_step_live(
+                mut live.state.robits[ri],
+                mut live.state.robit_aux[ri],
+                mut dummy_pad,
+                false,
+                owner_p,
+                mut far_drops.view_of_mut(),
+                live.state.tick,
+            )
+        }
+        let smelted: bool = if use_full_index {
+            robit_step_furnace(mut live.state.robits[ri], mut live.state.robit_aux[ri], live.state.recipe_index.index)
+        } else {
+            robit_step_furnace(mut live.state.robits[ri], mut live.state.robit_aux[ri], live.state.recipes)
+        }
+        let cur_x: f64 = live.state.robits[ri].pos_x
+        let cur_y: f64 = live.state.robits[ri].pos_y
+        let cur_z: f64 = live.state.robits[ri].pos_z
+        if mhk_robit_sync_host_entity(eid, prev_x, prev_y, prev_z, cur_x, cur_y, cur_z) {
+            changed = true
+        }
+        if live.state.robits[ri].energy != prev_e
+            || live.state.robits[ri].smelting_progress != prev_smelt
+            || smelted
+        {
+            changed = true
+        }
+        ri += 1u64
+    }
+    live.state.last_robit_tick = live.state.tick
+    (changed, move pad_spent)
+}
+
+@derive(Copy, Eq)
+priv struct MhkChargeableSpec {
+    priv item_hash: u64,
+    priv kind: MekItemMcpKind,
+    priv base_cap: i64,
+    priv sync_id: u8,
+    priv cube_tier: u8,
+    priv has_cube_tier: bool,
+}
+
+priv const MHK_SYNC_NONE: u8 = 0u8
+priv const MHK_SYNC_SUIT_HELM: u8 = 1u8
+priv const MHK_SYNC_SUIT_CHEST: u8 = 2u8
+priv const MHK_SYNC_SUIT_LEGS: u8 = 3u8
+priv const MHK_SYNC_SUIT_BOOTS: u8 = 4u8
+priv const MHK_SYNC_MEKA_TOOL: u8 = 5u8
+priv const MHK_SYNC_FREE_RUNNERS: u8 = 6u8
+priv const MHK_SYNC_DISASSEMBLER: u8 = 7u8
+priv const MHK_SYNC_CONFIGURATOR: u8 = 8u8
+priv const MHK_SYNC_NET_READER: u8 = 9u8
+priv const MHK_SYNC_SEISMIC_READER: u8 = 10u8
+priv const MHK_SYNC_PORTABLE_TP: u8 = 11u8
+
+priv fn mhk_stack_matches_mek_path(sh: marrow.StackHandle, path: str) -> bool {
+    let raw: u64 = content.id_hash(MEK_NS, path)
+    if sh.key.bits == raw {
+        return true
+    }
+    let rk: u64 = recipe_item_key(MEK_NS, path).bits
+    sh.key.bits == rk
+        || (resource.key_kind_raw(sh.key) == 0u8
+            && resource.key_id(sh.key) == content.canonical_fold_id28(raw))
+}
+
+priv fn mhk_charge_spec(path: str, kind: MekItemMcpKind, cap: i64, sync_id: u8) -> MhkChargeableSpec {
+    MhkChargeableSpec {
+        item_hash: content.id_hash(MEK_NS, path),
+        kind: kind,
+        base_cap: cap,
+        sync_id: sync_id,
+        cube_tier: 0u8,
+        has_cube_tier: false,
+    }
+}
+
+priv fn mhk_charge_cube_spec(path: str, tier: Tier) -> MhkChargeableSpec {
+    MhkChargeableSpec {
+        item_hash: content.id_hash(MEK_NS, path),
+        kind: .EnergyCube,
+        base_cap: energy_cube_cap(tier),
+        sync_id: MHK_SYNC_NONE,
+        cube_tier: tier_to_u8(tier),
+        has_cube_tier: true,
+    }
+}
+
+priv fn mhk_classify_chargeable_item(sh: marrow.StackHandle) -> Option<MhkChargeableSpec> {
+    if mhk_stack_matches_mek_path(sh, "mekasuit_helmet") {
+        .Some(mhk_charge_spec("mekasuit_helmet", .MekaSuit, MEKASUIT_BASE_CAP_FE, MHK_SYNC_SUIT_HELM))
+    } else if mhk_stack_matches_mek_path(sh, "mekasuit_bodyarmor") {
+        .Some(mhk_charge_spec("mekasuit_bodyarmor", .MekaSuit, MEKASUIT_BASE_CAP_FE, MHK_SYNC_SUIT_CHEST))
+    } else if mhk_stack_matches_mek_path(sh, "mekasuit_pants") {
+        .Some(mhk_charge_spec("mekasuit_pants", .MekaSuit, MEKASUIT_BASE_CAP_FE, MHK_SYNC_SUIT_LEGS))
+    } else if mhk_stack_matches_mek_path(sh, "mekasuit_boots") {
+        .Some(mhk_charge_spec("mekasuit_boots", .MekaSuit, MEKASUIT_BASE_CAP_FE, MHK_SYNC_SUIT_BOOTS))
+    } else if mhk_stack_matches_mek_path(sh, "meka_tool") {
+        .Some(mhk_charge_spec("meka_tool", .MekaTool, MEKATOOL_BASE_ENERGY_CAP, MHK_SYNC_MEKA_TOOL))
+    } else if mhk_stack_matches_mek_path(sh, "free_runners") {
+        .Some(mhk_charge_spec("free_runners", .Generic, FREE_RUNNERS_CAP_FE, MHK_SYNC_FREE_RUNNERS))
+    } else if mhk_stack_matches_mek_path(sh, "free_runners_armored") {
+        .Some(mhk_charge_spec("free_runners_armored", .Generic, FREE_RUNNERS_CAP_FE, MHK_SYNC_FREE_RUNNERS))
+    } else if mhk_stack_matches_mek_path(sh, "atomic_disassembler") {
+        .Some(mhk_charge_spec("atomic_disassembler", .AtomicDisassembler, ATOMIC_DISASSEMBLER_CAP_FE, MHK_SYNC_DISASSEMBLER))
+    } else if mhk_stack_matches_mek_path(sh, "configurator") {
+        .Some(mhk_charge_spec("configurator", .Configurator, CONFIGURATOR_ENERGY_CAP, MHK_SYNC_CONFIGURATOR))
+    } else if mhk_stack_matches_mek_path(sh, "network_reader") {
+        .Some(mhk_charge_spec("network_reader", .Generic, NETWORK_READER_CAP_FE, MHK_SYNC_NET_READER))
+    } else if mhk_stack_matches_mek_path(sh, "seismic_reader") {
+        .Some(mhk_charge_spec("seismic_reader", .Generic, SEISMIC_READER_CAP_FE, MHK_SYNC_SEISMIC_READER))
+    } else if mhk_stack_matches_mek_path(sh, "portable_teleporter") {
+        .Some(mhk_charge_spec("portable_teleporter", .PortableTeleporter, PORTABLE_TELEPORTER_CAP, MHK_SYNC_PORTABLE_TP))
+    } else if mhk_stack_matches_mek_path(sh, "energy_tablet") {
+        .Some(mhk_charge_spec("energy_tablet", .Generic, ENERGY_TABLET_CAP_FE, MHK_SYNC_NONE))
+    } else if mhk_stack_matches_mek_path(sh, "electric_bow") {
+        .Some(mhk_charge_spec("electric_bow", .Generic, ELECTRIC_BOW_CAP_FE, MHK_SYNC_NONE))
+    } else if mhk_stack_matches_mek_path(sh, "basic_energy_cube") {
+        .Some(mhk_charge_cube_spec("basic_energy_cube", .Basic))
+    } else if mhk_stack_matches_mek_path(sh, "advanced_energy_cube") {
+        .Some(mhk_charge_cube_spec("advanced_energy_cube", .Advanced))
+    } else if mhk_stack_matches_mek_path(sh, "elite_energy_cube") {
+        .Some(mhk_charge_cube_spec("elite_energy_cube", .Elite))
+    } else if mhk_stack_matches_mek_path(sh, "ultimate_energy_cube") {
+        .Some(mhk_charge_cube_spec("ultimate_energy_cube", .Ultimate))
+    } else {
+        .None
+    }
+}
+
+priv fn mhk_resident_gear_energy(live: MekLiveState, sync_id: u8) -> (i64, i64) {
+    if sync_id == MHK_SYNC_SUIT_HELM {
+        let p: MekaSuitPiece = live.state.player_suit.pieces[MEKASUIT_HELMET]
+        (p.energy, MekaSuitPiece.max_energy(p))
+    } else if sync_id == MHK_SYNC_SUIT_CHEST {
+        let p: MekaSuitPiece = live.state.player_suit.pieces[MEKASUIT_CHEST]
+        (p.energy, MekaSuitPiece.max_energy(p))
+    } else if sync_id == MHK_SYNC_SUIT_LEGS {
+        let p: MekaSuitPiece = live.state.player_suit.pieces[MEKASUIT_LEGS]
+        (p.energy, MekaSuitPiece.max_energy(p))
+    } else if sync_id == MHK_SYNC_SUIT_BOOTS {
+        let p: MekaSuitPiece = live.state.player_suit.pieces[MEKASUIT_BOOTS]
+        (p.energy, MekaSuitPiece.max_energy(p))
+    } else if sync_id == MHK_SYNC_MEKA_TOOL {
+        (live.state.player_tool.energy, MekaToolState.max_energy(live.state.player_tool))
+    } else if sync_id == MHK_SYNC_FREE_RUNNERS {
+        (live.player_free_runners.energy, FREE_RUNNERS_CAP_FE)
+    } else if sync_id == MHK_SYNC_DISASSEMBLER {
+        (live.player_disassembler.energy, ATOMIC_DISASSEMBLER_CAP_FE)
+    } else if sync_id == MHK_SYNC_CONFIGURATOR {
+        (live.state.player_configurator.energy, live.state.player_configurator.energy_cap)
+    } else if sync_id == MHK_SYNC_NET_READER {
+        (live.player_network_reader_energy, NETWORK_READER_CAP_FE)
+    } else if sync_id == MHK_SYNC_SEISMIC_READER {
+        (live.player_seismic_reader.energy, SEISMIC_READER_CAP_FE)
+    } else if sync_id == MHK_SYNC_PORTABLE_TP {
+        (live.state.portable_teleporter.energy, live.state.portable_teleporter.energy_cap)
+    } else {
+        (0i64, 0i64)
+    }
+}
+
+priv fn mhk_clamp_energy(v: i64, cap: i64) -> i64 {
+    if cap <= 0i64 || v <= 0i64 {
+        0i64
+    } else if v > cap {
+        cap
+    } else {
+        v
+    }
+}
+
+priv fn mhk_set_resident_gear_energy(mut live: MekLiveState, sync_id: u8, new_e: i64) {
+    if sync_id == MHK_SYNC_SUIT_HELM {
+        let cap: i64 = MekaSuitPiece.max_energy(live.state.player_suit.pieces[MEKASUIT_HELMET])
+        live.state.player_suit.pieces[MEKASUIT_HELMET].energy = mhk_clamp_energy(new_e, cap)
+    } else if sync_id == MHK_SYNC_SUIT_CHEST {
+        let cap: i64 = MekaSuitPiece.max_energy(live.state.player_suit.pieces[MEKASUIT_CHEST])
+        live.state.player_suit.pieces[MEKASUIT_CHEST].energy = mhk_clamp_energy(new_e, cap)
+    } else if sync_id == MHK_SYNC_SUIT_LEGS {
+        let cap: i64 = MekaSuitPiece.max_energy(live.state.player_suit.pieces[MEKASUIT_LEGS])
+        live.state.player_suit.pieces[MEKASUIT_LEGS].energy = mhk_clamp_energy(new_e, cap)
+    } else if sync_id == MHK_SYNC_SUIT_BOOTS {
+        let cap: i64 = MekaSuitPiece.max_energy(live.state.player_suit.pieces[MEKASUIT_BOOTS])
+        live.state.player_suit.pieces[MEKASUIT_BOOTS].energy = mhk_clamp_energy(new_e, cap)
+    } else if sync_id == MHK_SYNC_MEKA_TOOL {
+        let cap: i64 = MekaToolState.max_energy(live.state.player_tool)
+        live.state.player_tool.energy = mhk_clamp_energy(new_e, cap)
+    } else if sync_id == MHK_SYNC_FREE_RUNNERS {
+        live.player_free_runners.energy = mhk_clamp_energy(new_e, FREE_RUNNERS_CAP_FE)
+    } else if sync_id == MHK_SYNC_DISASSEMBLER {
+        live.player_disassembler.energy = mhk_clamp_energy(new_e, ATOMIC_DISASSEMBLER_CAP_FE)
+    } else if sync_id == MHK_SYNC_CONFIGURATOR {
+        let cap: i64 = live.state.player_configurator.energy_cap
+        live.state.player_configurator.energy = mhk_clamp_energy(new_e, cap)
+    } else if sync_id == MHK_SYNC_NET_READER {
+        live.player_network_reader_energy = mhk_clamp_energy(new_e, NETWORK_READER_CAP_FE)
+    } else if sync_id == MHK_SYNC_SEISMIC_READER {
+        live.player_seismic_reader.energy = mhk_clamp_energy(new_e, SEISMIC_READER_CAP_FE)
+    } else if sync_id == MHK_SYNC_PORTABLE_TP {
+        let cap: i64 = live.state.portable_teleporter.energy_cap
+        live.state.portable_teleporter.energy = mhk_clamp_energy(new_e, cap)
+    }
+}
+
+priv fn mhk_read_slot_mcp_data(live: MekLiveState, meta: u32) -> Option<MekItemMcpData> needs { marrow.WorldRead } {
+    if meta == 0u32 {
+        return .Some(MekItemMcpData.empty())
+    }
+    if meta == marrow.META_ID_INVALID {
+        return .None
+    }
+    let canon_mid: u32 = mhk_resolve_canonical_meta_id(live, meta)
+    if mek_lookup_item_mcp1(live.mcp_table, canon_mid) is .Some(d) {
+        return .Some(d)
+    }
+    if mhk_export_host_mcp1(meta) is .Some(raw) {
+        if mek_decode_host_mcp1(raw.view_of()) is .Some(unwrapped) {
+            return mek_decode_item_mcp1(unwrapped.view_of())
+        }
+        return mek_decode_item_mcp1(raw.view_of())
+    }
+    .None
+}
+
+priv fn mhk_charge_player_slot(
+    mut live: MekLiveState,
+    pid: u32,
+    slot: u16,
+    is_active_player: bool,
+    budget: i64,
+    mut synced_mask: u32,
+) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if budget <= 0i64 {
+        return 0i64
+    }
+    if is_active_player && slot < 36u16 {
+        if mhk_player_slot_to_ui_inv(slot) is .Some(ui_idx) {
+            if (live.state.ui.player_inv_dirty_mask & (1u64 << ui_idx)) != 0u64 {
+                return 0i64
+            }
+        }
+    }
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot)
+    // Only charge single-item stacks so stored FE is never multiplied across a stack.
+    if marrow.stack_handle_is_empty(sh) || sh.amount != 1i64 {
+        return 0i64
+    }
+    let .Some(spec) = mhk_classify_chargeable_item(sh) else {
+        return 0i64
+    }
+    let sync_bit: u32 = if is_active_player && spec.sync_id != MHK_SYNC_NONE {
+        1u32 << spec.sync_id.to_u32()
+    } else {
+        0u32
+    }
+    let is_suit_sync: bool = spec.sync_id >= MHK_SYNC_SUIT_HELM && spec.sync_id <= MHK_SYNC_SUIT_BOOTS
+    let suit_worn_ok: bool = !is_suit_sync || (slot >= 36u16 && slot <= 39u16)
+    let do_sync: bool = sync_bit != 0u32 && suit_worn_ok && (synced_mask & sync_bit) == 0u32
+    if do_sync {
+        synced_mask = synced_mask | sync_bit
+    }
+
+    let meta: u32 = mhk_stack_handle_meta(sh)
+    let .Some(d) = mhk_read_slot_mcp_data(live, meta) else {
+        return 0i64
+    }
+    if meta == 0u32 {
+        d.kind = spec.kind
+        if spec.has_cube_tier {
+            d.tool_mode = spec.cube_tier
+            d.has_tool_mode = true
+        }
+    }
+    let cap: i64 = spec.base_cap
+    let suit_piece_opt: Option<MekaSuitPiece> = .None
+    let tool_state_opt: Option<MekaToolState> = .None
+    let pt_state_opt: Option<PortableTeleporter> = .None
+    if (d.kind is .MekaSuit) && d.modules_mtlv.len() > 0u64 {
+        if MekaSuitPiece.decode_mtlv(d.modules_mtlv.view_of()) is .Some(p) {
+            cap = MekaSuitPiece.max_energy(p)
+            suit_piece_opt = .Some(p)
+        }
+    } else if (d.kind is .MekaTool) && d.modules_mtlv.len() > 0u64 {
+        if MekaToolState.decode_mtlv(d.modules_mtlv.view_of()) is .Some(t) {
+            cap = MekaToolState.max_energy(t)
+            tool_state_opt = .Some(t)
+        }
+    } else if (d.kind is .PortableTeleporter) && d.portable_mtlv.len() > 0u64 {
+        if PortableTeleporter.decode_mtlv(d.portable_mtlv.view_of()) is .Some(pt) {
+            if pt.energy_cap > 0i64 {
+                cap = pt.energy_cap
+            }
+            pt_state_opt = .Some(pt)
+        }
+    }
+    let cur_e: i64 = if meta == 0u32 && do_sync {
+        let (re, rcap): (i64, i64) = mhk_resident_gear_energy(live, spec.sync_id)
+        if rcap > cap {
+            cap = rcap
+        }
+        mhk_clamp_energy(re, cap)
+    } else {
+        mhk_clamp_energy(d.energy, cap)
+    }
+    if cur_e >= cap {
+        return 0i64
+    }
+    let room: i64 = cap - cur_e
+    let add: i64 = if budget < room { budget } else { room }
+    if add <= 0i64 {
+        return 0i64
+    }
+    let new_e: i64 = cur_e + add
+    d.energy = new_e
+    if suit_piece_opt is .Some(p) {
+        let np: MekaSuitPiece = p
+        np.energy = new_e
+        d.modules_mtlv = MekaSuitPiece.encode_mtlv(np)
+    } else if tool_state_opt is .Some(t) {
+        let nt: MekaToolState = t
+        nt.energy = new_e
+        d.modules_mtlv = MekaToolState.encode_mtlv(nt)
+    } else if pt_state_opt is .Some(pt) {
+        let npt: PortableTeleporter = pt
+        npt.energy = new_e
+        d.portable_mtlv = PortableTeleporter.encode_mtlv(npt)
+    }
+    let .Some(raw) = mek_encode_item_mcp1(d) else {
+        return 0i64
+    }
+    let new_mid: u32 = mhk_intern_mcp1_canonical(mut live, raw.view_of())
+    if new_mid == 0u32 {
+        return 0i64
+    }
+    let wire_mid: u32 = mhk_resolve_outbound_meta_id(mut live, new_mid)
+    if wire_mid == 0u32 || !mhk_mirror_mcp1_to_host(wire_mid, raw.view_of()) {
+        mhk_release_owned_mcp1(mut live, new_mid)
+        return 0i64
+    }
+    let next_sh: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(spec.item_hash),
+        amount: 1i64,
+        aux_val: wire_mid.to_u64(),
+    }
+    if !marrow.WorldWrite.set_player_slot(pid, slot, next_sh) {
+        mhk_release_owned_mcp1(mut live, new_mid)
+        return 0i64
+    }
+    if is_active_player && slot < 36u16 {
+        live.state.ui.stale_details_mask = live.state.ui.stale_details_mask | (1u64 << slot.to_u64())
+    }
+    if do_sync {
+        mhk_set_resident_gear_energy(mut live, spec.sync_id, new_e)
+    }
+    add
+}
+
+priv fn mhk_charge_player_from_budget(
+    mut live: MekLiveState,
+    pid: u32,
+    is_active_player: bool,
+    max_fe: i64,
+) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if max_fe <= 0i64 {
+        return 0i64
+    }
+    let rem: i64 = max_fe
+    let synced_mask: u32 = 0u32
+    // 1. Worn armor (head -> chest -> legs -> feet: 39, 38, 37, 36).
+    let armor_slots: [u16; 4] = [39u16, 38u16, 37u16, 36u16]
+    let ai_i: u64 = 0u64
+    while ai_i < 4u64 && rem > 0i64 {
+        rem -= mhk_charge_player_slot(mut live, pid, armor_slots[ai_i], is_active_player, rem, mut synced_mask)
+        ai_i += 1u64
+    }
+    // 2. Selected main-hand slot and offhand (40).
+    let sel_raw: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    let sel_slot: u16 = if sel_raw < 9u32 { sel_raw.to_u16() } else { 0u16 }
+    if rem > 0i64 {
+        rem -= mhk_charge_player_slot(mut live, pid, sel_slot, is_active_player, rem, mut synced_mask)
+    }
+    if rem > 0i64 {
+        rem -= mhk_charge_player_slot(mut live, pid, 40u16, is_active_player, rem, mut synced_mask)
+    }
+    // 3. Remaining hotbar and main inventory slots (0..=35).
+    let s: u16 = 0u16
+    while s < 36u16 && rem > 0i64 {
+        if s != sel_slot {
+            rem -= mhk_charge_player_slot(mut live, pid, s, is_active_player, rem, mut synced_mask)
+        }
+        s += 1u16
+    }
+    // 4. Resident equipped MekaSuit pieces not already backed by an armor-slot stack.
+    if is_active_player && rem > 0i64 && live.state.player_suit.equipped_mask != 0u8 {
+        let si: u64 = 0u64
+        while si < 4u64 && rem > 0i64 {
+            let bit: u32 = 1u32 << (MHK_SYNC_SUIT_HELM.to_u32() + si.to_u32())
+            if MekaSuitRig.is_equipped(live.state.player_suit, si) && (synced_mask & bit) == 0u32 {
+                let added: i64 = MekaSuitPiece.charge(mut live.state.player_suit.pieces[si], rem)
+                rem -= added
+            }
+            si += 1u64
+        }
+    }
+    max_fe - rem
+}
+
+priv fn mhk_step_chargepads_players_live(
+    mut live: MekLiveState,
+    robit_spent: [i64],
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pad_n: u64 = live.state.chargepads.len()
+    if pad_n == 0u64 {
+        return false
+    }
+    let ids: [u32; 256] = [0u32; 256]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    let lim: u64 = if n.to_u64() < ids.len() { n.to_u64() } else { ids.len() }
+    let active_pid: u32 = mhk_active_player_id_u32(live)
+    let changed: bool = false
+    let ci: u64 = 0u64
+    while ci < pad_n {
+        let pad: ChargepadState = live.state.chargepads[ci]
+        let already: i64 = if ci < robit_spent.len() && robit_spent[ci] > 0i64 { robit_spent[ci] } else { 0i64 }
+        let rate_left: i64 = if pad.charge_rate > already { pad.charge_rate - already } else { 0i64 }
+        let budget: i64 = if pad.energy < rate_left { pad.energy } else { rate_left }
+        let moved_total: i64 = 0i64
+        if budget > 0i64 && lim > 0u64 {
+            let py_min: f64 = pad.y.to_f64()
+            let py_max: f64 = py_min + 1.25f64
+            let pi: u64 = 0u64
+            while pi < lim && budget > moved_total {
+                let pid: u32 = ids[pi]
+                pi += 1u64
+                if pid == 0u32 || marrow.WorldRead.player_dim(pid) != pad.dim {
+                    continue
+                }
+                let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+                if !std.f64.is_finite(pp.y) || pp.y < py_min || pp.y > py_max {
+                    continue
+                }
+                let .Some(bx) = mhk_floor_f64_to_i32(pp.x) else { continue }
+                let .Some(bz) = mhk_floor_f64_to_i32(pp.z) else { continue }
+                if bx != pad.x || bz != pad.z {
+                    continue
+                }
+                let is_active: bool = pid == active_pid || pid.to_u64() == live.state.ui.active_player_id
+                let moved: i64 = mhk_charge_player_from_budget(mut live, pid, is_active, budget - moved_total)
+                if moved > 0i64 {
+                    moved_total += moved
+                }
+            }
+        }
+        if moved_total > 0i64 {
+            live.state.chargepads[ci].energy -= moved_total
+            live.state.chargepads[ci].active = true
+            changed = true
+        } else if already <= 0i64 {
+            live.state.chargepads[ci].active = false
+        }
+        ci += 1u64
     }
     changed
 }
@@ -10130,8 +10888,12 @@ pub fn MekLiveState.dock_robit(mut live: MekLiveState, robit_idx: u64, dim: i32,
 
 /// Picks up `robits[robit_idx]` from the world and evicts any open `Robit` screens watching it.
 pub fn MekLiveState.pickup_robit(mut live: MekLiveState, robit_idx: u64) -> Option<i64> {
+    let eid_bits: u64 = if robit_idx < live.state.robits.len() { live.state.robits[robit_idx].entity_id.bits } else { 0u64 }
     let res: Option<i64> = mek_pickup_robit(mut live.state, robit_idx)
     if res.is_some() {
+        if eid_bits != 0u64 {
+            let _: Option<u32> = live.robit_owners.remove(eid_bits)
+        }
         live.dirty = true
     }
     res
@@ -10309,6 +11071,7 @@ priv fn mhk_reset_player_state(mut live: MekLiveState) {
     live.last_tp_selected_idx = -1i32
     live.last_held_item_hash = 0u64
     live.tp_portal_guards.clear()
+    live.robit_owners.clear()
 }
 
 priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite } {
@@ -14377,11 +15140,15 @@ priv fn mhk_drop_robit_with_mcp1(
             canon = move raw
         }
     }
+    let picked_eid: ai.EntityId = if ridx < live.state.robits.len() { live.state.robits[ridx].entity_id } else { ai.ENTITY_NULL }
     if MekLiveState.pickup_robit(mut live, ridx).is_none() {
         if mid != 0u32 {
             mhk_release_owned_mcp1(mut live, mid)
         }
         return false
+    }
+    if !ai.EntityId.is_null(picked_eid) {
+        let _: bool = marrow.WorldWrite.entity_despawn(picked_eid)
     }
     if mid != 0u32 {
         let _: bool = mhk_drop_mcp1_guarded(mut live, bpos, drop_key, mid, move canon, false)
@@ -15549,7 +16316,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     }
     let prev_spilled: u64 = live.state.transmitters.pending_spilled.len()
     let heater_primed: bool = mhk_prime_fuelwood_heaters_live(mut live)
-    mmh_on_server_tick_inner(mut live.state, false)
+    mmh_on_server_tick_inner(mut live.state, false, false)
     let tick: u64 = live.state.tick
     mhk_sync_qio_adapter_redstone(mut live)
     if live.gui_sdk.qio_craft_dirty || !mhk_qio_grid_eq(live.gui_sdk.qio_craft_grid, live.last_qio_craft_grid) {
@@ -15562,6 +16329,8 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     }
     let miner_changed: bool = mhk_step_miners_live(mut live)
     let laser_changed: bool = mhk_step_lasers_live(mut live)
+    let (robit_changed, robit_pad_spent): (bool, Vec<i64>) = mhk_step_robits_live(mut live)
+    let pad_changed: bool = mhk_step_chargepads_players_live(mut live, robit_pad_spent.view_of())
     let tp_changed: bool = mhk_step_teleporters_live(mut live)
     let pump_changed: bool = mhk_step_pumps_live(mut live)
     let lava_gen: bool = mhk_step_heat_gen_passive_lava(mut live)
@@ -15588,6 +16357,8 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     if moved > 0u32
         || miner_changed
         || laser_changed
+        || robit_changed
+        || pad_changed
         || tp_changed
         || pump_changed
         || heater_primed
@@ -17148,7 +17919,10 @@ priv fn mhk_on_item_action_body(mut live: MekLiveState, ev: marrow.EventContext)
     } else if h == content.id_hash(MEK_NS, "robit") {
         if sneaking && mhk_find_robit_at(live.state, ev.dim, ev.x, ev.y, ev.z) is .Some(ridx) {
             mutated = mhk_drop_robit_with_mcp1(mut live, ridx, ev.dim, ev.x, ev.y, ev.z)
-        } else if MekLiveState.spawn_robit(mut live, ev.dim, ev.x, ev.y, ev.z, ROBIT_DEFAULT_ENERGY_CAP) is .Some((ridx, _)) {
+        } else if MekLiveState.spawn_robit(mut live, ev.dim, ev.x, ev.y, ev.z, ROBIT_DEFAULT_ENERGY_CAP) is .Some((ridx, spawned_eid)) {
+            if pid_u32 != 0u32 && !ai.EntityId.is_null(spawned_eid) {
+                live.robit_owners.insert(spawned_eid.bits, pid_u32)
+            }
             if ev.meta_id != 0u32 {
                 let rob_canon: u32 = mhk_resolve_canonical_meta_id(live, ev.meta_id)
                 if mek_decode_robit_mcp1(live.mcp_table, rob_canon) is .Some((rst, raux)) {

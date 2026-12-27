@@ -1,0 +1,360 @@
+namespace mekanism
+
+// Live SimHost integration tests for Robit owner tracking, atomic drop pickup,
+// host entity pose/velocity sync, and Chargepad player charging (#38).
+
+priv fn mrct_near(a: f64, b: f64, eps: f64) -> bool {
+    let d: f64 = if a >= b { a - b } else { b - a }
+    d < eps
+}
+
+priv fn mrct_slot_energy(live: MekLiveState, sh: marrow.StackHandle) -> i64 {
+    let meta: u32 = mhk_stack_handle_meta(sh)
+    if meta == 0u32 {
+        return 0i64
+    }
+    let canon: u32 = mhk_resolve_canonical_meta_id(live, meta)
+    match mek_lookup_item_mcp1(live.mcp_table, canon) {
+        .Some(d) => d.energy,
+        .None => -1i64,
+    }
+}
+
+priv fn mrct_mek_stack(path: str, amount: i64, meta: u32) -> marrow.StackHandle {
+    marrow.StackHandle {
+        key: resource.key_from_bits(content.id_hash(MEK_NS, path)),
+        amount: amount,
+        aux_val: meta.to_u64(),
+    }
+}
+
+test "robit_live_follows_owner_syncs_pose_and_no_double_step" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let owner: u32 = 5u32
+    let other: u32 = 6u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, owner, 0i32, marrow.Vec3d { x: 10.5f64, y: 64.125f64, z: 0.5f64 })
+    let _: ai.EntityId = marrow.sim_add_player(sim, other, 0i32, marrow.Vec3d { x: -20.5f64, y: 64.125f64, z: 0.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        let robit_eid: ai.EntityId = ai.ENTITY_NULL
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:chargepad", 0i32, 0i32, 64i32, 0i32)
+            let .Some((ridx, eid)) = MekLiveState.spawn_robit(mut live, 0i32, 0i32, 64i32, 0i32, ROBIT_DEFAULT_ENERGY_CAP) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            assert ridx == 0u64 && !ai.EntityId.is_null(eid)
+            robit_eid = eid
+            live.robit_owners.insert(eid.bits, owner)
+            // Make `other` the active UI player to prove per-Robit owner binding wins.
+            live.state.ui.active_player_id = other.to_u64()
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        let _: u64 = on_server_tick()
+        let .Some(info1) = marrow.WorldRead.entity_get(robit_eid) else {
+            assert false
+            return
+        }
+        // Started at x=0.5, moved +ROBIT_MOVE_STEP (0.25) toward owner at x=10.5.
+        assert mrct_near(info1.pos.x, 0.5f64 + ROBIT_MOVE_STEP, 0.001f64)
+        assert mrct_near(info1.pos.y, 64.125f64, 0.001f64)
+        assert mrct_near(info1.pos.z, 0.5f64, 0.001f64)
+        assert mrct_near(info1.yaw.to_f64(), -90.0f64, 0.5f64)
+        assert info1.vel.x > 0.2f64
+
+        let (x_srv, e_srv): (f64, i64) = if mhk_test_claim_live(h_box) is .Some(value) {
+            let pair: (f64, i64) = (value.state.robits[0u64].pos_x, value.state.robits[0u64].energy)
+            assert mrct_near(value.owner_pos.x, 10.5f64, 0.001f64)
+            mhk_test_put_live(h_box, move value)
+            pair
+        } else { (0.0f64, -1i64) }
+
+        // on_entity_tick on the same server tick must NOT double-step or double-drain.
+        on_entity_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert mrct_near(value.state.robits[0u64].pos_x, x_srv, 1.0e-9f64)
+            assert value.state.robits[0u64].energy == e_srv
+            mhk_test_put_live(h_box, move value)
+        } else {
+            assert false
+            return
+        }
+
+        // Move owner to another dimension: Robit stays put and clears residual velocity.
+        assert marrow.WorldWrite.player_teleport(owner, -1i32, marrow.Vec3d { x: 100.0f64, y: 64.0f64, z: 100.0f64 }, 0.0f32, 0.0f32)
+        let _: u64 = on_server_tick()
+        let .Some(info2) = marrow.WorldRead.entity_get(robit_eid) else {
+            assert false
+            return
+        }
+        assert mrct_near(info2.pos.x, x_srv, 0.001f64)
+        assert mrct_near(info2.vel.x, 0.0f64, 0.001f64)
+
+        // Go Home snaps simulated pose and next server tick syncs the host entity back to the pad.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            robit_go_home(mut live.state.robits[0u64], mut live.state.robit_aux[0u64])
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+        let _: u64 = on_server_tick()
+        let .Some(info3) = marrow.WorldRead.entity_get(robit_eid) else {
+            assert false
+            return
+        }
+        assert mrct_near(info3.pos.x, 0.5f64, 0.001f64)
+
+        // Picking up the Robit removes its owner entry and despawns the host entity.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mhk_drop_robit_with_mcp1(mut live, 0u64, 0i32, 0i32, 64i32, 0i32)
+            assert !live.robit_owners.contains(robit_eid.bits)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+        assert marrow.WorldRead.entity_get(robit_eid).is_none()
+        on_shutdown()
+    }
+}
+
+test "robit_live_seeks_and_atomically_picks_up_drops_no_dupe_or_void" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.125f64, z: 0.5f64 })
+
+    let iron_h: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let diam_h: u64 = prim.id_hash_full("minecraft:diamond")
+    let cobble_h: u64 = prim.id_hash_full("minecraft:cobblestone")
+    let iron_rk: resource.ResourceKey = mhk_port_to_res_key(iron_h, 0u32)
+    let cobble_rk: resource.ResourceKey = mhk_port_to_res_key(cobble_h, 0u32)
+
+    let drop_eid: ai.EntityId = marrow.sim_add_entity(
+        sim, "minecraft:item", 0i32, marrow.Vec3d { x: 2.5f64, y: 64.125f64, z: 0.5f64 }, 0.125f32, 0.25f32, 0.0f32,
+    )
+    assert !ai.EntityId.is_null(drop_eid)
+    marrow.sim_set_entity_item(sim, drop_eid, marrow.ENTITY_HAND_MAIN, marrow.StackHandle {
+        key: resource.key_from_bits(iron_h), amount: 10i64, aux_val: 0u64,
+    })
+
+    // Non-item entity holding diamonds right next to the Robit must be ignored.
+    let zombie_eid: ai.EntityId = marrow.sim_add_entity(
+        sim, "minecraft:zombie", 0i32, marrow.Vec3d { x: 0.6f64, y: 64.125f64, z: 0.5f64 }, 0.3f32, 1.95f32, 20.0f32,
+    )
+    marrow.sim_set_entity_item(sim, zombie_eid, marrow.ENTITY_HAND_MAIN, marrow.StackHandle {
+        key: resource.key_from_bits(diam_h), amount: 5i64, aux_val: 0u64,
+    })
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        let robit_eid: ai.EntityId = ai.ENTITY_NULL
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:chargepad", 0i32, 0i32, 64i32, 0i32)
+            let .Some((ridx, eid)) = MekLiveState.spawn_robit(mut live, 0i32, 0i32, 64i32, 0i32, ROBIT_DEFAULT_ENERGY_CAP) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            robit_eid = eid
+            robit_set_drop_pickup(mut live.state.robits[ridx], mut live.state.robit_aux[ridx], true)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        // Distance is 2.0 (> 1.5 pickup range): walks 0.25/tick, picks up within 4 ticks.
+        let t: u64 = 0u64
+        while t < 4u64 {
+            let _: u64 = on_server_tick()
+            t += 1u64
+        }
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(drop_eid, marrow.ENTITY_HAND_MAIN))
+        assert marrow.WorldRead.entity_item(zombie_eid, marrow.ENTITY_HAND_MAIN).amount == 5i64
+        let .Some(rinfo) = marrow.WorldRead.entity_get(robit_eid) else {
+            assert false
+            return
+        }
+        assert rinfo.pos.x > 0.9f64
+
+        // Fill remaining capacity so only 4 more iron ingots fit.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert resource.Inventory.count_of(live.state.robits[0u64].inv, iron_rk, true) == 10i64
+            assert resource.Inventory.insert(mut live.state.robits[0u64].inv, iron_rk, 50i64, false) == 50i64
+            assert resource.Inventory.insert(mut live.state.robits[0u64].inv, cobble_rk, 26i64 * 64i64, false) == 26i64 * 64i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        let partial_eid: ai.EntityId = marrow.sim_add_entity(
+            sim, "minecraft:item", 0i32, rinfo.pos, 0.125f32, 0.25f32, 0.0f32,
+        )
+        marrow.sim_set_entity_item(sim, partial_eid, marrow.ENTITY_HAND_MAIN, marrow.StackHandle {
+            key: resource.key_from_bits(iron_h), amount: 10i64, aux_val: 0u64,
+        })
+
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.entity_item(partial_eid, marrow.ENTITY_HAND_MAIN).amount == 6i64
+        // Second tick with completely full inventory must leave the 6 items untouched.
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.entity_item(partial_eid, marrow.ENTITY_HAND_MAIN).amount == 6i64
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert resource.Inventory.count_of(value.state.robits[0u64].inv, iron_rk, true) == 64i64
+            mhk_test_put_live(h_box, move value)
+        } else {
+            assert false
+            return
+        }
+        on_shutdown()
+    }
+}
+
+test "chargepad_live_charges_player_gear_and_conserves_fe" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.125f64, z: 0.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:chargepad", 0i32, 0i32, 64i32, 0i32)
+            live.state.chargepads[0u64].energy = 500_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        // 1. Naked player standing on Chargepad drains 0 FE.
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert value.state.chargepads[0u64].energy == 500_000i64
+            assert !value.state.chargepads[0u64].active
+            mhk_test_put_live(h_box, move value)
+        } else {
+            assert false
+            return
+        }
+
+        // 2. Worn MekaSuit helmet (slot 39) charges at exact CHARGEPAD_CHARGE_RATE and syncs resident rig.
+        assert marrow.WorldWrite.set_player_slot(pid, 39u16, mrct_mek_stack("mekasuit_helmet", 1i64, 0u32))
+        // Stacked energy_tablet (amount=2) and unknown foreign meta_id must be skipped.
+        assert marrow.WorldWrite.set_player_slot(pid, 11u16, mrct_mek_stack("energy_tablet", 2i64, 0u32))
+        assert marrow.WorldWrite.set_player_slot(pid, 12u16, mrct_mek_stack("energy_tablet", 1i64, 777_777u32))
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.chargepads[0u64].energy == 500_000i64 - CHARGEPAD_CHARGE_RATE
+            assert live.state.chargepads[0u64].active
+            assert mrct_slot_energy(live, marrow.WorldRead.player_slot_get(pid, 39u16)) == CHARGEPAD_CHARGE_RATE
+            assert live.state.player_suit.pieces[MEKASUIT_HELMET].energy == CHARGEPAD_CHARGE_RATE
+            // Prepare step 3: full pad buffer (800,000 FE), offhand portable_teleporter (cap 400,000) + slot 10 energy_tablet.
+            live.state.chargepads[0u64].energy = 800_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        assert marrow.WorldWrite.set_player_slot(pid, 39u16, marrow.stack_handle_empty())
+        assert marrow.WorldWrite.set_player_slot(pid, 40u16, mrct_mek_stack("portable_teleporter", 1i64, 0u32))
+        assert marrow.WorldWrite.set_player_slot(pid, 10u16, mrct_mek_stack("energy_tablet", 1i64, 0u32))
+        let _: u64 = on_server_tick()
+        let spill: i64 = CHARGEPAD_CHARGE_RATE - PORTABLE_TELEPORTER_CAP
+        assert spill == 9_600i64
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.chargepads[0u64].energy == 800_000i64 - CHARGEPAD_CHARGE_RATE
+            assert mrct_slot_energy(live, marrow.WorldRead.player_slot_get(pid, 40u16)) == PORTABLE_TELEPORTER_CAP
+            assert live.state.portable_teleporter.energy == PORTABLE_TELEPORTER_CAP
+            assert mrct_slot_energy(live, marrow.WorldRead.player_slot_get(pid, 10u16)) == spill
+            assert mhk_stack_handle_meta(marrow.WorldRead.player_slot_get(pid, 11u16)) == 0u32
+            assert mhk_stack_handle_meta(marrow.WorldRead.player_slot_get(pid, 12u16)) == 777_777u32
+            // Prepare step 4: buffer-limited charge into held MekaTool (slot 0) with docked Robit sharing the rate cap.
+            live.state.chargepads[0u64].energy = 800_000i64
+            let .Some((ridx, _)) = MekLiveState.spawn_robit(mut live, 0i32, 0i32, 64i32, 0i32, ROBIT_DEFAULT_ENERGY_CAP - 10_000i64) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            RobitState.set_mode(mut live.state.robits[ridx], .Inactive)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, mrct_mek_stack("meka_tool", 1i64, 0u32))
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            // Robit took 10,000 FE; MekaTool gets the remaining CHARGEPAD_CHARGE_RATE - 10,000 FE.
+            assert live.state.robits[0u64].energy == ROBIT_DEFAULT_ENERGY_CAP
+            let want_tool: i64 = CHARGEPAD_CHARGE_RATE - 10_000i64
+            assert mrct_slot_energy(live, marrow.WorldRead.player_slot_get(pid, 0u16)) == want_tool
+            assert live.state.player_tool.energy == want_tool
+            assert live.state.chargepads[0u64].energy == 800_000i64 - CHARGEPAD_CHARGE_RATE
+            // Prepare step 5: buffer-limited (500 FE left).
+            live.state.chargepads[0u64].energy = 500i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.chargepads[0u64].energy == 0i64
+            assert live.state.player_tool.energy == (CHARGEPAD_CHARGE_RATE - 10_000i64) + 500i64
+            live.state.chargepads[0u64].energy = 50_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        // 6. Stepping off the Chargepad stops charging and clears pad.active.
+        assert marrow.WorldWrite.player_teleport(pid, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.125f64, z: 0.5f64 }, 0.0f32, 0.0f32)
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            assert value.state.chargepads[0u64].energy == 50_000i64
+            assert !value.state.chargepads[0u64].active
+            mhk_test_put_live(h_box, move value)
+        } else {
+            assert false
+            return
+        }
+        on_shutdown()
+    }
+}

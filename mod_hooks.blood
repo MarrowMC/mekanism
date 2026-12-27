@@ -7176,10 +7176,10 @@ priv fn mmh_step_utilities(mut st: MekModState) {
 
 /// Advances all unified Mekanism server-side subsystems by one deterministic tick.
 pub fn mek_on_server_tick(mut st: MekModState) {
-    mmh_on_server_tick_inner(mut st, true)
+    mmh_on_server_tick_inner(mut st, true, true)
 }
 
-priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool) {
+priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool, step_robits: bool) {
     st.tick = prim.sat_add_u64(st.tick, 1u64)
     st.env.world_tick = st.tick
 
@@ -7302,7 +7302,7 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool) {
         ai_i += 1u64
     }
 
-    if st.last_robit_tick != st.tick {
+    if step_robits && st.last_robit_tick != st.tick {
         let ri: u64 = 0u64
         while ri < st.robits.len() && ri < st.robit_aux.len() {
             let pad_idx: u64 = mmh_find_chargepad_for_robit(st, st.robits[ri])
