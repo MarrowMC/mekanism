@@ -1426,6 +1426,28 @@ pub fn FissionWrap.extract_waste(mut f: FissionWrap, amount: i64) -> i64 {
     moved
 }
 
+/// Returns `true` when `f` can accept cold coolant of `coolant_kind` (switching when both coolant tanks are empty).
+pub fn FissionWrap.can_accept_coolant_kind(f: FissionWrap, coolant_kind: u8) -> bool {
+    if !MbRecord.can_tick(f.record) {
+        return false
+    }
+    if coolant_kind != COOLANT_WATER && coolant_kind != COOLANT_SODIUM {
+        return false
+    }
+    f.inner.coolant_kind == coolant_kind || (f.inner.coolant <= 0i64 && f.inner.heated_coolant <= 0i64)
+}
+
+/// Inserts up to `amount` droplets of cold coolant of `coolant_kind`, switching modes when both coolant tanks are empty.
+pub fn FissionWrap.insert_coolant_kind(mut f: FissionWrap, coolant_kind: u8, amount: i64) -> i64 {
+    if !MbRecord.can_tick(f.record) || amount <= 0i64 {
+        return 0i64
+    }
+    if !FissionWrap.set_coolant_kind(mut f, coolant_kind) {
+        return 0i64
+    }
+    FissionWrap.insert_coolant(mut f, amount)
+}
+
 /// Inserts up to `amount` droplets of cold coolant (water or sodium).
 pub fn FissionWrap.insert_coolant(mut f: FissionWrap, amount: i64) -> i64 {
     if !MbRecord.can_tick(f.record) || amount <= 0i64 {
@@ -1713,10 +1735,37 @@ pub fn EvapWrap.output_fluid_id(e: EvapWrap) -> u16 {
     }
 }
 
-/// Inserts up to `amount` droplets of `fluid_id` if it matches `e.mode`.
+/// Returns `true` when `e` can accept `fluid_id` as input, including switching modes when both tanks are empty.
+pub fn EvapWrap.can_accept_input(e: EvapWrap, fluid_id: u16) -> bool {
+    if !MbRecord.can_tick(e.record) {
+        return false
+    }
+    if fluid_id == EvapWrap.input_fluid_id(e) {
+        return true
+    }
+    if e.inner.input <= 0i64 && e.inner.output <= 0i64 {
+        return fluid_id == FLUID_WATER || fluid_id == FLUID_BRINE
+    }
+    false
+}
+
+/// Inserts up to `amount` droplets of `fluid_id`, switching between `WaterToBrine` and `BrineToLithium` when both tanks are empty.
 pub fn EvapWrap.insert_input(mut e: EvapWrap, fluid_id: u16, amount: i64) -> i64 {
-    if !MbRecord.can_tick(e.record) || amount <= 0i64 || fluid_id != EvapWrap.input_fluid_id(e) {
+    if !MbRecord.can_tick(e.record) || amount <= 0i64 {
         return 0i64
+    }
+    if fluid_id != EvapWrap.input_fluid_id(e) {
+        if fluid_id == FLUID_WATER {
+            if !EvapWrap.set_mode(mut e, .WaterToBrine) {
+                return 0i64
+            }
+        } else if fluid_id == FLUID_BRINE {
+            if !EvapWrap.set_mode(mut e, .BrineToLithium) {
+                return 0i64
+            }
+        } else {
+            return 0i64
+        }
     }
     let space: i64 = mb_max_i64(0i64, thermo.sat_sub_i64(e.inner.input_cap, e.inner.input))
     let moved: i64 = mb_min_i64(amount, space)

@@ -438,11 +438,16 @@ priv fn mpbr_insert_fluid_in(
             } else { 0i64 },
             .FissionReactor => if pidx < st.multiblocks.fissions.len() {
                 let fis: FissionWrap = st.multiblocks.fissions[pidx]
-                let ok: bool = (fid == FLUID_WATER && fis.inner.coolant_kind == COOLANT_WATER)
-                    || (fid == FLUID_SODIUM && fis.inner.coolant_kind == COOLANT_SODIUM)
-                if ok {
+                let ck_opt: Option<u8> = if fid == FLUID_WATER {
+                    .Some(COOLANT_WATER)
+                } else if fid == FLUID_SODIUM {
+                    .Some(COOLANT_SODIUM)
+                } else {
+                    .None
+                }
+                if ck_opt is .Some(ck) && FissionWrap.can_accept_coolant_kind(fis, ck) {
                     let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(fis.inner.coolant_cap, fis.inner.coolant), avail_mb)
-                    let acc_drop: i64 = FissionWrap.insert_coolant(mut fis, want_mb * MPBR_DROPLETS_PER_MB)
+                    let acc_drop: i64 = FissionWrap.insert_coolant_kind(mut fis, ck, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.fissions[pidx] = fis
                     acc_drop / MPBR_DROPLETS_PER_MB
                 } else { 0i64 }
@@ -762,9 +767,9 @@ priv fn mpbr_insert_chem_in(
                     let acc_drop: i64 = FissionWrap.insert_fuel(mut fis, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.fissions[pidx] = fis
                     acc_drop / MPBR_DROPLETS_PER_MB
-                } else if cid == CHEM_SODIUM && fis.inner.coolant_kind == COOLANT_SODIUM {
+                } else if cid == CHEM_SODIUM && FissionWrap.can_accept_coolant_kind(fis, COOLANT_SODIUM) {
                     let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(fis.inner.coolant_cap, fis.inner.coolant), avail_mb)
-                    let acc_drop: i64 = FissionWrap.insert_coolant(mut fis, want_mb * MPBR_DROPLETS_PER_MB)
+                    let acc_drop: i64 = FissionWrap.insert_coolant_kind(mut fis, COOLANT_SODIUM, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.fissions[pidx] = fis
                     acc_drop / MPBR_DROPLETS_PER_MB
                 } else { 0i64 }

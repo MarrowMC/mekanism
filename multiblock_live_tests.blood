@@ -1,0 +1,518 @@
+namespace mekanism
+
+// Live SimHost integration tests for multiblock gameplay wiring (#39):
+// Fusion Hohlraum GUI ignition + water cooling, Thermal Evaporation Lithium
+// mode switching + bucket slots, Fission Sodium coolant switching, Dynamic Tank
+// bucket slots + fill mode, Induction Matrix charge/discharge slots, and
+// external PortBus bidirectional fluid and heat I/O.
+
+priv const M39_SLOT_MEK: u16 = 8u16
+priv const M39_SLOT_EXT: u16 = 9u16
+priv const M39_DPMB: i64 = 81i64
+
+priv fn m39_build_shell(
+    mut st: MekModState,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    frame: str,
+    wall: str,
+    valve: str,
+    ctrl: str,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    open_top: bool,
+) {
+    let dy: i32 = 0i32
+    while dy < sy {
+        let dz: i32 = 0i32
+        while dz < sz {
+            let dx: i32 = 0i32
+            while dx < sx {
+                let on_x: i32 = if dx == 0i32 || dx == sx - 1i32 { 1i32 } else { 0i32 }
+                let on_y: i32 = if dy == 0i32 || dy == sy - 1i32 { 1i32 } else { 0i32 }
+                let on_z: i32 = if dz == 0i32 || dz == sz - 1i32 { 1i32 } else { 0i32 }
+                let b: i32 = on_x + on_y + on_z
+                let skip_top: bool = open_top && dy == sy - 1i32 && on_x == 0i32 && on_z == 0i32
+                if !skip_top && b >= 1i32 {
+                    let bid: str = if b >= 2i32 {
+                        frame
+                    } else if ctrl.len() > 0u64 && dx == cx && dy == cy && dz == cz {
+                        ctrl
+                    } else if dx == 1i32 && dy == 1i32 && dz == 0i32 {
+                        valve
+                    } else {
+                        wall
+                    }
+                    assert mek_on_block_place(mut st, bid, 0i32, x0 + dx, y0 + dy, z0 + dz)
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+}
+
+priv fn m39_build_fusion(mut st: MekModState, x0: i32, y0: i32, z0: i32) {
+    let dy: u32 = 0u32
+    while dy < 5u32 {
+        let dz: u32 = 0u32
+        while dz < 5u32 {
+            let dx: u32 = 0u32
+            while dx < 5u32 {
+                let req: u8 = mb_fusion_grid_req(dx, dy, dz)
+                if req == 1u8 {
+                    assert mek_on_block_place(mut st, "fusion_reactor_frame", 0i32, x0 + dx.to_i32(), y0 + dy.to_i32(), z0 + dz.to_i32())
+                } else if req == 2u8 {
+                    let bid: str = if dx == 2u32 && dy == 4u32 && dz == 2u32 {
+                        "fusion_reactor_controller"
+                    } else if dx == 2u32 && dy == 2u32 && dz == 0u32 {
+                        "fusion_reactor_port"
+                    } else if dx == 2u32 && dy == 2u32 && dz == 4u32 {
+                        "laser_focus_matrix"
+                    } else {
+                        "reactor_glass"
+                    }
+                    assert mek_on_block_place(mut st, bid, 0i32, x0 + dx.to_i32(), y0 + dy.to_i32(), z0 + dz.to_i32())
+                }
+                dx += 1u32
+            }
+            dz += 1u32
+        }
+        dy += 1u32
+    }
+}
+
+priv fn m39_build_fission(mut st: MekModState, x0: i32, y0: i32, z0: i32) {
+    assert mek_on_block_place(mut st, "fission_fuel_assembly", 0i32, x0 + 1i32, y0 + 1i32, z0 + 1i32)
+    assert mek_on_block_place(mut st, "control_rod_assembly", 0i32, x0 + 1i32, y0 + 2i32, z0 + 1i32)
+    m39_build_shell(mut st, x0, y0, z0, 3i32, 4i32, 3i32, "fission_reactor_casing", "reactor_glass", "fission_reactor_port", "", -1i32, -1i32, -1i32, false)
+}
+
+priv fn m39_build_boiler(mut st: MekModState, x0: i32, y0: i32, z0: i32) {
+    assert mek_on_block_place(mut st, "superheating_element", 0i32, x0 + 1i32, y0 + 1i32, z0 + 1i32)
+    assert mek_on_block_place(mut st, "pressure_disperser", 0i32, x0 + 1i32, y0 + 2i32, z0 + 1i32)
+    m39_build_shell(mut st, x0, y0, z0, 3i32, 4i32, 3i32, "boiler_casing", "structural_glass", "boiler_valve", "", -1i32, -1i32, -1i32, false)
+}
+
+priv fn m39_build_turbine(mut st: MekModState, x0: i32, y0: i32, z0: i32) {
+    assert mek_on_block_place(mut st, "turbine_rotor", 0i32, x0 + 2i32, y0 + 1i32, z0 + 2i32)
+    assert mek_on_block_place(mut st, "rotational_complex", 0i32, x0 + 2i32, y0 + 2i32, z0 + 2i32)
+    m39_build_shell(mut st, x0, y0, z0, 5i32, 5i32, 5i32, "turbine_casing", "turbine_vent", "turbine_valve", "", -1i32, -1i32, -1i32, false)
+}
+
+priv fn m39_build_evap(mut st: MekModState, x0: i32, y0: i32, z0: i32) {
+    m39_build_shell(mut st, x0, y0, z0, 4i32, 4i32, 4i32, "thermal_evaporation_block", "thermal_evaporation_block", "thermal_evaporation_valve", "thermal_evaporation_controller", 2i32, 1i32, 0i32, true)
+}
+
+priv fn m39_build_matrix(mut st: MekModState, x0: i32, y0: i32, z0: i32) {
+    assert mek_on_block_place(mut st, "basic_induction_cell", 0i32, x0 + 1i32, y0 + 1i32, z0 + 1i32)
+    assert mek_on_block_place(mut st, "ultimate_induction_provider", 0i32, x0 + 1i32, y0 + 2i32, z0 + 1i32)
+    m39_build_shell(mut st, x0, y0, z0, 3i32, 4i32, 3i32, "induction_casing", "structural_glass", "induction_port", "", -1i32, -1i32, -1i32, false)
+}
+
+priv fn m39_build_dtank(mut st: MekModState, x0: i32, y0: i32, z0: i32) {
+    m39_build_shell(mut st, x0, y0, z0, 3i32, 3i32, 3i32, "dynamic_tank", "structural_glass", "dynamic_valve", "", -1i32, -1i32, -1i32, false)
+}
+
+priv fn m39_port_view(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u64,
+) -> marrow.PortView {
+    match marrow.sim_port_get(sim, marrow.port_endpoint_key(0i32, x, y, z, face, domain)) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            marrow.port_view_empty()
+        },
+    }
+}
+
+test "mek_mb39_fusion_gui_hohlraum_laser_ignition_and_water_cooling" {
+    assert mek_session_container_slot_count(.FusionReactor, 0u8) == 1u16
+    assert mek_session_player_inv_base(.FusionReactor, 0u8) == .Some(1u16)
+
+    let st: MekModState = MekModState.new()
+    m39_build_fusion(mut st, 0i32, 64i32, 0i32)
+    assert st.multiblocks.fusions.len() == 1u64
+    assert !st.multiblocks.fusions[0u64].hohlraum_loaded
+    assert !st.multiblocks.fusions[0u64].water_cooled
+
+    let hohl_h: u64 = content.id_hash(MEKGEN_NS, "hohlraum")
+    let cobble_h: u64 = content.id_hash(MC_NS, "cobblestone")
+    st.ui.player_inv_keys[0u64] = cobble_h
+    st.ui.player_inv_amounts[0u64] = 4i64
+    st.ui.player_inv_max_stacks[0u64] = 64i32
+    st.ui.player_inv_keys[1u64] = hohl_h
+    st.ui.player_inv_amounts[1u64] = 1i64
+    st.ui.player_inv_max_stacks[1u64] = 1i32
+
+    st.selected_id = 0u32
+    open_screen(mut st, .Fusion)
+    mmh_ensure_local_session(mut st, .Core(.FusionReactor))
+    assert st.ui.active_session.slots.len() == 37u64
+
+    // Non-hohlraum item is rejected from slot 0 with zero item loss.
+    let _ = mek_apply_active_slot_click(mut st, 1i32, .PickupLeft, 0i32)
+    let bad: Option<storage.ClickResult> = mek_apply_active_slot_click(mut st, 0i32, .PickupLeft, 0i32)
+    assert bad is .Some(bcr) && !bcr.changed
+    assert !st.multiblocks.fusions[0u64].hohlraum_loaded
+    assert st.ui.active_session.carried.item_hash == cobble_h && st.ui.active_session.carried.count == 4i32
+    let _ = mek_apply_active_slot_click(mut st, 1i32, .PickupLeft, 0i32)
+
+    // Shift-click hohlraum from player slot 1 (session slot 2) into controller slot 0.
+    let ok_in: Option<storage.ClickResult> = mek_apply_active_slot_click(mut st, 2i32, .QuickMove, 0i32)
+    assert ok_in is .Some(icr) && icr.changed
+    assert st.multiblocks.fusions[0u64].hohlraum_loaded
+    assert storage.ContainerSession.get_slot(st.ui.active_session, 0u16).item_hash == hohl_h
+
+    // Taking the hohlraum back out clears hohlraum_loaded; reinserting loads it again.
+    let ok_out: Option<storage.ClickResult> = mek_apply_active_slot_click(mut st, 0i32, .QuickMove, 0i32)
+    assert ok_out is .Some(ocr) && ocr.changed
+    assert !st.multiblocks.fusions[0u64].hohlraum_loaded
+    let _ = mek_apply_active_slot_click(mut st, 2i32, .QuickMove, 0i32)
+    assert st.multiblocks.fusions[0u64].hohlraum_loaded
+
+    // Closing the GUI keeps the backed hohlraum loaded in the reactor (not refunded/duped).
+    close_screen(mut st)
+    assert st.multiblocks.fusions[0u64].hohlraum_loaded
+    assert st.ui.player_inv_amounts[1u64] == 0i64
+
+    // Reopen, fire a laser pulse, and confirm ignition consumes the hohlraum and clears slot 0.
+    open_screen(mut st, .Fusion)
+    mmh_ensure_local_session(mut st, .Core(.FusionReactor))
+    assert storage.ContainerSession.get_slot(st.ui.active_session, 0u16).item_hash == hohl_h
+
+    let fus: FusionReactor = st.multiblocks.fusions[0u64]
+    let _: i64 = FusionReactor.insert_dt_fuel(mut fus, 100i64 * M39_DPMB)
+    let _: i64 = FusionReactor.insert_water(mut fus, 50_000i64 * M39_DPMB)
+    assert fus.water_cooled
+    assert (fus.record.flags & MB_FLAG_WATER_COOLED) != 0u32
+    let _: i64 = FusionReactor.receive_laser_j(mut fus, FUSION_IGNITION_LASER_J)
+    st.multiblocks.fusions[0u64] = fus
+
+    mek_on_server_tick(mut st)
+    let after: FusionReactor = st.multiblocks.fusions[0u64]
+    assert after.ignited
+    assert !after.hohlraum_loaded
+    assert after.last_steam_gen > 0i64 && after.steam > 0i64
+    assert storage.SlotStack.is_empty(storage.ContainerSession.get_slot(st.ui.active_session, 0u16))
+}
+
+test "mek_mb39_evap_brine_to_lithium_and_gui_bucket_slots" {
+    let st: MekModState = MekModState.new()
+    m39_build_evap(mut st, 0i32, 64i32, 0i32)
+    assert st.multiblocks.evaps.len() == 1u64
+    assert st.multiblocks.evaps[0u64].mode == .WaterToBrine
+
+    let empty_h: u64 = content.id_hash(MC_NS, "bucket")
+    let water_h: u64 = content.id_hash(MC_NS, "water_bucket")
+    let brine_h: u64 = content.id_hash(MEK_NS, "brine_bucket")
+    let li_h: u64 = content.id_hash(MEK_NS, "lithium_bucket")
+
+    st.selected_id = 0u32
+    open_screen(mut st, .EvapTower)
+    mmh_ensure_local_session(mut st, .Ext(.ThermalEvaporation))
+
+    // Empty tower switches to BrineToLithium when a brine_bucket is inserted in slot 0.
+    let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, 0u16, storage.SlotStack.new(brine_h, 1i32, 1i32, 0u32))
+    assert mmh_process_active_mb_fluid_slots(mut st)
+    assert st.multiblocks.evaps[0u64].mode == .BrineToLithium
+    assert st.multiblocks.evaps[0u64].inner.input == 1_000i64 * M39_DPMB
+    assert storage.SlotStack.is_empty(storage.ContainerSession.get_slot(st.ui.active_session, 0u16))
+    let s1: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, 1u16)
+    assert s1.item_hash == empty_h && s1.count == 1i32
+
+    // Water bucket is rejected while brine is still present (no voiding).
+    let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, 0u16, storage.SlotStack.new(water_h, 1i32, 1i32, 0u32))
+    assert !mmh_process_active_mb_fluid_slots(mut st)
+    assert st.multiblocks.evaps[0u64].mode == .BrineToLithium
+    assert storage.ContainerSession.get_slot(st.ui.active_session, 0u16).item_hash == water_h
+    let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, 0u16, storage.SlotStack.empty())
+
+    // Heat the tower and confirm it actually evaporates brine into lithium.
+    let ev: EvapWrap = st.multiblocks.evaps[0u64]
+    let _: i64 = EvapWrap.insert_input(mut ev, FLUID_BRINE, 20_000i64 * M39_DPMB)
+    EvapWrap.set_heater_j(mut ev, 500_000i64)
+    st.multiblocks.evaps[0u64] = ev
+    let t: u32 = 0u32
+    while t < 30u32 {
+        mek_on_server_tick(mut st)
+        t += 1u32
+    }
+    assert st.multiblocks.evaps[0u64].inner.output > 0i64
+    assert EvapWrap.output_fluid_id(st.multiblocks.evaps[0u64]) == FLUID_LITHIUM
+
+    // Ensure at least 1 bucket of lithium is ready, then fill an empty bucket via slot 2 -> 3.
+    let ev2: EvapWrap = st.multiblocks.evaps[0u64]
+    if ev2.inner.output < 1_000i64 * M39_DPMB {
+        ev2.inner.output = 1_500i64 * M39_DPMB
+        st.multiblocks.evaps[0u64] = ev2
+    }
+    let before_out: i64 = st.multiblocks.evaps[0u64].inner.output
+    let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, 2u16, storage.SlotStack.new(empty_h, 2i32, 16i32, 0u32))
+    assert mmh_process_active_mb_fluid_slots(mut st)
+    assert st.multiblocks.evaps[0u64].inner.output == before_out - 1_000i64 * M39_DPMB
+    assert storage.ContainerSession.get_slot(st.ui.active_session, 2u16).count == 1i32
+    let s3: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, 3u16)
+    assert s3.item_hash == li_h && s3.count == 1i32
+
+    // Once completely drained, the tower switches back to WaterToBrine and still rejects lava.
+    let ev3: EvapWrap = st.multiblocks.evaps[0u64]
+    ev3.inner.input = 0i64
+    ev3.inner.output = 0i64
+    assert EvapWrap.insert_input(mut ev3, FLUID_LAVA, 100i64 * M39_DPMB) == 0i64
+    assert EvapWrap.insert_input(mut ev3, FLUID_WATER, 100i64 * M39_DPMB) == 100i64 * M39_DPMB
+    assert ev3.mode == .WaterToBrine
+}
+
+test "mek_mb39_fission_sodium_coolant_switch_and_guard" {
+    let st: MekModState = MekModState.new()
+    m39_build_fission(mut st, 0i32, 64i32, 0i32)
+    assert st.multiblocks.fissions.len() == 1u64
+    assert st.multiblocks.fissions[0u64].inner.coolant_kind == COOLANT_WATER
+
+    let port_pos: world_pool.DimPos = world_pool.DimPos { dim: 0i32, x: 1i32, y: 65i32, z: 0i32 }
+    // Internal port_bridge chemical sodium switches empty fission reactor to COOLANT_SODIUM.
+    let added_na: i64 = mpbr_insert_chem_in(mut st, .FissionReactorPort, 0u32, port_pos, chemical_key(CHEM_SODIUM).bits, .Some(CHEM_SODIUM), 500i64)
+    assert added_na == 500i64
+    assert st.multiblocks.fissions[0u64].inner.coolant_kind == COOLANT_SODIUM
+    assert (st.multiblocks.fissions[0u64].record.flags & MB_FLAG_SODIUM_COOLED) != 0u32
+
+    // Water is rejected while sodium is present.
+    let bad_w: i64 = mpbr_insert_fluid_in(mut st, .FissionReactorPort, 0u32, port_pos, fluid_key(FLUID_WATER).bits, .Some(FLUID_WATER), 500i64)
+    assert bad_w == 0i64
+    assert st.multiblocks.fissions[0u64].inner.coolant_kind == COOLANT_SODIUM
+
+    // Drain coolant, leave heated_coolant > 0 -> still cannot switch.
+    let f: FissionWrap = st.multiblocks.fissions[0u64]
+    f.inner.coolant = 0i64
+    f.inner.heated_coolant = 81i64
+    st.multiblocks.fissions[0u64] = f
+    assert !FissionWrap.can_accept_coolant_kind(st.multiblocks.fissions[0u64], COOLANT_WATER)
+
+    // Drain heated_coolant -> switches cleanly back to COOLANT_WATER via fluid insert.
+    let f2: FissionWrap = st.multiblocks.fissions[0u64]
+    f2.inner.heated_coolant = 0i64
+    st.multiblocks.fissions[0u64] = f2
+    let ok_w: i64 = mpbr_insert_fluid_in(mut st, .FissionReactorPort, 0u32, port_pos, fluid_key(FLUID_WATER).bits, .Some(FLUID_WATER), 250i64)
+    assert ok_w == 250i64
+    assert st.multiblocks.fissions[0u64].inner.coolant_kind == COOLANT_WATER
+    assert (st.multiblocks.fissions[0u64].record.flags & MB_FLAG_SODIUM_COOLED) == 0u32
+}
+
+test "mek_mb39_dynamic_tank_and_induction_matrix_gui_slots" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let live: MekLiveState = MekLiveState.new()
+    m39_build_dtank(mut live.state, 0i32, 64i32, 0i32)
+    m39_build_matrix(mut live.state, 10i32, 64i32, 0i32)
+    assert live.state.multiblocks.tanks.len() == 1u64
+    assert live.state.multiblocks.matrices.len() == 1u64
+
+    let empty_h: u64 = content.id_hash(MC_NS, "bucket")
+    let water_h: u64 = content.id_hash(MC_NS, "water_bucket")
+    let .Some(in_idx) = mek_screen_slot_index_by_id(.DynamicTank, "input") else { assert false; return }
+    let .Some(out_idx) = mek_screen_slot_index_by_id(.DynamicTank, "output") else { assert false; return }
+
+    live.state.selected_id = 0u32
+    live.state.ui.machine_fill_mode = MEK_FILL_FILL
+    open_screen(mut live.state, .DynamicTank)
+    mmh_ensure_local_session(mut live.state, .Core(.DynamicTank))
+
+    // In FILL-only mode, a filled water bucket is NOT emptied into the tank.
+    let _: bool = storage.ContainerSession.set_slot(mut live.state.ui.active_session, in_idx, storage.SlotStack.new(water_h, 1i32, 1i32, 0u32))
+    assert !mmh_process_active_mb_fluid_slots(mut live.state)
+    assert live.state.multiblocks.tanks[0u64].amount == 0i64
+
+    // Switching to EMPTY mode empties the bucket into the tank and outputs an empty bucket.
+    live.state.ui.machine_fill_mode = MEK_FILL_EMPTY
+    assert mmh_process_active_mb_fluid_slots(mut live.state)
+    assert live.state.multiblocks.tanks[0u64].amount == 1_000i64 * M39_DPMB
+    assert live.state.multiblocks.tanks[0u64].content_id == FLUID_WATER
+    assert storage.ContainerSession.get_slot(live.state.ui.active_session, out_idx).item_hash == empty_h
+
+    // Move empty bucket back to input in BOTH mode -> fills water_bucket and drains tank to 0.
+    let _: bool = storage.ContainerSession.set_slot(mut live.state.ui.active_session, out_idx, storage.SlotStack.empty())
+    let _: bool = storage.ContainerSession.set_slot(mut live.state.ui.active_session, in_idx, storage.SlotStack.new(empty_h, 1i32, 16i32, 0u32))
+    live.state.ui.machine_fill_mode = MEK_FILL_BOTH
+    assert mmh_process_active_mb_fluid_slots(mut live.state)
+    assert live.state.multiblocks.tanks[0u64].amount == 0i64
+    assert storage.ContainerSession.get_slot(live.state.ui.active_session, out_idx).item_hash == water_h
+    close_screen(mut live.state)
+
+    // Induction Matrix charge (slot 0) and discharge (slot 1) with exact FE conservation.
+    let mat: InductionMatrix = live.state.multiblocks.matrices[0u64]
+    mat.energy = 500_000i64
+    InductionMatrix.begin_tick(mut mat)
+    live.state.multiblocks.matrices[0u64] = mat
+
+    let tablet_h: u64 = content.id_hash(MEK_NS, "energy_tablet")
+    live.state.selected_id = 0u32
+    open_screen(mut live.state, .InductionMatrix)
+    mmh_ensure_local_session(mut live.state, .Ext(.InductionMatrix))
+    let _: bool = storage.ContainerSession.set_slot(mut live.state.ui.active_session, 0u16, storage.SlotStack.new(tablet_h, 1i32, 1i32, 0u32))
+
+    assert mhk_step_induction_gui_slots(mut live)
+    let charged_ss: storage.SlotStack = storage.ContainerSession.get_slot(live.state.ui.active_session, 0u16)
+    assert charged_ss.meta_id != 0u32
+    let .Some(cd) = mek_lookup_item_mcp1(live.mcp_table, charged_ss.meta_id) else { assert false; return }
+    assert cd.energy > 0i64
+    assert cd.energy + live.state.multiblocks.matrices[0u64].energy == 500_000i64
+
+    // Move charged tablet to discharge slot 1 -> returns all FE to the matrix and clears meta_id.
+    let _: bool = storage.ContainerSession.set_slot(mut live.state.ui.active_session, 0u16, storage.SlotStack.empty())
+    let _: bool = storage.ContainerSession.set_slot(mut live.state.ui.active_session, 1u16, charged_ss)
+    let mat2: InductionMatrix = live.state.multiblocks.matrices[0u64]
+    InductionMatrix.begin_tick(mut mat2)
+    live.state.multiblocks.matrices[0u64] = mat2
+    assert mhk_step_induction_gui_slots(mut live)
+    let drained_ss: storage.SlotStack = storage.ContainerSession.get_slot(live.state.ui.active_session, 1u16)
+    assert drained_ss.meta_id == 0u32
+    assert live.state.multiblocks.matrices[0u64].energy == 500_000i64
+
+    // Re-charge and close screen -> charged tablet is refunded to player inventory with meta_id intact.
+    let _: bool = storage.ContainerSession.set_slot(mut live.state.ui.active_session, 1u16, storage.SlotStack.empty())
+    let _: bool = storage.ContainerSession.set_slot(mut live.state.ui.active_session, 0u16, storage.SlotStack.new(tablet_h, 1i32, 1i32, 0u32))
+    let mat3: InductionMatrix = live.state.multiblocks.matrices[0u64]
+    InductionMatrix.begin_tick(mut mat3)
+    live.state.multiblocks.matrices[0u64] = mat3
+    assert mhk_step_induction_gui_slots(mut live)
+    let keep_mid: u32 = storage.ContainerSession.get_slot(live.state.ui.active_session, 0u16).meta_id
+    assert keep_mid != 0u32
+    close_screen(mut live.state)
+    let found_refund: bool = false
+    let pi: u64 = 0u64
+    while pi < 36u64 {
+        if live.state.ui.player_inv_keys[pi] == tablet_h && live.state.ui.player_inv_metas[pi] == keep_mid && live.state.ui.player_inv_amounts[pi] == 1i64 {
+            found_refund = true
+        }
+        pi += 1u64
+    }
+    assert found_refund
+}
+
+test "mek_mb39_portbus_multiblock_fluid_and_heat_io" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let live: MekLiveState = MekLiveState.new()
+    // Valves sit on the north face (z = 0):
+    //   Boiler:  (1, 65, 0)
+    //   Turbine: (11, 65, 0)
+    //   Fission: (21, 65, 0)
+    //   Evap:    (31, 65, 0)
+    //   Fusion:  (42, 66, 0)
+    m39_build_boiler(mut live.state, 0i32, 64i32, 0i32)
+    m39_build_turbine(mut live.state, 10i32, 64i32, 0i32)
+    m39_build_fission(mut live.state, 20i32, 64i32, 0i32)
+    m39_build_evap(mut live.state, 30i32, 64i32, 0i32)
+    m39_build_fusion(mut live.state, 40i32, 64i32, 0i32)
+    assert live.state.multiblocks.boilers.len() == 1u64
+    assert live.state.multiblocks.turbines.len() == 1u64
+    assert live.state.multiblocks.fissions.len() == 1u64
+    assert live.state.multiblocks.evaps.len() == 1u64
+    assert live.state.multiblocks.fusions.len() == 1u64
+
+    let hdom: u64 = mek_port_domain_heat()
+    assert hdom >= marrow.PORT_DOMAIN_COUNT
+
+    // Seed outputs and external neighbor endpoints facing south (z = -1 -> FACE_SOUTH).
+    let b0: BoilerWrap = live.state.multiblocks.boilers[0u64]
+    b0.inner.steam = 500i64 * M39_DPMB
+    b0.inner.cooled_sodium = 300i64 * M39_DPMB
+    live.state.multiblocks.boilers[0u64] = b0
+
+    let fu0: FusionReactor = live.state.multiblocks.fusions[0u64]
+    fu0.steam = 400i64 * M39_DPMB
+    fu0.case_temp_mk = thermo.TEMP_AMBIENT_MK + 50_000i64
+    live.state.multiblocks.fusions[0u64] = fu0
+
+    // Boiler neighbor: fluid sink + heat source.
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 1i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID), M39_SLOT_EXT, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64 * M39_DPMB, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 1i32, 65i32, -1i32, mesh.FACE_SOUTH, hdom), M39_SLOT_EXT, marrow.PORT_ACCESS_EXTRACT, tx_heat_key().bits, 0u32, 25_000i64, 100_000i64, 0u32)
+    // Turbine neighbor: FLUID_STEAM source.
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 11i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID), M39_SLOT_EXT, marrow.PORT_ACCESS_EXTRACT, fluid_key(FLUID_STEAM).bits, 0u32, 600i64 * M39_DPMB, 10_000i64 * M39_DPMB, 0u32)
+    // Fission neighbor: FLUID_SODIUM source (switches empty reactor to COOLANT_SODIUM).
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 21i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID), M39_SLOT_EXT, marrow.PORT_ACCESS_EXTRACT, fluid_key(FLUID_SODIUM).bits, 0u32, 700i64 * M39_DPMB, 10_000i64 * M39_DPMB, 0u32)
+    // Evap neighbor: FLUID_BRINE source + heat source.
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 31i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID), M39_SLOT_EXT, marrow.PORT_ACCESS_EXTRACT, fluid_key(FLUID_BRINE).bits, 0u32, 800i64 * M39_DPMB, 10_000i64 * M39_DPMB, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 31i32, 65i32, -1i32, mesh.FACE_SOUTH, hdom), M39_SLOT_EXT, marrow.PORT_ACCESS_EXTRACT, tx_heat_key().bits, 0u32, 40_000i64, 100_000i64, 0u32)
+    // Fusion neighbor: fluid sink (receives FLUID_STEAM) + heat sink.
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 42i32, 66i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID), M39_SLOT_EXT, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64 * M39_DPMB, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 42i32, 66i32, -1i32, mesh.FACE_SOUTH, hdom), M39_SLOT_EXT, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 100_000i64, 0u32)
+
+    marrow.sim_set_active_mod_slot(sim, M39_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+
+        // All 4 fluid ports are bidirectional (PORT_ACCESS_BOTH).
+        assert m39_port_view(sim, 1i32, 65i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_FLUID).access == marrow.PORT_ACCESS_BOTH
+        assert m39_port_view(sim, 11i32, 65i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_FLUID).access == marrow.PORT_ACCESS_BOTH
+        assert m39_port_view(sim, 21i32, 65i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_FLUID).access == marrow.PORT_ACCESS_BOTH
+        assert m39_port_view(sim, 42i32, 66i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_FLUID).access == marrow.PORT_ACCESS_BOTH
+
+        // Boiler, Evap, and Fusion valves register heat ports on mekanism:heat.
+        assert m39_port_view(sim, 1i32, 65i32, 0i32, mesh.FACE_NORTH, hdom).access == marrow.PORT_ACCESS_BOTH
+        assert m39_port_view(sim, 31i32, 65i32, 0i32, mesh.FACE_NORTH, hdom).access == marrow.PORT_ACCESS_BOTH
+        assert m39_port_view(sim, 42i32, 66i32, 0i32, mesh.FACE_NORTH, hdom).access == marrow.PORT_ACCESS_BOTH
+
+        let moved: u32 = MekLiveState.step_port_bus(mut live)
+        assert moved >= 7u32
+
+        // Boiler pushed FLUID_STEAM and pulled heat.
+        let b_sink: marrow.PortView = m39_port_view(sim, 1i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID)
+        assert b_sink.amount == 500i64 * M39_DPMB && b_sink.resource_hash == fluid_key(FLUID_STEAM).bits
+        assert live.state.multiblocks.boilers[0u64].inner.steam == 0i64
+        assert live.state.multiblocks.boilers[0u64].inner.stored_heat_j == 25_000i64
+
+        // Turbine pulled FLUID_STEAM.
+        assert live.state.multiblocks.turbines[0u64].inner.steam == 600i64 * M39_DPMB
+
+        // Fission pulled FLUID_SODIUM and switched to COOLANT_SODIUM.
+        assert live.state.multiblocks.fissions[0u64].inner.coolant_kind == COOLANT_SODIUM
+        assert live.state.multiblocks.fissions[0u64].inner.coolant == 700i64 * M39_DPMB
+
+        // Evap pulled FLUID_BRINE (switching to BrineToLithium) and absorbed heat.
+        assert live.state.multiblocks.evaps[0u64].mode == .BrineToLithium
+        assert live.state.multiblocks.evaps[0u64].inner.input == 800i64 * M39_DPMB
+        assert live.state.multiblocks.evaps[0u64].inner.temp_mk > thermo.TEMP_AMBIENT_MK
+
+        // Fusion pushed FLUID_STEAM and heat.
+        let fu_sink: marrow.PortView = m39_port_view(sim, 42i32, 66i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID)
+        assert fu_sink.amount == 400i64 * M39_DPMB && fu_sink.resource_hash == fluid_key(FLUID_STEAM).bits
+        assert live.state.multiblocks.fusions[0u64].steam == 0i64
+        let fu_hsink: marrow.PortView = m39_port_view(sim, 42i32, 66i32, -1i32, mesh.FACE_SOUTH, hdom)
+        assert fu_hsink.amount == 50_000i64
+        assert live.state.multiblocks.fusions[0u64].case_temp_mk == thermo.TEMP_AMBIENT_MK
+
+        // Fission pushes FLUID_SUPERHEATED_SODIUM when heated coolant is present.
+        let f1: FissionWrap = live.state.multiblocks.fissions[0u64]
+        f1.inner.heated_coolant = 350i64 * M39_DPMB
+        live.state.multiblocks.fissions[0u64] = f1
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 21i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID), M39_SLOT_EXT, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64 * M39_DPMB, 0u32)
+        // Fusion pulls FLUID_WATER and auto-enables water_cooled.
+        assert !live.state.multiblocks.fusions[0u64].water_cooled
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 42i32, 66i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID), M39_SLOT_EXT, marrow.PORT_ACCESS_EXTRACT, fluid_key(FLUID_WATER).bits, 0u32, 200i64 * M39_DPMB, 10_000i64 * M39_DPMB, 0u32)
+        // Boiler pushes cooled FLUID_SODIUM to a fresh sink.
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 1i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID), M39_SLOT_EXT, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64 * M39_DPMB, 0u32)
+
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+        let f_sink: marrow.PortView = m39_port_view(sim, 21i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID)
+        assert f_sink.amount == 350i64 * M39_DPMB && f_sink.resource_hash == fluid_key(FLUID_SUPERHEATED_SODIUM).bits
+        assert live.state.multiblocks.fusions[0u64].water == 200i64 * M39_DPMB
+        assert live.state.multiblocks.fusions[0u64].water_cooled
+        let b_na: marrow.PortView = m39_port_view(sim, 1i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID)
+        assert b_na.amount == 300i64 * M39_DPMB && b_na.resource_hash == fluid_key(FLUID_SODIUM).bits
+    }
+}
