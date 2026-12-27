@@ -181,13 +181,18 @@ test "ports store what they take and refuse what their machine cannot hold" {
     assert mek_on_block_place(mut st, "control_rod_assembly", 0i32, 1i32, 66i32, 1i32)
     p0t_build_shell(mut st, 0i32, 0i32, 64i32, 0i32, 3i32, 4i32, 3i32, "fission_reactor_casing", "reactor_glass", "fission_reactor_port", "", -1i32, -1i32, -1i32, false, false)
     let sodium_gas: resource.ResourceKey = chemical_key(CHEM_SODIUM)
+    // While holding water, the fission reactor refuses sodium gas.
+    assert muct_feed_port_once(mut st, 1i32, 65i32, MEK_PORT_MASK_FLUID, "ultimate_mechanical_pipe", fluid_key(FLUID_WATER), 10i64 * mb) == 10i64 * mb
     assert muct_feed_port_once(mut st, 1i32, 65i32, MEK_PORT_MASK_CHEMICAL, "ultimate_pressurized_tube", sodium_gas, 10i64 * mb) == 0i64
+    // Once empty, feeding sodium gas switches it to COOLANT_SODIUM and rejects water.
     let fission: FissionWrap = st.multiblocks.fissions[0u64]
-    assert FissionWrap.set_coolant_kind(mut fission, COOLANT_SODIUM)
+    fission.inner.coolant = 0i64
     st.multiblocks.fissions[0u64] = fission
+    assert muct_feed_port_once(mut st, 1i32, 65i32, MEK_PORT_MASK_CHEMICAL, "ultimate_pressurized_tube", sodium_gas, 10i64 * mb) == 10i64 * mb
+    assert st.multiblocks.fissions[0u64].inner.coolant_kind == COOLANT_SODIUM
     assert muct_feed_port_once(mut st, 1i32, 65i32, MEK_PORT_MASK_FLUID, "ultimate_mechanical_pipe", fluid_key(FLUID_WATER), 10i64 * mb) == 0i64
     assert muct_feed_port_once(mut st, 1i32, 65i32, MEK_PORT_MASK_FLUID, "ultimate_mechanical_pipe", fluid_key(FLUID_SODIUM), 10i64 * mb) == 10i64 * mb
-    assert st.multiblocks.fissions[0u64].inner.coolant == 10i64 * mb
+    assert st.multiblocks.fissions[0u64].inner.coolant == 20i64 * mb
 
     let _: u32 = p0t_build_chamfered_fusion(mut st, 0i32, 10i32, 64i32, 0i32, false, true)
     assert muct_feed_port_once(mut st, 12i32, 66i32, MEK_PORT_MASK_CHEMICAL, "ultimate_pressurized_tube", chemical_key(CHEM_TRITIUM), 20i64 * mb) == 20i64 * mb

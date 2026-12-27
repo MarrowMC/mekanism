@@ -4464,8 +4464,13 @@ priv fn mgs_render_fusion(
     }
 
     // Hohlraum slot visible on Heat & Fuel tabs.
-    let hohl_key: u64 = if fus.hohlraum_loaded { item_key(901u32).bits } else { 0u64 }
-    let hohl_amt: i64 = if fus.hohlraum_loaded { 1i64 } else { 0i64 }
+    let (hohl_key, hohl_amt): (u64, i64) = if st.ui.has_active_session && st.ui.active_screen_ref == .Some(.Core(.FusionReactor)) {
+        mgs_session_slot_display(st, 0u16)
+    } else if fus.hohlraum_loaded {
+        (content.id_hash(MEKGEN_NS, "hohlraum"), 1i64)
+    } else {
+        (0u64, 0i64)
+    }
     act = mgs_pick(act, mgs_slot(th, "mgs.fusion.hohlraum", hohl_key, hohl_amt, .Extra, 0u16, marrow.rect(ox + 194.0f32, oy + 24.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     mgs_label(th, "mgs.fusion.hohl_lbl", "Hohl", ox + 192.0f32, oy + 44.0f32)
     mgs_energy_bar(th, "mgs.fusion.energy", fus.energy, fus.energy_cap, fus.last_energy_gen, marrow.rect(ox + w - 24.0f32, oy + 20.0f32, 16.0f32, 86.0f32))
@@ -5103,14 +5108,18 @@ priv fn mgs_render_evap(
     let in_col: u32 = if is_wb { mgs_fluid_color(FLUID_WATER, MGS_COL_WATER) } else { mgs_fluid_color(FLUID_BRINE, MGS_COL_YELLOW) }
     let out_col: u32 = if is_wb { mgs_fluid_color(FLUID_BRINE, MGS_COL_YELLOW) } else { mgs_fluid_color(FLUID_LITHIUM, MGS_COL_AMBER) }
     mgs_tank_gauge(th, "mgs.evap.in", if is_wb { "Water" } else { "Brine" }, mgs_droplets_to_mb(ev.inner.input), mgs_droplets_to_mb(ev.inner.input_cap), in_col, true, marrow.rect(ox + 8.0f32, oy + 18.0f32, 16.0f32, 52.0f32))
-    act = mgs_pick(act, mgs_slot(th, "mgs.evap.s0", 0u64, 0i64, .Input, 0u16, marrow.rect(ox + 28.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-    act = mgs_pick(act, mgs_slot(th, "mgs.evap.s1", 0u64, 0i64, .Output, 1u16, marrow.rect(ox + 28.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    let (ev_k0, ev_a0): (u64, i64) = mgs_session_slot_display(st, 0u16)
+    let (ev_k1, ev_a1): (u64, i64) = mgs_session_slot_display(st, 1u16)
+    let (ev_k2, ev_a2): (u64, i64) = mgs_session_slot_display(st, 2u16)
+    let (ev_k3, ev_a3): (u64, i64) = mgs_session_slot_display(st, 3u16)
+    act = mgs_pick(act, mgs_slot(th, "mgs.evap.s0", ev_k0, ev_a0, .Input, 0u16, marrow.rect(ox + 28.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.evap.s1", ev_k1, ev_a1, .Output, 1u16, marrow.rect(ox + 28.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     mgs_digital_screen(marrow.rect(ox + 50.0f32, oy + 18.0f32, 76.0f32, 32.0f32))
     mgs_label_dark("mgs.evap.temp", mgs_cat2("T: ", mgs_fmt_temp(ev.inner.temp_mk, st.temp_celsius)), ox + 54.0f32, oy + 22.0f32, MGS_COL_SCREEN_FG)
     mgs_label_dark("mgs.evap.rate", mgs_cat3("Out: ", mgs_fmt_i64(mgs_droplets_to_mb(ev.inner.last_output)), " mB/t"), ox + 54.0f32, oy + 35.0f32, MGS_COL_SCREEN_DIM)
     act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", if ev.inner.last_output > 0i64 { 1.0f32 } else { 0.0f32 }, MEK_RECIPE_MACHINE_EVAPORATION, ox + 77.0f32, oy + 53.0f32))
-    act = mgs_pick(act, mgs_slot(th, "mgs.evap.s2", 0u64, 0i64, .Input, 2u16, marrow.rect(ox + 130.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-    act = mgs_pick(act, mgs_slot(th, "mgs.evap.s3", 0u64, 0i64, .Output, 3u16, marrow.rect(ox + 130.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.evap.s2", ev_k2, ev_a2, .Input, 2u16, marrow.rect(ox + 130.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.evap.s3", ev_k3, ev_a3, .Output, 3u16, marrow.rect(ox + 130.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     mgs_tank_gauge(th, "mgs.evap.out", if is_wb { "Brine" } else { "Lithium" }, mgs_droplets_to_mb(ev.inner.output), mgs_droplets_to_mb(ev.inner.output_cap), out_col, true, marrow.rect(ox + 152.0f32, oy + 18.0f32, 16.0f32, 52.0f32))
 
     act = mgs_pick(act, mgs_player_inventory(th, st, ox + 8.0f32, oy + 73.0f32))
@@ -5157,8 +5166,10 @@ priv fn mgs_render_induction(
         mgs_label_dark("mgs.ind.in", mgs_cat2("In:  ", mgs_fmt_fe_rate(m.last_input)), ox + 40.0f32, oy + 34.0f32, MGS_COL_SCREEN_FG)
         mgs_label_dark("mgs.ind.out", mgs_cat2("Out: ", mgs_fmt_fe_rate(m.last_output)), ox + 40.0f32, oy + 46.0f32, MGS_COL_SCREEN_DIM)
         mgs_label_dark("mgs.ind.cp", mgs_cat3("C:", mgs_fmt_u64(cells), mgs_cat2(" P:", mgs_fmt_u64(provs))), ox + 40.0f32, oy + 58.0f32, MGS_COL_SCREEN_DIM)
-        act = mgs_pick(act, mgs_slot(th, "mgs.ind.charge", 0u64, 0i64, .Input, 0u16, marrow.rect(ox + 146.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-        act = mgs_pick(act, mgs_slot(th, "mgs.ind.discharge", 0u64, 0i64, .Output, 1u16, marrow.rect(ox + 146.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let (ind_ck, ind_ca): (u64, i64) = mgs_session_slot_display(st, 0u16)
+        let (ind_dk, ind_da): (u64, i64) = mgs_session_slot_display(st, 1u16)
+        act = mgs_pick(act, mgs_slot(th, "mgs.ind.charge", ind_ck, ind_ca, .Input, 0u16, marrow.rect(ox + 146.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        act = mgs_pick(act, mgs_slot(th, "mgs.ind.discharge", ind_dk, ind_da, .Output, 1u16, marrow.rect(ox + 146.0f32, oy + 50.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     } else {
         mgs_digital_screen(marrow.rect(ox + 8.0f32, oy + 18.0f32, 160.0f32, 52.0f32))
         mgs_label_dark("mgs.ind.st.cap", mgs_cat2("Cap: ", text.format_energy_fe(m.energy_cap)), ox + 12.0f32, oy + 22.0f32, MGS_COL_SCREEN_FG)

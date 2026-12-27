@@ -315,14 +315,19 @@ pub fn FusionReactor.insert_dt_fuel(mut f: FusionReactor, amount: i64) -> i64 {
     moved
 }
 
-/// Inserts up to `amount` droplets of coolant water into the reactor.
+/// Inserts up to `amount` droplets of coolant water into the reactor and enables water-cooled mode.
 pub fn FusionReactor.insert_water(mut f: FusionReactor, amount: i64) -> i64 {
     if !MbRecord.can_tick(f.record) || amount <= 0i64 {
         return 0i64
     }
     let space: i64 = fsm_max_i64(0i64, thermo.sat_sub_i64(f.water_cap, f.water))
     let moved: i64 = fsm_min_i64(amount, space)
-    f.water += moved
+    if moved > 0i64 {
+        f.water += moved
+        if !f.water_cooled {
+            FusionReactor.set_water_cooled(mut f, true)
+        }
+    }
     moved
 }
 

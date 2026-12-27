@@ -2007,6 +2007,7 @@ pub fn MekModState.with_demo() -> MekModState {
     let _fd: i64 = FusionReactor.insert_deuterium(mut fus, 200i64 * MMH_DROPLETS_PER_MB)
     let _ft: i64 = FusionReactor.insert_tritium(mut fus, 200i64 * MMH_DROPLETS_PER_MB)
     let _fw: i64 = FusionReactor.insert_water(mut fus, 10_000i64 * MMH_DROPLETS_PER_MB)
+    FusionReactor.set_water_cooled(mut fus, false)
     let _fh: bool = FusionReactor.load_hohlraum(mut fus)
     let _fl: i64 = FusionReactor.receive_laser_j(mut fus, FUSION_IGNITION_LASER_J)
     let _fi: bool = FusionReactor.try_ignite(mut fus)
@@ -7338,6 +7339,7 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool) {
         st.last_robit_tick = st.tick
     }
 
+    let _: bool = mmh_process_active_mb_fluid_slots(mut st)
     mmh_refresh_open_session_machine_slots(mut st)
 }
 
@@ -7491,6 +7493,7 @@ pub fn mek_on_hud_2d(mut st: MekModState, mut ctx: ui.UiContext) needs { marrow.
             )
             if st.ui.can_reach && res.fill_mode_clicked {
                 st.ui.machine_fill_mode = res.fill_mode
+                let _: bool = mmh_process_active_mb_fluid_slots(mut st)
             }
             mmh_record_slot_click(mut st, sref, res.last_click)
             mek_refresh_active_sync(mut st)
@@ -8036,6 +8039,8 @@ priv fn mmh_screen_has_backing(st: MekModState, scr: MekScreenRef) -> bool {
                 mmh_select_idx(st.energy_cubes.cubes.len(), st.selected_id) != MMH_INDEX_NONE
             } else if sid == .DigitalMiner {
                 mmh_select_idx(st.miners.len(), st.selected_id) != MMH_INDEX_NONE
+            } else if sid == .FusionReactor {
+                mmh_select_idx(st.multiblocks.fusions.len(), st.selected_id) != MMH_INDEX_NONE
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 mmh_find_machine_idx(st.machines, st.selected_id, false) != MMH_INDEX_NONE
             } else {
@@ -8067,6 +8072,8 @@ priv fn mmh_is_session_slot_backed(st: MekModState, slot_id: u16) -> bool {
                 sem.input == .Some(slot_id) || sem.output == .Some(slot_id)
             } else if sid == .DigitalMiner {
                 slot_id < MMH_MINER_INV_SLOTS.to_u16()
+            } else if sid == .FusionReactor {
+                slot_id == 0u16
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
                 sem.input == .Some(slot_id)
@@ -8407,6 +8414,21 @@ priv fn mmh_pull_active_machine_slots(mut st: MekModState, scr: MekScreenRef, in
                         mi += 1u64
                     }
                 }
+            } else if sid == .FusionReactor {
+                let idx: u64 = mmh_select_idx(st.multiblocks.fusions.len(), st.selected_id)
+                if idx != MMH_INDEX_NONE {
+                    st.ui.active_session_has_backing = true
+                    let fus: FusionReactor = st.multiblocks.fusions[idx]
+                    let cur: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, 0u16)
+                    if fus.hohlraum_loaded {
+                        if storage.SlotStack.is_empty(cur) || !mmh_is_hohlraum_item(cur.item_hash) {
+                            let hs: storage.SlotStack = storage.SlotStack.new(content.id_hash(MEKGEN_NS, "hohlraum"), 1i32, 1i32, 0u32)
+                            mmh_sync_slot_if_changed(mut st.ui.active_session, 0u16, hs)
+                        }
+                    } else if !storage.SlotStack.is_empty(cur) {
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, 0u16, storage.SlotStack.empty())
+                    }
+                }
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
                 if idx != MMH_INDEX_NONE {
@@ -8569,6 +8591,21 @@ priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                         mi += 1u64
                     }
                 }
+            } else if sid == .FusionReactor {
+                let idx: u64 = mmh_select_idx(st.multiblocks.fusions.len(), st.selected_id)
+                if idx != MMH_INDEX_NONE {
+                    st.ui.active_session_has_backing = true
+                    let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, 0u16)
+                    let fus: FusionReactor = st.multiblocks.fusions[idx]
+                    if !storage.SlotStack.is_empty(s) && mmh_is_hohlraum_item(s.item_hash) {
+                        let _: bool = FusionReactor.load_hohlraum(mut fus)
+                    } else if storage.SlotStack.is_empty(s) {
+                        fus.hohlraum_loaded = false
+                    }
+                    st.multiblocks.fusions[idx] = fus
+                }
+            } else if sid == .DynamicTank {
+                let _: bool = mmh_process_active_mb_fluid_slots(mut st)
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
                 if idx != MMH_INDEX_NONE {
@@ -8649,9 +8686,205 @@ priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                     st.robit_aux[ridx].repair_output = storage.ContainerSession.get_slot(st.ui.active_session, MSE_ROBIT_SLOT_REPAIR_OUT)
                 }
             },
+            .ThermalEvaporation => {
+                let _: bool = mmh_process_active_mb_fluid_slots(mut st)
+            },
             _ => {},
         },
     }
+}
+
+priv const MMH_BUCKET_DROPLETS: i64 = 1_000i64 * MMH_DROPLETS_PER_MB
+
+priv fn mmh_item_matches_id(item_hash: u64, ns: str, path: str) -> bool {
+    if item_hash == 0u64 {
+        return false
+    }
+    if item_hash == content.id_hash(ns, path) {
+        return true
+    }
+    fac_key_matches_exact(recipe_item_key(ns, path).bits, item_hash, false)
+}
+
+priv fn mmh_is_hohlraum_item(item_hash: u64) -> bool {
+    mmh_item_matches_id(item_hash, MEKGEN_NS, "hohlraum")
+}
+
+priv fn mmh_is_empty_bucket(item_hash: u64) -> bool {
+    mmh_item_matches_id(item_hash, MC_NS, "bucket")
+}
+
+priv fn mmh_bucket_to_fluid_id(item_hash: u64) -> Option<u16> {
+    if item_hash == 0u64 {
+        return .None
+    }
+    if mmh_item_matches_id(item_hash, MC_NS, "water_bucket") {
+        return .Some(FLUID_WATER)
+    }
+    if mmh_item_matches_id(item_hash, MC_NS, "lava_bucket") {
+        return .Some(FLUID_LAVA)
+    }
+    let fid: u16 = 3u16
+    while fid <= 23u16 {
+        if fluid_registry_id(fid) is .Some(pair) {
+            let bpath: str = "${pair.1}_bucket"
+            if mmh_item_matches_id(item_hash, pair.0, bpath) {
+                return .Some(fid)
+            }
+        }
+        fid += 1u16
+    }
+    .None
+}
+
+priv fn mmh_fluid_id_to_bucket_hash(fid: u16) -> Option<u64> {
+    if fid == FLUID_WATER {
+        return .Some(content.id_hash(MC_NS, "water_bucket"))
+    }
+    if fid == FLUID_LAVA {
+        return .Some(content.id_hash(MC_NS, "lava_bucket"))
+    }
+    if fid >= 3u16 && fid <= 23u16 {
+        if fluid_registry_id(fid) is .Some(pair) {
+            let bpath: str = "${pair.1}_bucket"
+            return .Some(content.id_hash(pair.0, bpath))
+        }
+    }
+    .None
+}
+
+priv fn mmh_slot_can_accept_one(out_ss: storage.SlotStack, item_hash: u64, max_stack: i32) -> bool {
+    if storage.SlotStack.is_empty(out_ss) {
+        return true
+    }
+    out_ss.item_hash == item_hash && out_ss.meta_id == 0u32 && out_ss.count < max_stack
+}
+
+priv fn mmh_slot_dec_one(ss: storage.SlotStack) -> storage.SlotStack {
+    if ss.count <= 1i32 {
+        storage.SlotStack.empty()
+    } else {
+        storage.SlotStack.new(ss.item_hash, ss.count - 1i32, ss.max_stack, ss.meta_id)
+    }
+}
+
+priv fn mmh_slot_inc_one(out_ss: storage.SlotStack, item_hash: u64, max_stack: i32) -> storage.SlotStack {
+    if storage.SlotStack.is_empty(out_ss) {
+        storage.SlotStack.new(item_hash, 1i32, max_stack, 0u32)
+    } else {
+        storage.SlotStack.new(item_hash, out_ss.count + 1i32, max_stack, 0u32)
+    }
+}
+
+priv fn mmh_process_active_mb_fluid_slots(mut st: MekModState) -> bool {
+    if !st.ui.has_active_session {
+        return false
+    }
+    let .Some(scr) = st.ui.active_screen_ref else {
+        return false
+    }
+    let empty_bkt: u64 = content.id_hash(MC_NS, "bucket")
+    if scr == .Core(.DynamicTank) {
+        let idx: u64 = mmh_select_idx(st.multiblocks.tanks.len(), st.selected_id)
+        if idx == MMH_INDEX_NONE {
+            return false
+        }
+        let .Some(in_idx) = mek_screen_slot_index_by_id(.DynamicTank, "input") else {
+            return false
+        }
+        let .Some(out_idx) = mek_screen_slot_index_by_id(.DynamicTank, "output") else {
+            return false
+        }
+        let in_ss: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, in_idx)
+        if storage.SlotStack.is_empty(in_ss) || in_ss.meta_id != 0u32 {
+            return false
+        }
+        let out_ss: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, out_idx)
+        let t: DynamicTank = st.multiblocks.tanks[idx]
+        if !MbRecord.can_tick(t.record) {
+            return false
+        }
+        let mode: u8 = if st.ui.machine_fill_mode < MEK_FILL_MODE_COUNT { st.ui.machine_fill_mode } else { MEK_FILL_BOTH }
+        let allow_empty: bool = mode == MEK_FILL_BOTH || mode == MEK_FILL_EMPTY
+        let allow_fill: bool = mode == MEK_FILL_BOTH || mode == MEK_FILL_FILL
+        if allow_empty && mmh_bucket_to_fluid_id(in_ss.item_hash) is .Some(fid) {
+            let can_kind: bool = t.content_kind == TANK_CONTENT_EMPTY || (t.content_kind == TANK_CONTENT_FLUID && t.content_id == fid)
+            let space: i64 = if t.capacity > t.amount { t.capacity - t.amount } else { 0i64 }
+            if can_kind && space >= MMH_BUCKET_DROPLETS && mmh_slot_can_accept_one(out_ss, empty_bkt, 16i32) {
+                let added: i64 = DynamicTank.insert_fluid(mut t, fid, MMH_BUCKET_DROPLETS)
+                if added == MMH_BUCKET_DROPLETS {
+                    st.multiblocks.tanks[idx] = t
+                    let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, in_idx, mmh_slot_dec_one(in_ss))
+                    let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, out_idx, mmh_slot_inc_one(out_ss, empty_bkt, 16i32))
+                    return true
+                }
+            }
+        } else if allow_fill && mmh_is_empty_bucket(in_ss.item_hash) {
+            if t.content_kind == TANK_CONTENT_FLUID && t.amount >= MMH_BUCKET_DROPLETS {
+                let fid: u16 = t.content_id
+                if mmh_fluid_id_to_bucket_hash(fid) is .Some(filled_h) {
+                    if mmh_slot_can_accept_one(out_ss, filled_h, 1i32) {
+                        let took: i64 = DynamicTank.extract_fluid(mut t, fid, MMH_BUCKET_DROPLETS)
+                        if took == MMH_BUCKET_DROPLETS {
+                            st.multiblocks.tanks[idx] = t
+                            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, in_idx, mmh_slot_dec_one(in_ss))
+                            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, out_idx, mmh_slot_inc_one(out_ss, filled_h, 1i32))
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if scr == .Ext(.ThermalEvaporation) {
+        let idx: u64 = mmh_select_idx(st.multiblocks.evaps.len(), st.selected_id)
+        if idx == MMH_INDEX_NONE {
+            return false
+        }
+        let ev: EvapWrap = st.multiblocks.evaps[idx]
+        if !MbRecord.can_tick(ev.record) {
+            return false
+        }
+        let changed: bool = false
+        let s0: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, 0u16)
+        let s1: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, 1u16)
+        if !storage.SlotStack.is_empty(s0) && s0.meta_id == 0u32 {
+            if mmh_bucket_to_fluid_id(s0.item_hash) is .Some(fid) {
+                let space: i64 = if ev.inner.input_cap > ev.inner.input { ev.inner.input_cap - ev.inner.input } else { 0i64 }
+                if EvapWrap.can_accept_input(ev, fid) && space >= MMH_BUCKET_DROPLETS && mmh_slot_can_accept_one(s1, empty_bkt, 16i32) {
+                    let added: i64 = EvapWrap.insert_input(mut ev, fid, MMH_BUCKET_DROPLETS)
+                    if added == MMH_BUCKET_DROPLETS {
+                        let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, 0u16, mmh_slot_dec_one(s0))
+                        let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, 1u16, mmh_slot_inc_one(s1, empty_bkt, 16i32))
+                        changed = true
+                    }
+                }
+            }
+        }
+        let s2: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, 2u16)
+        let s3: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, 3u16)
+        if !storage.SlotStack.is_empty(s2) && s2.meta_id == 0u32 && mmh_is_empty_bucket(s2.item_hash) {
+            if ev.inner.output >= MMH_BUCKET_DROPLETS {
+                let out_fid: u16 = EvapWrap.output_fluid_id(ev)
+                if mmh_fluid_id_to_bucket_hash(out_fid) is .Some(filled_h) {
+                    if mmh_slot_can_accept_one(s3, filled_h, 1i32) {
+                        let took: i64 = EvapWrap.extract_output(mut ev, MMH_BUCKET_DROPLETS)
+                        if took == MMH_BUCKET_DROPLETS {
+                            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, 2u16, mmh_slot_dec_one(s2))
+                            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, 3u16, mmh_slot_inc_one(s3, filled_h, 1i32))
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            st.multiblocks.evaps[idx] = ev
+        }
+        return changed
+    }
+    false
 }
 
 priv fn mmh_push_active_player_inv_back(mut st: MekModState, base: u16) {
@@ -9005,6 +9238,7 @@ pub fn mek_apply_active_slot_click(
     let guard_fold: bool = st.ui.can_reach
         && mmh_screen_has_backing(st, scr)
         && mmh_click_has_unfoldable_candidate(mut st, scr, slot_id, action, param)
+    let guard_fusion: bool = st.ui.can_reach && scr == .Core(.FusionReactor)
     if guard_fold
         && action == .QuickCraft
         && slot_id >= 0i32
@@ -9015,11 +9249,21 @@ pub fn mek_apply_active_slot_click(
         st.ui.last_slot_click = .Some(nc)
         return .Some(nc)
     }
+    if guard_fusion
+        && action == .QuickCraft
+        && slot_id == 0i32
+        && !storage.SlotStack.is_empty(st.ui.active_session.carried)
+        && !mmh_is_hohlraum_item(st.ui.active_session.carried.item_hash)
+    {
+        let nc: storage.ClickResult = mmh_click_no_change(rev)
+        st.ui.last_slot_click = .Some(nc)
+        return .Some(nc)
+    }
     let prev_slots: Vec<storage.SlotStack> = Vec.new<storage.SlotStack>()
     let prev_dirty: Vec<u16> = Vec.new<u16>()
     let prev_dropped: Vec<storage.SlotStack> = Vec.new<storage.SlotStack>()
     let prev_carried: storage.SlotStack = st.ui.active_session.carried
-    if guard_fold {
+    if guard_fold || guard_fusion {
         let si: u64 = 0u64
         while si < st.ui.active_session.slots.len() {
             prev_slots.push(st.ui.active_session.slots[si])
@@ -9045,10 +9289,16 @@ pub fn mek_apply_active_slot_click(
         st.ui.is_creative,
         st.ui.can_reach,
     )
-    if guard_fold && cr.changed {
+    if (guard_fold || guard_fusion) && cr.changed {
         let collided: bool = false
+        if guard_fusion && st.ui.active_session.slots.len() > 0u64 {
+            let s0: storage.SlotStack = st.ui.active_session.slots[0u64]
+            if !storage.SlotStack.is_empty(s0) && !mmh_is_hohlraum_item(s0.item_hash) {
+                collided = true
+            }
+        }
         let si: u64 = 0u64
-        while si < st.ui.active_session.slots.len() {
+        while !collided && guard_fold && si < st.ui.active_session.slots.len() {
             if mmh_is_session_slot_folded_backed(st, scr, si.to_u16()) {
                 let after_ss: storage.SlotStack = st.ui.active_session.slots[si]
                 let before_ss: storage.SlotStack = if si < prev_slots.len() {

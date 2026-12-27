@@ -2538,6 +2538,9 @@ priv fn mg_map_slot_spec(screen: MekScreenId, sc: MekSlotCoord) -> (storage.Slot
 /// Number of backed output/buffer slots in a Digital Miner `ContainerSession` (`27`).
 pub const MEK_MINER_SESSION_SLOTS: u16 = 27u16
 
+/// Number of backed controller slots in a Fusion Reactor `ContainerSession` (`1`, Hohlraum).
+pub const MEK_FUSION_SESSION_SLOTS: u16 = 1u16
+
 /// Returns the number of tile/container slots (before the 36-slot player inventory) in a
 /// `storage.ContainerSession` built for `screen` with `lanes` (used only for `.Factory`).
 pub fn mek_session_container_slot_count(screen: MekScreenId, lanes: u8) -> u16 {
@@ -2550,6 +2553,9 @@ pub fn mek_session_container_slot_count(screen: MekScreenId, lanes: u8) -> u16 {
     }
     if screen == .DigitalMiner {
         return MEK_MINER_SESSION_SLOTS
+    }
+    if screen == .FusionReactor {
+        return MEK_FUSION_SESSION_SLOTS
     }
     let spec: MekScreenSpec = mek_screen_spec(screen)
     let upg: u16 = if spec.supports_upgrades { MEK_UPGRADE_SLOTS } else { 0u16 }
@@ -2572,6 +2578,9 @@ pub fn mek_session_upgrade_slot_base(screen: MekScreenId, lanes: u8) -> Option<u
 pub fn mek_session_player_inv_base(screen: MekScreenId, lanes: u8) -> Option<u16> {
     if screen == .DigitalMiner {
         return .Some(MEK_MINER_SESSION_SLOTS)
+    }
+    if screen == .FusionReactor {
+        return .Some(MEK_FUSION_SESSION_SLOTS)
     }
     let spec: MekScreenSpec = mek_screen_spec(screen)
     if !spec.has_player_inv {
@@ -2668,6 +2677,8 @@ pub fn mek_create_container_session(
             let _: u16 = storage.ContainerSession.add_slot(mut s, .MachineInput, MEK_GRP_OUTPUT, 8i16 + col * 18i16 + 1i16, 78i16 + row * 18i16 + 1i16, 64i32, 0u64)
             mi += 1u16
         }
+    } else if screen == .FusionReactor {
+        let _: u16 = storage.ContainerSession.add_slot(mut s, .MachineInput, MEK_GRP_INPUT, 195i16, 25i16, 1i32, 0u64)
     } else {
         let slots: Vec<MekSlotCoord> = mek_screen_slots(screen)
         let i: u64 = 0u64
@@ -2687,16 +2698,28 @@ pub fn mek_create_container_session(
         }
     }
 
-    if spec.has_player_inv || screen == .DigitalMiner {
+    if spec.has_player_inv || screen == .DigitalMiner || screen == .FusionReactor {
         let inv_x: i16 = if screen == .Factory && mek_gui_normalize_lanes(lanes) >= 9u8 {
             27i16
-        } else if screen == .DigitalMiner {
+        } else if screen == .DigitalMiner || screen == .FusionReactor {
             43i16
         } else {
             spec.inv_origin_x
         }
-        let inv_y: i16 = if screen == .DigitalMiner { 149i16 } else { spec.inv_origin_y }
-        let hotbar_y: i16 = if screen == .DigitalMiner { 207i16 } else { spec.hotbar_origin_y }
+        let inv_y: i16 = if screen == .DigitalMiner {
+            149i16
+        } else if screen == .FusionReactor {
+            129i16
+        } else {
+            spec.inv_origin_y
+        }
+        let hotbar_y: i16 = if screen == .DigitalMiner {
+            207i16
+        } else if screen == .FusionReactor {
+            187i16
+        } else {
+            spec.hotbar_origin_y
+        }
         let i: u64 = 0u64
         while i < kit_vanilla.INV_SLOT_COUNT {
             if i < 27u64 {
