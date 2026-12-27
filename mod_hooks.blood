@@ -941,6 +941,8 @@ pub struct MekModState {
     pub portable_teleporter: PortableTeleporter,
     /// Placed standalone tiered `FluidTank` and `ChemicalTank` states indexed by `world_payload`.
     pub standalone_tanks: Vec<MekStandaloneTank>,
+    /// Packed per-tank `(fill_mode & 0x0F) | ((dump_mode & 0x0F) << 4)` aligned with `standalone_tanks`.
+    pub standalone_tank_modes: Vec<u8>,
     /// Stored `MTLV` snapshots for placed `mekanism:cardboard_box` blocks.
     pub cardboard_boxes: Vec<MekCardboardEntry>,
     /// Reusable empty dropped-item scratch slice passed to `robit_step_live` during `mek_on_server_tick`.
@@ -1874,6 +1876,7 @@ pub fn MekModState.new() -> MekModState {
         next_tp_pad_id: 1u64,
         portable_teleporter: PortableTeleporter.new(0u64, MMH_LOCAL_PLAYER_ID),
         standalone_tanks: Vec.new<MekStandaloneTank>(),
+        standalone_tank_modes: Vec.new<u8>(),
         cardboard_boxes: Vec.new<MekCardboardEntry>(),
         dropped_scratch: Vec.new<DroppedItem>(),
         last_robit_tick: std.u64.MAX,
@@ -3112,6 +3115,112 @@ priv fn mmh_step_live_machines_pre(mut pool: MekMachinePool, recipes: craft.Reci
     }
 }
 
+priv fn mmh_tank_fill_mode(st: MekModState, idx: u64) -> u8 {
+    if idx < st.standalone_tank_modes.len() {
+        (st.standalone_tank_modes[idx] & 0x0Fu8) % MEK_FILL_MODE_COUNT
+    } else {
+        MEK_FILL_BOTH
+    }
+}
+
+priv fn mmh_tank_dump_mode(st: MekModState, idx: u64) -> u8 {
+    if idx < st.standalone_tank_modes.len() {
+        ((st.standalone_tank_modes[idx] >> 4u8) & 0x0Fu8) % MEK_GUI_VENT_MODE_COUNT
+    } else {
+        MEK_GUI_VENT_IDLE
+    }
+}
+
+priv fn mmh_ensure_tank_modes_len(mut st: MekModState, target_len: u64) {
+    while st.standalone_tank_modes.len() < target_len {
+        st.standalone_tank_modes.push(0u8)
+    }
+}
+
+priv fn mmh_set_tank_fill_mode(mut st: MekModState, idx: u64, mode: u8) {
+    if idx >= st.standalone_tanks.len() {
+        return
+    }
+    mmh_ensure_tank_modes_len(mut st, st.standalone_tanks.len())
+    let dm: u8 = st.standalone_tank_modes[idx] & 0xF0u8
+    st.standalone_tank_modes[idx] = dm | (mode % MEK_FILL_MODE_COUNT)
+}
+
+priv fn mmh_set_tank_dump_mode(mut st: MekModState, idx: u64, mode: u8) {
+    if idx >= st.standalone_tanks.len() {
+        return
+    }
+    mmh_ensure_tank_modes_len(mut st, st.standalone_tanks.len())
+    let fm: u8 = st.standalone_tank_modes[idx] & 0x0Fu8
+    st.standalone_tank_modes[idx] = fm | ((mode % MEK_GUI_VENT_MODE_COUNT) << 4u8)
+}
+
+priv fn mmh_apply_tank_dump_value(key: u64, mb: i64, cap: i64, mode: u8) -> (u64, i64) {
+    if mode == MEK_GUI_VENT_DUMPING {
+        return (0u64, 0i64)
+    }
+    if mode == MEK_GUI_VENT_DUMP_EXCESS && cap > 0i64 {
+        let headroom: i64 = if cap / 10i64 > 1i64 { cap / 10i64 } else { 1i64 }
+        let keep: i64 = if cap > headroom { cap - headroom } else { 0i64 }
+        if mb > keep {
+            return if keep <= 0i64 { (0u64, 0i64) } else { (key, keep) }
+        }
+    }
+    (key, mb)
+}
+
+priv fn mmh_step_dump_modes(mut st: MekModState) {
+    let mn: u64 = st.machines.kind.len()
+    let m: u64 = 0u64
+    while m < mn {
+        let k: MekMachineKind = st.machines.kind[m]
+        if k == .ElectrolyticSeparator || k == .PressurizedReaction || k == .ChemicalInfuser {
+            if m < st.machines.dump_mode_left.len() {
+                let dl: u8 = st.machines.dump_mode_left[m]
+                if dl != MEK_GUI_VENT_IDLE && st.machines.chem_out_mb[m] > 0i64 {
+                    let (nk, nm): (u64, i64) = mmh_apply_tank_dump_value(
+                        st.machines.chem_out_key[m],
+                        st.machines.chem_out_mb[m],
+                        st.machines.chem_out_cap[m],
+                        dl,
+                    )
+                    st.machines.chem_out_key[m] = nk
+                    st.machines.chem_out_mb[m] = nm
+                }
+            }
+            if k == .ElectrolyticSeparator && m < st.machines.dump_mode_right.len() {
+                let dr: u8 = st.machines.dump_mode_right[m]
+                if dr != MEK_GUI_VENT_IDLE && st.machines.chem_out2_mb[m] > 0i64 {
+                    let (nk2, nm2): (u64, i64) = mmh_apply_tank_dump_value(
+                        st.machines.chem_out2_key[m],
+                        st.machines.chem_out2_mb[m],
+                        st.machines.chem_out2_cap[m],
+                        dr,
+                    )
+                    st.machines.chem_out2_key[m] = nk2
+                    st.machines.chem_out2_mb[m] = nm2
+                }
+            }
+        }
+        m += 1u64
+    }
+    let tn: u64 = st.standalone_tanks.len()
+    let tmn: u64 = st.standalone_tank_modes.len()
+    let ti: u64 = 0u64
+    while ti < tn && ti < tmn {
+        let tk: MekStandaloneTank = st.standalone_tanks[ti]
+        if tk.is_chemical && tk.tier != 4u8 && tk.amount_mb > 0i64 {
+            let dm: u8 = ((st.standalone_tank_modes[ti] >> 4u8) & 0x0Fu8) % MEK_GUI_VENT_MODE_COUNT
+            if dm != MEK_GUI_VENT_IDLE {
+                let (nk, nm): (u64, i64) = mmh_apply_tank_dump_value(tk.content_key, tk.amount_mb, tk.capacity_mb, dm)
+                st.standalone_tanks[ti].content_key = nk
+                st.standalone_tanks[ti].amount_mb = nm
+            }
+        }
+        ti += 1u64
+    }
+}
+
 priv fn mmh_step_energy_cubes(mut pool: EnergyCubePool) {
     let n: u64 = pool.cubes.len()
     let i: u64 = 0u64
@@ -4106,6 +4215,7 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                     amount_mb: 0i64,
                     capacity_mb: mmh_standalone_tank_cap(is_chem, tier_u8),
                 })
+                mmh_ensure_tank_modes_len(mut st, st.standalone_tanks.len())
                 idx
             } else if kind == .AdvancedSolarGenerator {
                 let idx: u32 = st.advanced_solars.len().to_u32()
@@ -4208,6 +4318,9 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                     }
                 } else if kind == .FluidTank || kind == .ChemicalTank {
                     let _: Option<MekStandaloneTank> = try { .Some(st.standalone_tanks.pop()?) } catch { std.NotFound { .. } => .None }
+                    while st.standalone_tank_modes.len() > st.standalone_tanks.len() {
+                        let _: Option<u8> = try { .Some(st.standalone_tank_modes.pop()?) } catch { std.NotFound { .. } => .None }
+                    }
                 } else if kind == .AdvancedSolarGenerator {
                     let _: Option<MekAdvancedSolarState> = try { .Some(st.advanced_solars.pop()?) } catch { std.NotFound { .. } => .None }
                 } else if kind == .Laser {
@@ -5018,6 +5131,13 @@ pub fn mek_on_block_break(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32)
                 let last: u64 = st.standalone_tanks.len() - 1u64
                 let moved_is_chem: bool = st.standalone_tanks[last].is_chemical
                 let _: Option<MekStandaloneTank> = try { .Some(st.standalone_tanks.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
+                if pu < st.standalone_tank_modes.len() {
+                    if st.standalone_tank_modes.len() <= last {
+                        st.standalone_tank_modes[pu] = 0u8
+                    } else {
+                        let _: Option<u8> = try { .Some(st.standalone_tank_modes.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
+                    }
+                }
                 if pu < last {
                     let moved_bk: MekBlockKind = if moved_is_chem { .ChemicalTank } else { .FluidTank }
                     mmh_remap_payload_by_kind(mut st, moved_bk, last.to_u32(), payload)
@@ -7205,6 +7325,7 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool, step_ro
         mmh_step_live_machines_pre(mut st.machines, st.recipes)
         step_all(mut st.machines, st.recipes, st.env)
     }
+    mmh_step_dump_modes(mut st)
     mmh_step_energy_cubes(mut st.energy_cubes)
 
     let mi: u64 = 0u64
@@ -10293,6 +10414,7 @@ priv fn mmh_resync_companion_pools_after_load(mut st: MekModState, from_mtlv: bo
     }
     if !from_mtlv || st.standalone_tanks.len() == 0u64 {
         st.standalone_tanks.clear()
+        st.standalone_tank_modes.clear()
     }
     if !from_mtlv || st.cardboard_boxes.len() == 0u64 {
         st.cardboard_boxes.clear()
@@ -10417,6 +10539,7 @@ priv fn mmh_resync_companion_pools_after_load(mut st: MekModState, from_mtlv: bo
                         amount_mb: 0i64,
                         capacity_mb: mmh_standalone_tank_cap(is_chem, tu),
                     })
+                    mmh_ensure_tank_modes_len(mut st, st.standalone_tanks.len())
                 }
             } else if bk == .AdvancedSolarGenerator {
                 if !from_mtlv || pu >= st.advanced_solars.len() {

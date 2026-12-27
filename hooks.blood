@@ -5390,6 +5390,8 @@ pub struct MekLiveState {
     priv laser_dig: Map<world_pool.DimPos, MhkLaserDig>,
     priv laser_amp_rs_out: Map<world_pool.DimPos, u8>,
     priv robit_owners: Map<u64, u32>,
+    priv anchored_chunks: Vec<(i32, i32, i32)>,
+    priv anchor_tickets_dirty: bool,
 }
 
 /// Creates a fresh empty `MekLiveState`.
@@ -5507,6 +5509,8 @@ pub fn MekLiveState.new() -> MekLiveState {
         laser_dig: Map.new<world_pool.DimPos, MhkLaserDig>(),
         laser_amp_rs_out: Map.new<world_pool.DimPos, u8>(),
         robit_owners: Map.new<u64, u32>(),
+        anchored_chunks: Vec.new<(i32, i32, i32)>(),
+        anchor_tickets_dirty: true,
     }
 }
 
@@ -7290,6 +7294,25 @@ priv fn mhk_robit_sync_host_entity(
     false
 }
 
+priv const MHK_ANCHOR_TICKET_TICKS: u32 = 400u32
+priv const MHK_ANCHOR_REFRESH_INTERVAL: u64 = 100u64
+
+priv fn mhk_floor_div_16(v: i32) -> i32 {
+    if v >= 0i32 { v / 16i32 } else { (v + 1i32) / 16i32 - 1i32 }
+}
+
+priv fn mhk_chunk_list_contains(xs: [(i32, i32, i32)], dim: i32, cx: i32, cz: i32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let (d, x, z): (i32, i32, i32) = xs[i]
+        if d == dim && x == cx && z == cz {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn mhk_step_robits_live(mut live: MekLiveState) -> (bool, Vec<i64>) needs { marrow.WorldRead, marrow.WorldWrite } {
     if live.state.last_robit_tick == live.state.tick {
         return (false, Vec.new<i64>())
@@ -7581,6 +7604,190 @@ priv fn mhk_read_slot_mcp_data(live: MekLiveState, meta: u32) -> Option<MekItemM
     .None
 }
 
+priv fn mhk_has_any_anchor_upgrade(st: MekModState) -> bool {
+    let mi: u64 = 0u64
+    while mi < st.machines.upgrades.len() {
+        if MekMachinePool.is_chunk_anchored(st.machines, mi) {
+            return true
+        }
+        mi += 1u64
+    }
+    let di: u64 = 0u64
+    while di < st.miners.len() {
+        if st.miners[di].upgrades.anchor > 0u8 {
+            return true
+        }
+        di += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < st.assemblicators.len() {
+        if st.assemblicators[ai].upgrades.anchor > 0u8 {
+            return true
+        }
+        ai += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < st.pumps.len() {
+        if st.pumps[pi].upgrades.anchor > 0u8 {
+            return true
+        }
+        pi += 1u64
+    }
+    false
+}
+
+priv fn mhk_push_anchor_chunk(mut out: Vec<(i32, i32, i32)>, dim: i32, bx: i32, bz: i32) {
+    let cx: i32 = mhk_floor_div_16(bx)
+    let cz: i32 = mhk_floor_div_16(bz)
+    if !marrow.chunk_ticket_ticking_args_valid(cx, cz, 0u8, MHK_ANCHOR_TICKET_TICKS) {
+        return
+    }
+    if !mhk_chunk_list_contains(out.view_of(), dim, cx, cz) {
+        out.push((dim, cx, cz))
+    }
+}
+
+priv fn mhk_sync_anchor_chunk_tickets(mut live: MekLiveState) needs { marrow.WorldWrite } {
+    let due: bool = live.anchor_tickets_dirty
+        || (live.state.tick % MHK_ANCHOR_REFRESH_INTERVAL == 0u64)
+    if !due {
+        return
+    }
+    live.anchor_tickets_dirty = false
+    let any_now: bool = mhk_has_any_anchor_upgrade(live.state)
+    if !any_now && live.anchored_chunks.is_empty() {
+        return
+    }
+    let desired: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
+    if any_now {
+        let mi: u64 = 0u64
+        while mi < live.state.machines.upgrades.len() {
+            if MekMachinePool.is_chunk_anchored(live.state.machines, mi) {
+                mhk_push_anchor_chunk(
+                    mut desired,
+                    live.state.machines.dim[mi],
+                    live.state.machines.pos_x[mi],
+                    live.state.machines.pos_z[mi],
+                )
+            }
+            mi += 1u64
+        }
+        let wn: u64 = live.state.world_pool.dense_kind.len()
+        let wi: u64 = 0u64
+        while wi < wn && wi < live.state.world_payload.len() && wi < live.state.world_pool.dense_pos.len() {
+            if mek_block_kind_from_u16(live.state.world_pool.dense_kind[wi]) is .Some(bk) {
+                let pu: u64 = live.state.world_payload[wi].to_u64()
+                let anchored: bool = match bk {
+                    .DigitalMiner => pu < live.state.miners.len() && live.state.miners[pu].upgrades.anchor > 0u8,
+                    .FormulaicAssemblicator => pu < live.state.assemblicators.len() && live.state.assemblicators[pu].upgrades.anchor > 0u8,
+                    .ElectricPump | .FluidicPlenisher => pu < live.state.pumps.len() && live.state.pumps[pu].upgrades.anchor > 0u8,
+                    _ => false,
+                }
+                if anchored {
+                    let p: world_pool.DimPos = live.state.world_pool.dense_pos[wi]
+                    mhk_push_anchor_chunk(mut desired, p.dim, p.x, p.z)
+                }
+            }
+            wi += 1u64
+        }
+    }
+    let oi: u64 = 0u64
+    while oi < live.anchored_chunks.len() {
+        let (od, ocx, ocz): (i32, i32, i32) = live.anchored_chunks[oi]
+        if !mhk_chunk_list_contains(desired.view_of(), od, ocx, ocz) {
+            let _: bool = marrow.WorldWrite.chunk_ticket_ticking(od, ocx, ocz, 0u8, 0u32)
+        }
+        oi += 1u64
+    }
+    let active: Vec<(i32, i32, i32)> = Vec.with_capacity<(i32, i32, i32)>(desired.len())
+    let ni: u64 = 0u64
+    while ni < desired.len() {
+        let (nd, ncx, ncz): (i32, i32, i32) = desired[ni]
+        if marrow.WorldWrite.chunk_ticket_ticking(nd, ncx, ncz, 0u8, MHK_ANCHOR_TICKET_TICKS) {
+            active.push((nd, ncx, ncz))
+        }
+        ni += 1u64
+    }
+    live.anchored_chunks = move active
+}
+
+@derive(Copy, Eq)
+priv struct MhkChargeSpec {
+    pub kind: MekItemMcpKind,
+    pub base_cap: i64,
+    pub max_rate: i64,
+    pub sub_byte: u8,
+    pub is_creative_cube: bool,
+}
+
+priv fn mhk_is_mek_item_base(base_bits: u64, name: str) -> bool {
+    base_bits == recipe_mek_key(name) || base_bits == content.id_hash(MEK_NS, name)
+}
+
+priv fn mhk_chargeable_item_spec(base_bits: u64) -> Option<MhkChargeSpec> {
+    if base_bits == 0u64 {
+        return .None
+    }
+    if mhk_is_mek_item_base(base_bits, "energy_tablet") {
+        return .Some(MhkChargeSpec { kind: .Generic, base_cap: ENERGY_TABLET_CAP_FE, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "atomic_disassembler") {
+        return .Some(MhkChargeSpec { kind: .AtomicDisassembler, base_cap: ATOMIC_DISASSEMBLER_CAP_FE, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "configurator") {
+        return .Some(MhkChargeSpec { kind: .Configurator, base_cap: CONFIGURATOR_ENERGY_CAP, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "electric_bow") {
+        return .Some(MhkChargeSpec { kind: .Generic, base_cap: ELECTRIC_BOW_CAP_FE, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "free_runners") || mhk_is_mek_item_base(base_bits, "free_runners_armored") {
+        return .Some(MhkChargeSpec { kind: .Generic, base_cap: FREE_RUNNERS_CAP_FE, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "network_reader") {
+        return .Some(MhkChargeSpec { kind: .Generic, base_cap: NETWORK_READER_CAP_FE, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "seismic_reader") {
+        return .Some(MhkChargeSpec { kind: .Generic, base_cap: SEISMIC_READER_CAP_FE, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "portable_teleporter") {
+        return .Some(MhkChargeSpec { kind: .PortableTeleporter, base_cap: PORTABLE_TELEPORTER_CAP_FE, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "robit") {
+        return .Some(MhkChargeSpec { kind: .Robit, base_cap: ROBIT_DEFAULT_ENERGY_CAP, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "meka_tool") {
+        return .Some(MhkChargeSpec { kind: .MekaTool, base_cap: MEKATOOL_BASE_ENERGY_CAP, max_rate: resource.I64_MAX, sub_byte: 0u8, is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "mekasuit_helmet") {
+        return .Some(MhkChargeSpec { kind: .MekaSuit, base_cap: MEKASUIT_BASE_CAP_FE, max_rate: resource.I64_MAX, sub_byte: MEKASUIT_HELMET.to_u8(), is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "mekasuit_bodyarmor") {
+        return .Some(MhkChargeSpec { kind: .MekaSuit, base_cap: MEKASUIT_BASE_CAP_FE, max_rate: resource.I64_MAX, sub_byte: MEKASUIT_CHEST.to_u8(), is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "mekasuit_pants") {
+        return .Some(MhkChargeSpec { kind: .MekaSuit, base_cap: MEKASUIT_BASE_CAP_FE, max_rate: resource.I64_MAX, sub_byte: MEKASUIT_LEGS.to_u8(), is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "mekasuit_boots") {
+        return .Some(MhkChargeSpec { kind: .MekaSuit, base_cap: MEKASUIT_BASE_CAP_FE, max_rate: resource.I64_MAX, sub_byte: MEKASUIT_BOOTS.to_u8(), is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "basic_energy_cube") {
+        return .Some(MhkChargeSpec { kind: .EnergyCube, base_cap: energy_cube_cap(.Basic), max_rate: energy_cube_rate(.Basic), sub_byte: tier_to_u8(.Basic), is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "advanced_energy_cube") {
+        return .Some(MhkChargeSpec { kind: .EnergyCube, base_cap: energy_cube_cap(.Advanced), max_rate: energy_cube_rate(.Advanced), sub_byte: tier_to_u8(.Advanced), is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "elite_energy_cube") {
+        return .Some(MhkChargeSpec { kind: .EnergyCube, base_cap: energy_cube_cap(.Elite), max_rate: energy_cube_rate(.Elite), sub_byte: tier_to_u8(.Elite), is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "ultimate_energy_cube") {
+        return .Some(MhkChargeSpec { kind: .EnergyCube, base_cap: energy_cube_cap(.Ultimate), max_rate: energy_cube_rate(.Ultimate), sub_byte: tier_to_u8(.Ultimate), is_creative_cube: false })
+    }
+    if mhk_is_mek_item_base(base_bits, "creative_energy_cube") {
+        return .Some(MhkChargeSpec { kind: .EnergyCube, base_cap: resource.I64_MAX, max_rate: resource.I64_MAX, sub_byte: tier_to_u8(.Creative), is_creative_cube: true })
+    }
+    .None
+}
+
 priv fn mhk_charge_player_slot(
     mut live: MekLiveState,
     pid: u32,
@@ -7818,6 +8025,200 @@ priv fn mhk_step_chargepads_players_live(
             live.state.chargepads[ci].active = false
         }
         ci += 1u64
+    }
+    changed
+}
+
+priv fn mhk_step_energy_cube_slot(
+    mut live: MekLiveState,
+    cube_idx: u64,
+    slot: u64,
+    is_charge: bool,
+) -> bool needs { marrow.WorldWrite } {
+    let stk: resource.ResourceStack = resource.Inventory.get(live.state.energy_cubes.charge_inv[cube_idx], slot)
+    // Require exact stack size 1 so updating meta_id can never multiply stored FE across a stack.
+    if stk.key.bits == 0u64 || stk.amount != 1i64 {
+        return false
+    }
+    let old_mid: u32 = resource.key_meta_hash(stk.key)
+    if old_mid == MMH_META_ID_INVALID {
+        return false
+    }
+    let base_bits: u64 = resource.key_with_meta(stk.key, 0u32).bits
+    let .Some(spec) = mhk_chargeable_item_spec(base_bits) else {
+        return false
+    }
+    if spec.is_creative_cube {
+        if is_charge {
+            return false
+        }
+        let cube_c: EnergyCube = live.state.energy_cubes.cubes[cube_idx]
+        if cube_c.tier == .Creative {
+            return false
+        }
+        let added: i64 = EnergyCube.insert(mut cube_c, cube_c.max_rate, false)
+        if added > 0i64 {
+            live.state.energy_cubes.cubes[cube_idx] = cube_c
+            return true
+        }
+        return false
+    }
+    let d: MekItemMcpData = if old_mid == component.META_ID_EMPTY {
+        let fresh: MekItemMcpData = MekItemMcpData.empty()
+        fresh.kind = spec.kind
+        if spec.kind is .EnergyCube {
+            fresh.tool_mode = spec.sub_byte
+            fresh.has_tool_mode = true
+        }
+        fresh
+    } else {
+        let canon_mid: u32 = mhk_resolve_canonical_meta_id(live, old_mid)
+        // Skip foreign/unknown component patches so we never discard unrelated item data.
+        let .Some(existing) = mek_lookup_item_mcp1(live.mcp_table, canon_mid) else {
+            return false
+        }
+        existing
+    }
+    let item_cap: i64 = spec.base_cap
+    let cur_fe: i64 = if d.energy > 0i64 { d.energy } else { 0i64 }
+    let tool_opt: Option<MekaToolState> = .None
+    let suit_opt: Option<MekaSuitPiece> = .None
+    let pt_opt: Option<PortableTeleporter> = .None
+    let rob_opt: Option<(RobitState, RobitAuxState)> = .None
+    if spec.kind is .MekaTool {
+        let t: MekaToolState = if d.modules_mtlv.len() > 0u64 {
+            let .Some(dec) = MekaToolState.decode_mtlv(d.modules_mtlv.view_of()) else { return false }
+            dec
+        } else {
+            let nt: MekaToolState = MekaToolState.new()
+            nt.energy = cur_fe
+            nt
+        }
+        item_cap = MekaToolState.max_energy(t)
+        cur_fe = if t.energy > 0i64 { t.energy } else { 0i64 }
+        tool_opt = .Some(t)
+    } else if spec.kind is .MekaSuit {
+        let p: MekaSuitPiece = if d.modules_mtlv.len() > 0u64 {
+            let .Some(dec) = MekaSuitPiece.decode_mtlv(d.modules_mtlv.view_of()) else { return false }
+            dec
+        } else {
+            let np: MekaSuitPiece = MekaSuitPiece.new(spec.sub_byte)
+            np.energy = cur_fe
+            np
+        }
+        item_cap = MekaSuitPiece.max_energy(p)
+        cur_fe = if p.energy > 0i64 { p.energy } else { 0i64 }
+        suit_opt = .Some(p)
+    } else if spec.kind is .PortableTeleporter {
+        let pt: PortableTeleporter = if d.portable_mtlv.len() > 0u64 {
+            let .Some(dec) = PortableTeleporter.decode_mtlv(d.portable_mtlv.view_of()) else { return false }
+            dec
+        } else {
+            let npt: PortableTeleporter = PortableTeleporter.new(0u64, 0u64)
+            npt.energy = cur_fe
+            npt
+        }
+        item_cap = if pt.energy_cap > 0i64 { pt.energy_cap } else { spec.base_cap }
+        cur_fe = if pt.energy > 0i64 { pt.energy } else { 0i64 }
+        pt_opt = .Some(pt)
+    } else if spec.kind is .Robit && d.robit_mtlv.len() > 0u64 {
+        let .Some((rs, raux)) = robit_decode_item_mtlv(d.robit_mtlv.view_of()) else { return false }
+        item_cap = if rs.energy_cap > 0i64 { rs.energy_cap } else { spec.base_cap }
+        cur_fe = if rs.energy > 0i64 { rs.energy } else { 0i64 }
+        rob_opt = .Some((rs, raux))
+    }
+    if item_cap <= 0i64 {
+        return false
+    }
+    if cur_fe > item_cap {
+        cur_fe = item_cap
+    }
+    let cube_sim: EnergyCube = live.state.energy_cubes.cubes[cube_idx]
+    let delta: i64 = if is_charge {
+        let room: i64 = item_cap - cur_fe
+        let want: i64 = if room < spec.max_rate { room } else { spec.max_rate }
+        EnergyCube.extract(mut cube_sim, want, true)
+    } else {
+        let want: i64 = if cur_fe < spec.max_rate { cur_fe } else { spec.max_rate }
+        EnergyCube.insert(mut cube_sim, want, true)
+    }
+    if delta <= 0i64 {
+        return false
+    }
+    let new_fe: i64 = if is_charge { cur_fe + delta } else { cur_fe - delta }
+    d.kind = spec.kind
+    d.energy = new_fe
+    if spec.kind is .EnergyCube {
+        d.tool_mode = spec.sub_byte
+        d.has_tool_mode = true
+    }
+    if tool_opt is .Some(t) {
+        let nt: MekaToolState = t
+        nt.energy = new_fe
+        d.modules_mtlv = MekaToolState.encode_mtlv(nt)
+    } else if suit_opt is .Some(p) {
+        let np: MekaSuitPiece = p
+        np.energy = new_fe
+        d.modules_mtlv = MekaSuitPiece.encode_mtlv(np)
+    } else if pt_opt is .Some(pt) {
+        let npt: PortableTeleporter = pt
+        npt.energy = new_fe
+        d.portable_mtlv = PortableTeleporter.encode_mtlv(npt)
+    } else if rob_opt is .Some((rs, raux)) {
+        let nrs: RobitState = rs
+        nrs.energy = new_fe
+        d.robit_mtlv = robit_encode_item_mtlv(nrs, raux)
+    }
+    let .Some(canon) = mek_encode_item_mcp1(d) else {
+        return false
+    }
+    let new_mid: u32 = if component.is_empty_canonical_patch(canon.view_of()) {
+        component.META_ID_EMPTY
+    } else {
+        let mid: u32 = mhk_intern_mcp1_canonical(mut live, canon.view_of())
+        if mid == 0u32 {
+            return false
+        }
+        if !mhk_mirror_mcp1_to_host(mid, canon.view_of()) {
+            mhk_release_owned_mcp1(mut live, mid)
+            return false
+        }
+        mid
+    }
+    let cube: EnergyCube = live.state.energy_cubes.cubes[cube_idx]
+    let actual: i64 = if is_charge {
+        EnergyCube.extract(mut cube, delta, false)
+    } else {
+        EnergyCube.insert(mut cube, delta, false)
+    }
+    if actual != delta {
+        if new_mid != 0u32 {
+            mhk_release_owned_mcp1(mut live, new_mid)
+        }
+        return false
+    }
+    live.state.energy_cubes.cubes[cube_idx] = cube
+    let next_stk: resource.ResourceStack = resource.stack_new(resource.key_with_meta(stk.key, new_mid), 1i64)
+    resource.Inventory.set(mut live.state.energy_cubes.charge_inv[cube_idx], slot, next_stk)
+    if old_mid != 0u32 {
+        mhk_consume_mcp1(mut live, old_mid)
+    }
+    true
+}
+
+priv fn mhk_step_energy_cubes_live(mut live: MekLiveState) -> bool needs { marrow.WorldWrite } {
+    let changed: bool = false
+    let n: u64 = live.state.energy_cubes.cubes.len()
+    let i: u64 = 0u64
+    while i < n && i < live.state.energy_cubes.charge_inv.len() {
+        // Slot 0 = charge (cube -> item), slot 1 = discharge (item -> cube).
+        if mhk_step_energy_cube_slot(mut live, i, 1u64, false) {
+            changed = true
+        }
+        if mhk_step_energy_cube_slot(mut live, i, 0u64, true) {
+            changed = true
+        }
+        i += 1u64
     }
     changed
 }
@@ -11114,6 +11515,8 @@ priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite
     live.pending_host_open_screen = false
     live.pending_host_open_screen_id = 0u16
     live.pending_gui_actions.clear()
+    live.anchored_chunks.clear()
+    live.anchor_tickets_dirty = true
     live.cardboard_saved_states = Map.new<world_pool.DimPos, u32>()
     live.laser_dig = Map.new<world_pool.DimPos, MhkLaserDig>()
     live.laser_amp_rs_out = Map.new<world_pool.DimPos, u8>()
@@ -15205,6 +15608,386 @@ priv fn mhk_close_active_screen(mut live: MekLiveState) needs { marrow.WorldRead
     let _: bool = marrow.WorldWrite.close_screen(pid)
 }
 
+priv fn mhk_selected_upgrade_target(st: MekModState) -> (MgsTargetKind, u64) {
+    if mhk_selected_block_info(st) is .Some((bk, payload)) {
+        let pu: u64 = payload.to_u64()
+        match bk {
+            .Machine => return if pu < st.machines.upgrades.len() { (.Machine, pu) } else { (.None, MGS_INDEX_NONE) },
+            .DigitalMiner => return if pu < st.miners.len() { (.Miner, pu) } else { (.None, MGS_INDEX_NONE) },
+            .FormulaicAssemblicator => return if pu < st.assemblicators.len() { (.Assemblicator, pu) } else { (.None, MGS_INDEX_NONE) },
+            .ElectricPump | .FluidicPlenisher => return if pu < st.pumps.len() { (.Pump, pu) } else { (.None, MGS_INDEX_NONE) },
+            _ => return (.None, MGS_INDEX_NONE),
+        }
+    }
+    if st.active_screen == .Miner {
+        return match mhk_select_idx(st.miners.len(), st.selected_id) {
+            .Some(i) => (.Miner, i),
+            .None => (.None, MGS_INDEX_NONE),
+        }
+    }
+    if st.active_screen == .Assemblicator {
+        return match mhk_select_idx(st.assemblicators.len(), st.selected_id) {
+            .Some(i) => (.Assemblicator, i),
+            .None => (.None, MGS_INDEX_NONE),
+        }
+    }
+    match mhk_select_idx(st.machines.upgrades.len(), st.selected_id) {
+        .Some(i) => (.Machine, i),
+        .None => (.None, MGS_INDEX_NONE),
+    }
+}
+
+priv fn mhk_selected_machine_idx(st: MekModState) -> Option<u64> {
+    if mhk_selected_block_info(st) is .Some((bk, payload)) {
+        let pu: u64 = payload.to_u64()
+        return if bk == .Machine && pu < st.machines.kind.len() { .Some(pu) } else { .None }
+    }
+    mhk_select_idx(st.machines.kind.len(), st.selected_id)
+}
+
+priv fn mhk_selected_standalone_tank_idx(st: MekModState) -> Option<u64> {
+    if mhk_selected_block_info(st) is .Some((bk, payload)) {
+        let pu: u64 = payload.to_u64()
+        return if (bk == .FluidTank || bk == .ChemicalTank) && pu < st.standalone_tanks.len() { .Some(pu) } else { .None }
+    }
+    if st.active_screen == .FluidTank || st.active_screen == .ChemicalTank {
+        return mhk_select_idx(st.standalone_tanks.len(), st.selected_id)
+    }
+    .None
+}
+
+priv fn mhk_commit_player_inv_change(mut live: MekLiveState, player_id: u32) needs { marrow.WorldWrite } {
+    let (_, carried_ok): (u32, bool) = mhk_apply_player_slot_write_ex(mut live.state, player_id)
+    if !carried_ok || live.state.ui.player_inv_dirty_mask != 0u64 {
+        live.pending_player_inv_flush = true
+        live.pending_player_inv_pid = player_id
+    }
+    live.dirty = true
+}
+
+priv fn mhk_set_player_inv_slot_local(mut st: MekModState, ui_idx: u64, key: u64, amt: i64, meta: u32, max_s: i32) {
+    let (nk, na, nm, nms): (u64, i64, u32, i32) = if key == 0u64 || amt <= 0i64 {
+        (0u64, 0i64, 0u32, 0i32)
+    } else {
+        (key, amt, meta, if max_s > 0i32 { max_s } else { 64i32 })
+    }
+    st.ui.player_inv_keys[ui_idx] = nk
+    st.ui.player_inv_amounts[ui_idx] = na
+    st.ui.player_inv_metas[ui_idx] = nm
+    st.ui.player_inv_max_stacks[ui_idx] = nms
+    st.ui.player_inv_dirty_mask = st.ui.player_inv_dirty_mask | (1u64 << ui_idx)
+    if mhk_active_player_inv_base(st.ui) is .Some(base) {
+        let ss: storage.SlotStack = if na <= 0i64 {
+            storage.SlotStack.empty()
+        } else {
+            storage.SlotStack.new(nk, na.to_i32(), nms, nm)
+        }
+        let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, base + ui_idx.to_u16(), ss)
+    }
+}
+
+priv fn mhk_read_player_inv_slot_local(st: MekModState, ui_idx: u64) -> (u64, i64, u32, i32) {
+    if mhk_active_player_inv_base(st.ui) is .Some(base) {
+        let ss: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, base + ui_idx.to_u16())
+        if storage.SlotStack.is_empty(ss) {
+            return (0u64, 0i64, 0u32, 0i32)
+        }
+        return (ss.item_hash, ss.count.to_i64(), ss.meta_id, ss.max_stack)
+    }
+    (
+        st.ui.player_inv_keys[ui_idx],
+        st.ui.player_inv_amounts[ui_idx],
+        st.ui.player_inv_metas[ui_idx],
+        st.ui.player_inv_max_stacks[ui_idx],
+    )
+}
+
+priv fn mhk_consume_player_upgrade(mut st: MekModState, upg_idx: u8) -> bool {
+    let i: u64 = 0u64
+    while i < MHK_PLAYER_INV_SLOTS {
+        if !mmh_player_slot_is_invalid_meta(st.ui, i) {
+            let (k, a, m, ms): (u64, i64, u32, i32) = mhk_read_player_inv_slot_local(st, i)
+            if a > 0i64 && mgs_upgrade_item_matches(k, m, upg_idx) {
+                mhk_set_player_inv_slot_local(mut st, i, k, a - 1i64, 0u32, ms)
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mhk_give_player_upgrade(mut st: MekModState, upg_idx: u8) -> bool {
+    let def_max: i32 = mgs_upgrade_item_max_stack(upg_idx)
+    let def_max_i64: i64 = def_max.to_i64()
+    // First try merging into an existing matching plain stack.
+    let i: u64 = 0u64
+    while i < MHK_PLAYER_INV_SLOTS {
+        if !mmh_player_slot_is_invalid_meta(st.ui, i) {
+            let (k, a, m, ms): (u64, i64, u32, i32) = mhk_read_player_inv_slot_local(st, i)
+            if a > 0i64 && mgs_upgrade_item_matches(k, m, upg_idx) {
+                let cap: i64 = if ms > 0i32 && ms.to_i64() < def_max_i64 { ms.to_i64() } else { def_max_i64 }
+                if a < cap {
+                    mhk_set_player_inv_slot_local(mut st, i, k, a + 1i64, 0u32, cap.to_i32())
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Otherwise place into the first empty slot using the canonical 64-bit item hash.
+    let canon_h: u64 = mgs_upgrade_item_hash(upg_idx)
+    i = 0u64
+    while i < MHK_PLAYER_INV_SLOTS {
+        if !mmh_player_slot_is_invalid_meta(st.ui, i) {
+            let (k, a, m, _): (u64, i64, u32, i32) = mhk_read_player_inv_slot_local(st, i)
+            if (k == 0u64 || a <= 0i64) && m != MMH_META_ID_INVALID {
+                mhk_set_player_inv_slot_local(mut st, i, canon_h, 1i64, 0u32, def_max)
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mhk_apply_upgrade_slot_click(
+    mut live: MekLiveState,
+    player_id: u32,
+    slot_index: u16,
+    sa: storage.SlotAction,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !live.state.ui.has_active_session {
+        return false
+    }
+    mhk_refresh_invalid_meta_from_host(mut live.state, player_id)
+    if mhk_sync_host_carried_invalid_meta(mut live.state, player_id) {
+        return false
+    }
+    let carried: storage.SlotStack = live.state.ui.active_session.carried
+    if mmh_slot_has_invalid_meta(carried) {
+        return false
+    }
+    let (tgt, tidx): (MgsTargetKind, u64) = mhk_selected_upgrade_target(live.state)
+    if slot_index == MEK_GUI_SDK_UPG_INSTALL_SLOT {
+        if storage.SlotStack.is_empty(carried) {
+            // If an upgrade was staged locally, return it to the cursor.
+            if live.gui_sdk.upgrade_install_key != 0u64 {
+                if mgs_upgrade_idx_for_item(live.gui_sdk.upgrade_install_key, 0u32) is .Some(uidx) {
+                    let ms: i32 = mgs_upgrade_item_max_stack(uidx)
+                    live.state.ui.active_session.carried = storage.SlotStack.new(mgs_upgrade_item_hash(uidx), 1i32, ms, 0u32)
+                    live.gui_sdk.upgrade_install_key = 0u64
+                    mhk_commit_player_inv_change(mut live, player_id)
+                    return true
+                }
+            }
+            return false
+        }
+        if sa != .PickupLeft && sa != .PickupRight && sa != .PickupAll {
+            return false
+        }
+        if !mgs_has_upgrade_target(live.state, tgt, tidx) {
+            return false
+        }
+        let .Some(uidx) = mgs_upgrade_idx_for_item(carried.item_hash, carried.meta_id) else {
+            return false
+        }
+        let upg: UpgradeCounts = mgs_read_upgrades(live.state, tgt, tidx)
+        let cur_c: u8 = mgs_upgrade_get(upg, uidx)
+        let max_c: u8 = mgs_upgrade_max(uidx)
+        if cur_c >= max_c || carried.count <= 0i32 {
+            return false
+        }
+        let room: i32 = (max_c - cur_c).to_i32()
+        let want: i32 = if sa == .PickupRight { 1i32 } else { carried.count }
+        let take: i32 = if want < room { want } else { room }
+        if take <= 0i32 {
+            return false
+        }
+        let next_u: UpgradeCounts = mgs_upgrade_set(mut upg, uidx, cur_c + take.to_u8())
+        mgs_write_upgrades(mut live.state, tgt, tidx, next_u)
+        live.gui_sdk.selected_upgrade = uidx
+        let rem: i32 = carried.count - take
+        live.state.ui.active_session.carried = if rem <= 0i32 {
+            storage.SlotStack.empty()
+        } else {
+            storage.SlotStack.new(carried.item_hash, rem, carried.max_stack, carried.meta_id)
+        }
+        if uidx == 5u8 {
+            live.anchor_tickets_dirty = true
+            mhk_sync_anchor_chunk_tickets(mut live)
+        }
+        mhk_commit_player_inv_change(mut live, player_id)
+        return true
+    }
+    if slot_index == MEK_GUI_SDK_UPG_EXTRACT_SLOT {
+        if live.gui_sdk.upgrade_extract_key != 0u64 {
+            let .Some(uidx) = mgs_upgrade_idx_for_item(live.gui_sdk.upgrade_extract_key, 0u32) else {
+                return false
+            }
+            if sa == .QuickMove {
+                if mhk_give_player_upgrade(mut live.state, uidx) {
+                    live.gui_sdk.upgrade_extract_key = 0u64
+                    mhk_commit_player_inv_change(mut live, player_id)
+                    return true
+                }
+                return false
+            }
+            let ms: i32 = mgs_upgrade_item_max_stack(uidx)
+            if storage.SlotStack.is_empty(carried) {
+                live.state.ui.active_session.carried = storage.SlotStack.new(mgs_upgrade_item_hash(uidx), 1i32, ms, 0u32)
+                live.gui_sdk.upgrade_extract_key = 0u64
+                mhk_commit_player_inv_change(mut live, player_id)
+                return true
+            }
+            if mgs_upgrade_item_matches(carried.item_hash, carried.meta_id, uidx) && carried.count < ms {
+                live.state.ui.active_session.carried = storage.SlotStack.new(carried.item_hash, carried.count + 1i32, ms, 0u32)
+                live.gui_sdk.upgrade_extract_key = 0u64
+                mhk_commit_player_inv_change(mut live, player_id)
+                return true
+            }
+            return false
+        }
+        if !mgs_has_upgrade_target(live.state, tgt, tidx) {
+            return false
+        }
+        let uidx: u8 = live.gui_sdk.selected_upgrade % MEK_GUI_SDK_UPGRADE_COUNT
+        let upg: UpgradeCounts = mgs_read_upgrades(live.state, tgt, tidx)
+        let cur_c: u8 = mgs_upgrade_get(upg, uidx)
+        if cur_c == 0u8 {
+            return false
+        }
+        if sa == .QuickMove {
+            if !mhk_give_player_upgrade(mut live.state, uidx) {
+                return false
+            }
+        } else if sa == .PickupLeft || sa == .PickupRight || sa == .PickupAll {
+            let ms: i32 = mgs_upgrade_item_max_stack(uidx)
+            if storage.SlotStack.is_empty(carried) {
+                live.state.ui.active_session.carried = storage.SlotStack.new(mgs_upgrade_item_hash(uidx), 1i32, ms, 0u32)
+            } else if mgs_upgrade_item_matches(carried.item_hash, carried.meta_id, uidx) && carried.count < ms {
+                live.state.ui.active_session.carried = storage.SlotStack.new(carried.item_hash, carried.count + 1i32, ms, 0u32)
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+        let next_u: UpgradeCounts = mgs_upgrade_set(mut upg, uidx, cur_c - 1u8)
+        mgs_write_upgrades(mut live.state, tgt, tidx, next_u)
+        if uidx == 5u8 {
+            live.anchor_tickets_dirty = true
+            mhk_sync_anchor_chunk_tickets(mut live)
+        }
+        mhk_commit_player_inv_change(mut live, player_id)
+        return true
+    }
+    false
+}
+
+priv fn mhk_apply_dump_tank_action(mut st: MekModState, act: MekGuiSdkAction) -> bool {
+    let mode: u8 = act.value_u8 % MEK_GUI_VENT_MODE_COUNT
+    if mhk_selected_standalone_tank_idx(st) is .Some(tidx) {
+        let tk: MekStandaloneTank = st.standalone_tanks[tidx]
+        if !tk.is_chemical {
+            return false
+        }
+        st.ui.machine_dump_left = mode
+        mmh_set_tank_dump_mode(mut st, tidx, mode)
+        if tk.tier != 4u8 && mode != MEK_GUI_VENT_IDLE {
+            let (nk, nm): (u64, i64) = mmh_apply_tank_dump_value(tk.content_key, tk.amount_mb, tk.capacity_mb, mode)
+            st.standalone_tanks[tidx].content_key = nk
+            st.standalone_tanks[tidx].amount_mb = nm
+        }
+        return true
+    }
+    if mhk_selected_machine_idx(st) is .Some(midx) {
+        let k: MekMachineKind = st.machines.kind[midx]
+        if st.machines.is_factory[midx] {
+            if mode == MEK_GUI_VENT_DUMPING {
+                st.machines.chem_in_mb[midx] = 0i64
+                st.machines.chem_in_key[midx] = 0u64
+            }
+            return true
+        }
+        match k {
+            .MetallurgicInfuser | .PurificationChamber | .ChemicalInjectionChamber | .ChemicalCrystallizer => {
+                if mode == MEK_GUI_VENT_DUMPING {
+                    st.machines.chem_in_mb[midx] = 0i64
+                    st.machines.chem_in_key[midx] = 0u64
+                }
+            },
+            .ChemicalDissolution | .ChemicalWasher | .ChemicalOxidizer | .SolarNeutronActivator | .IsotopicCentrifuge => {
+                if mode == MEK_GUI_VENT_DUMPING {
+                    st.machines.chem_out_mb[midx] = 0i64
+                    st.machines.chem_out_key[midx] = 0u64
+                }
+            },
+            .ElectrolyticSeparator => {
+                if act.index == 1u8 {
+                    st.ui.machine_dump_right = mode
+                    if midx < st.machines.dump_mode_right.len() {
+                        st.machines.dump_mode_right[midx] = mode
+                    }
+                    let (nk, nm): (u64, i64) = mmh_apply_tank_dump_value(
+                        st.machines.chem_out2_key[midx],
+                        st.machines.chem_out2_mb[midx],
+                        st.machines.chem_out2_cap[midx],
+                        mode,
+                    )
+                    st.machines.chem_out2_key[midx] = nk
+                    st.machines.chem_out2_mb[midx] = nm
+                } else {
+                    st.ui.machine_dump_left = mode
+                    if midx < st.machines.dump_mode_left.len() {
+                        st.machines.dump_mode_left[midx] = mode
+                    }
+                    let (nk, nm): (u64, i64) = mmh_apply_tank_dump_value(
+                        st.machines.chem_out_key[midx],
+                        st.machines.chem_out_mb[midx],
+                        st.machines.chem_out_cap[midx],
+                        mode,
+                    )
+                    st.machines.chem_out_key[midx] = nk
+                    st.machines.chem_out_mb[midx] = nm
+                }
+            },
+            .PressurizedReaction | .ChemicalInfuser => {
+                st.ui.machine_dump_left = mode
+                if midx < st.machines.dump_mode_left.len() {
+                    st.machines.dump_mode_left[midx] = mode
+                }
+                let (nk, nm): (u64, i64) = mmh_apply_tank_dump_value(
+                    st.machines.chem_out_key[midx],
+                    st.machines.chem_out_mb[midx],
+                    st.machines.chem_out_cap[midx],
+                    mode,
+                )
+                st.machines.chem_out_key[midx] = nk
+                st.machines.chem_out_mb[midx] = nm
+            },
+            _ => {
+                if mode == MEK_GUI_VENT_DUMPING {
+                    if act.index == 1u8 {
+                        st.machines.chem_out_mb[midx] = 0i64
+                        st.machines.chem_out_key[midx] = 0u64
+                    } else {
+                        st.machines.chem_in_mb[midx] = 0i64
+                        st.machines.chem_in_key[midx] = 0u64
+                    }
+                }
+            },
+        }
+        return true
+    }
+    if act.index == 1u8 {
+        st.ui.machine_dump_right = mode
+    } else {
+        st.ui.machine_dump_left = mode
+    }
+    true
+}
+
 /// Applies the authoritative host/simulation side effects for every `MekGuiSdkActionKind` emitted
 /// by `gui_sdk.blood` without double-toggling mutations already applied during rendering.
 /// Returns `true` when persistent world or configuration state changed.
@@ -15226,6 +16009,9 @@ pub fn mek_apply_gui_sdk_action(
             }
             let .Some((sa, param)) = mhk_decode_gui_slot_action(act.slot_action, act.aux_u8) else {
                 return false
+            }
+            if act.slot_index == MEK_GUI_SDK_UPG_INSTALL_SLOT || act.slot_index == MEK_GUI_SDK_UPG_EXTRACT_SLOT {
+                return mhk_apply_upgrade_slot_click(mut live, player_id, act.slot_index, sa)
             }
             if live.state.active_screen == .Qio
                 && ((act.slot_index >= 200u16 && act.slot_index < 209u16) || act.slot_index == 210u16)
@@ -15293,8 +16079,75 @@ pub fn mek_apply_gui_sdk_action(
             }
             changed = true
         },
-        .InstallUpgrade | .ExtractUpgrade => {
-            changed = true
+        .InstallUpgrade => {
+            let uidx: u8 = act.index % MEK_GUI_SDK_UPGRADE_COUNT
+            if act.flag {
+                // Already consumed from gui_sdk.upgrade_install_key during rendering.
+                if uidx == 5u8 {
+                    live.anchor_tickets_dirty = true
+                    mhk_sync_anchor_chunk_tickets(mut live)
+                }
+                changed = true
+            } else {
+                let (tgt, tidx): (MgsTargetKind, u64) = mhk_selected_upgrade_target(live.state)
+                if mgs_has_upgrade_target(live.state, tgt, tidx) {
+                    mhk_refresh_invalid_meta_from_host(mut live.state, player_id)
+                    if !live.pending_player_inv_flush && live.state.ui.player_inv_dirty_mask == 0u64 {
+                        let _: u32 = mek_sync_player_inv_snapshot(mut live.state, player_id)
+                    }
+                    let upg: UpgradeCounts = mgs_read_upgrades(live.state, tgt, tidx)
+                    let cur_c: u8 = mgs_upgrade_get(upg, uidx)
+                    let max_c: u8 = mgs_upgrade_max(uidx)
+                    if cur_c < max_c && mhk_consume_player_upgrade(mut live.state, uidx) {
+                        let next_u: UpgradeCounts = mgs_upgrade_set(mut upg, uidx, cur_c + 1u8)
+                        mgs_write_upgrades(mut live.state, tgt, tidx, next_u)
+                        if uidx == 5u8 {
+                            live.anchor_tickets_dirty = true
+                            mhk_sync_anchor_chunk_tickets(mut live)
+                        }
+                        mhk_commit_player_inv_change(mut live, player_id)
+                        changed = true
+                    }
+                }
+            }
+        },
+        .ExtractUpgrade => {
+            let uidx: u8 = act.index % MEK_GUI_SDK_UPGRADE_COUNT
+            if act.flag {
+                // Already decremented and staged in gui_sdk.upgrade_extract_key during rendering.
+                if live.gui_sdk.upgrade_extract_key == mgs_upgrade_item_key(uidx) {
+                    mhk_refresh_invalid_meta_from_host(mut live.state, player_id)
+                    if mhk_give_player_upgrade(mut live.state, uidx) {
+                        live.gui_sdk.upgrade_extract_key = 0u64
+                        mhk_commit_player_inv_change(mut live, player_id)
+                    }
+                }
+                if uidx == 5u8 {
+                    live.anchor_tickets_dirty = true
+                    mhk_sync_anchor_chunk_tickets(mut live)
+                }
+                changed = true
+            } else {
+                let (tgt, tidx): (MgsTargetKind, u64) = mhk_selected_upgrade_target(live.state)
+                if mgs_has_upgrade_target(live.state, tgt, tidx) {
+                    mhk_refresh_invalid_meta_from_host(mut live.state, player_id)
+                    if !live.pending_player_inv_flush && live.state.ui.player_inv_dirty_mask == 0u64 {
+                        let _: u32 = mek_sync_player_inv_snapshot(mut live.state, player_id)
+                    }
+                    let upg: UpgradeCounts = mgs_read_upgrades(live.state, tgt, tidx)
+                    let cur_c: u8 = mgs_upgrade_get(upg, uidx)
+                    if cur_c > 0u8 && mhk_give_player_upgrade(mut live.state, uidx) {
+                        let next_u: UpgradeCounts = mgs_upgrade_set(mut upg, uidx, cur_c - 1u8)
+                        mgs_write_upgrades(mut live.state, tgt, tidx, next_u)
+                        if uidx == 5u8 {
+                            live.anchor_tickets_dirty = true
+                            mhk_sync_anchor_chunk_tickets(mut live)
+                        }
+                        mhk_commit_player_inv_change(mut live, player_id)
+                        changed = true
+                    }
+                }
+            }
         },
         .CycleRedstone => {
             if live.state.active_screen == .Factory {
@@ -15312,18 +16165,41 @@ pub fn mek_apply_gui_sdk_action(
             changed = true
         },
         .DumpTank => {
-            changed = true
+            changed = mhk_apply_dump_tank_action(mut live.state, act)
         },
         .CycleFillMode => {
-            live.state.ui.machine_fill_mode = act.value_u8 % MEK_FILL_MODE_COUNT
+            let mode: u8 = act.value_u8 % MEK_FILL_MODE_COUNT
+            live.state.ui.machine_fill_mode = mode
+            if mhk_selected_standalone_tank_idx(live.state) is .Some(tidx) {
+                mmh_set_tank_fill_mode(mut live.state, tidx, mode)
+            }
             let _: bool = mmh_process_active_mb_fluid_slots(mut live.state)
             changed = true
         },
         .ToggleRotaryMode => {
+            live.state.ui.rotary_decondensentrating = act.flag
+            if mhk_selected_machine_idx(live.state) is .Some(midx) {
+                if live.state.machines.kind[midx] == .RotaryCondensentrator
+                    && midx < live.state.machines.rotary_mode.len()
+                {
+                    let next_rm: u8 = if act.flag { MEK_ROTARY_DECONDENSE } else { MEK_ROTARY_CONDENSE }
+                    if live.state.machines.rotary_mode[midx] != next_rm {
+                        live.state.machines.rotary_mode[midx] = next_rm
+                        live.state.machines.lanes[midx].active_recipe[0u64] = NO_ACTIVE_RECIPE
+                        live.state.machines.lanes[midx].progress[0u64] = 0i32
+                        live.state.machines.lanes[midx].duration[0u64] = 0i32
+                    }
+                }
+            }
             changed = true
         },
         .ToggleAutoSort => {
-            changed = true
+            if mhk_selected_machine_idx(live.state) is .Some(midx) {
+                if live.state.machines.is_factory[midx] {
+                    live.state.machines.auto_sort[midx] = act.flag
+                    changed = true
+                }
+            }
         },
         .FissionActivate | .FissionScram | .FissionSetBurnRate | .CycleTurbineVent | .FusionSetInjectionRate => {
             changed = true
@@ -16327,6 +17203,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
         }
         mhk_refresh_qio_craft_output(mut live, craft_dim)
     }
+    let cube_changed: bool = mhk_step_energy_cubes_live(mut live)
     let miner_changed: bool = mhk_step_miners_live(mut live)
     let laser_changed: bool = mhk_step_lasers_live(mut live)
     let (robit_changed, robit_pad_spent): (bool, Vec<i64>) = mhk_step_robits_live(mut live)
@@ -16335,6 +17212,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     let pump_changed: bool = mhk_step_pumps_live(mut live)
     let lava_gen: bool = mhk_step_heat_gen_passive_lava(mut live)
     let ind_changed: bool = mhk_step_induction_gui_slots(mut live)
+    mhk_sync_anchor_chunk_tickets(mut live)
     let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
     let moved: u32 = MekLiveState.step_port_bus(mut live)
     mmh_refresh_open_session_machine_slots(mut live.state)
@@ -16355,6 +17233,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
         }
     }
     if moved > 0u32
+        || cube_changed
         || miner_changed
         || laser_changed
         || robit_changed
@@ -16952,6 +17831,8 @@ priv fn mhk_on_block_break_body(mut live: MekLiveState, ev: marrow.EventContext)
             mhk_finish_post_break_screen_close(mut live, was_open, had_carried, screen_pid)
             let released: u32 = mhk_clear_block_port_bufs(mut live, bpos, .Discard)
             let (_, unreg): (u32, u32) = MekLiveState.sync_port_bus(mut live)
+            live.anchor_tickets_dirty = true
+            mhk_sync_anchor_chunk_tickets(mut live)
             if drops.len() > 0u64 || unreg > 0u32 || released > 0u32 {
                 live.dirty = true
                 marrow.Save.mark_dirty()
@@ -17080,6 +17961,8 @@ priv fn mhk_on_block_break_body(mut live: MekLiveState, ev: marrow.EventContext)
         }
         let released: u32 = mhk_release_orphan_block_bufs(mut live, bpos)
         let (_, unreg): (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        live.anchor_tickets_dirty = true
+        mhk_sync_anchor_chunk_tickets(mut live)
         if drops.len() > 0u64 || unreg > 0u32 || released > 0u32 || drained_ports || stashed_mcp1 {
             live.dirty = true
             marrow.Save.mark_dirty()
@@ -17390,6 +18273,8 @@ priv fn mhk_on_world_load_body(mut live: MekLiveState) -> bool needs { marrow.Co
     live.last_break_mcp1_meta_id = 0u32
     live.last_break_mcp1_bytes.clear()
     live.pending_mcp_hydrate = false
+    live.anchored_chunks.clear()
+    live.anchor_tickets_dirty = true
     match mhk_load_world_status(mut live) {
         .Loaded => {
             live.pending_player_inv_flush = false

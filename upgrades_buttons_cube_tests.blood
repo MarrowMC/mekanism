@@ -1,0 +1,466 @@
+namespace mekanism
+
+// Live SimHost integration tests for #40:
+// - Upgrade GUI install/extract (buttons and virtual slots 900/901) with zero duping/voiding
+// - Live effects for Filter (ElectricPump -> Heavy Water) and Anchor (ticking chunk tickets)
+// - Authoritative server mutations for DumpTank, CycleFillMode, ToggleRotaryMode, ToggleAutoSort
+// - Energy Cube charge/discharge slot stepping with exact FE conservation and safety guards
+
+priv fn ubc_count_player_item(pid: u32, item_hash: u64) -> i64 needs { marrow.WorldRead } {
+    let total: i64 = 0i64
+    let s: u16 = 0u16
+    while s < 36u16 {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s)
+        if !marrow.stack_handle_is_empty(sh) && sh.key.bits == item_hash && sh.aux_val == 0u64 {
+            total += sh.amount
+        }
+        s += 1u16
+    }
+    total
+}
+
+priv fn ubc_make_action(kind: MekGuiSdkActionKind) -> MekGuiSdkAction {
+    let a: MekGuiSdkAction = MekGuiSdkAction.none()
+    a.kind = kind
+    a
+}
+
+priv fn ubc_init_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.active_mod_slot = 1u16
+    })
+}
+
+test "mek_issue40_upgrade_gui_install_extract_conservation_and_slots" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    ubc_init_sim(sim)
+
+    let pid: u32 = 1u32
+    let h_speed: u64 = content.id_hash(MEK_NS, "upgrade_speed")
+    let h_energy: u64 = content.id_hash(MEK_NS, "upgrade_energy")
+    let h_cobble: u64 = content.id_hash("minecraft", "cobblestone")
+
+    let live: MekLiveState = MekLiveState.new()
+    live.local_entity_id = pid.to_u64()
+    assert mek_on_block_place(mut live.state, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+    let base_cap: i64 = live.state.machines.energy_cap[0u64]
+    assert mek_on_block_interact(mut live.state, 0i32, 0i32, 64i32, 0i32).is_some()
+    live.state.ui.machine_upgrades_open = true
+
+    provide { marrow.SimHost(sim) } {
+        // Seed 3 speed upgrades, 1 energy upgrade, and 1 custom-meta speed upgrade (must be ignored).
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(h_speed), amount: 3i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 1u16, marrow.StackHandle { key: resource.key_from_bits(h_energy), amount: 1i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 2u16, marrow.StackHandle { key: resource.key_from_bits(h_speed), amount: 1i64, aux_val: 99u64 })
+        let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid)
+
+        // Click "+ Install" in GUI for Speed (index 0): render must NOT pre-mutate when pulling from inventory.
+        live.gui_sdk.selected_upgrade = 0u8
+        marrow.sim_advance_frame(sim)
+        marrow.sim_click(sim, "mgs.upg.install")
+        let act_ins: MekGuiSdkAction = mek_gui_sdk_render_active(mut live.state, mut live.gui_sdk)
+        assert act_ins.kind == .InstallUpgrade && act_ins.index == 0u8 && !act_ins.flag
+        assert live.state.machines.upgrades[0u64].speed == 0u8
+
+        // Server applies the action: consumes 1 speed upgrade and installs it.
+        assert mek_apply_gui_sdk_action(mut live, act_ins, pid)
+        assert live.state.machines.upgrades[0u64].speed == 1u8
+        assert ubc_count_player_item(pid, h_speed) == 2i64
+        assert live.state.machines.upgrades[0u64].speed.to_i64() + ubc_count_player_item(pid, h_speed) == 3i64
+
+        // Install remaining 2 speed upgrades; a 4th attempt fails (custom-meta slot 2 must not be consumed).
+        assert mek_apply_gui_sdk_action(mut live, act_ins, pid)
+        assert mek_apply_gui_sdk_action(mut live, act_ins, pid)
+        assert !mek_apply_gui_sdk_action(mut live, act_ins, pid)
+        assert live.state.machines.upgrades[0u64].speed == 3u8
+        assert ubc_count_player_item(pid, h_speed) == 0i64
+        assert marrow.WorldRead.player_slot_get(pid, 2u16).amount == 1i64
+        assert marrow.WorldRead.player_slot_get(pid, 2u16).aux_val == 99u64
+
+        // Install Energy upgrade (index 1): increases machine energy_cap.
+        let act_en: MekGuiSdkAction = ubc_make_action(.InstallUpgrade)
+        act_en.index = 1u8
+        assert mek_apply_gui_sdk_action(mut live, act_en, pid)
+        assert live.state.machines.upgrades[0u64].energy == 1u8
+        assert live.state.machines.energy_cap[0u64] > base_cap
+        assert ubc_count_player_item(pid, h_energy) == 0i64
+
+        // Click "- Extract" in GUI for Speed: returns 1 to player inventory without voiding.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_click(sim, "mgs.upg.extract")
+        let act_ext: MekGuiSdkAction = mek_gui_sdk_render_active(mut live.state, mut live.gui_sdk)
+        assert act_ext.kind == .ExtractUpgrade && act_ext.index == 0u8 && !act_ext.flag
+        assert live.state.machines.upgrades[0u64].speed == 3u8
+        assert mek_apply_gui_sdk_action(mut live, act_ext, pid)
+        assert live.state.machines.upgrades[0u64].speed == 2u8
+        assert ubc_count_player_item(pid, h_speed) == 1i64
+
+        // Second extract merges onto the existing speed upgrade stack (1 -> 2).
+        assert mek_apply_gui_sdk_action(mut live, act_ext, pid)
+        assert live.state.machines.upgrades[0u64].speed == 1u8
+        assert ubc_count_player_item(pid, h_speed) == 2i64
+
+        // Fill all 36 player slots with cobblestone: extract must fail and keep the installed upgrade.
+        let s: u16 = 0u16
+        while s < 36u16 {
+            assert marrow.WorldWrite.set_player_slot(pid, s, marrow.StackHandle { key: resource.key_from_bits(h_cobble), amount: 64i64, aux_val: 0u64 })
+            s += 1u16
+        }
+        let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid)
+        assert !mek_apply_gui_sdk_action(mut live, act_ext, pid)
+        assert live.state.machines.upgrades[0u64].speed == 1u8
+
+        // Virtual slot 900 (install) with cursor holding 8 speed upgrades:
+        // right-click installs 1 (1 -> 2, cursor 7), left-click installs up to max 8 (2 -> 8, cursor 1).
+        live.state.ui.active_session.carried = storage.SlotStack.new(h_speed, 8i32, 8i32, 0u32)
+        let sc_r: MekGuiSdkAction = ubc_make_action(.SlotClick)
+        sc_r.slot_index = MEK_GUI_SDK_UPG_INSTALL_SLOT
+        sc_r.slot_action = 4u8 // PlaceOne -> PickupRight
+        assert mek_apply_gui_sdk_action(mut live, sc_r, pid)
+        assert live.state.machines.upgrades[0u64].speed == 2u8
+        assert live.state.ui.active_session.carried.count == 7i32
+
+        let sc_l: MekGuiSdkAction = ubc_make_action(.SlotClick)
+        sc_l.slot_index = MEK_GUI_SDK_UPG_INSTALL_SLOT
+        sc_l.slot_action = 3u8 // PlaceAll -> PickupLeft
+        assert mek_apply_gui_sdk_action(mut live, sc_l, pid)
+        assert live.state.machines.upgrades[0u64].speed == 8u8
+        assert live.state.ui.active_session.carried.count == 1i32
+
+        // Already at max 8: another install click is rejected without consuming the last item.
+        assert !mek_apply_gui_sdk_action(mut live, sc_l, pid)
+        assert live.state.ui.active_session.carried.count == 1i32
+
+        // Virtual slot 901 (extract): left-click stacks 1 onto matching cursor (1 -> 2, machine 8 -> 7).
+        let sc_out: MekGuiSdkAction = ubc_make_action(.SlotClick)
+        sc_out.slot_index = MEK_GUI_SDK_UPG_EXTRACT_SLOT
+        sc_out.slot_action = 1u8 // PickupAll -> PickupLeft
+        assert mek_apply_gui_sdk_action(mut live, sc_out, pid)
+        assert live.state.machines.upgrades[0u64].speed == 7u8
+        assert live.state.ui.active_session.carried.count == 2i32
+
+        // Digital Miner energy upgrade recomputes energy_cap via MinerState.set_upgrades.
+        assert mek_on_block_place(mut live.state, "mekanism:digital_miner", 0i32, 4i32, 64i32, 0i32)
+        let miner_base_cap: i64 = live.state.miners[0u64].energy_cap
+        live.state.ui.active_session.carried = storage.SlotStack.empty()
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(h_energy), amount: 1i64, aux_val: 0u64 })
+        assert mek_on_block_interact(mut live.state, 0i32, 4i32, 64i32, 0i32).is_some()
+        assert mek_apply_gui_sdk_action(mut live, act_en, pid)
+        assert live.state.miners[0u64].upgrades.energy == 1u8
+        assert live.state.miners[0u64].energy_cap > miner_base_cap
+    }
+}
+
+test "mek_issue40_filter_and_anchor_upgrade_live_effects" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    ubc_init_sim(sim)
+
+    let pid: u32 = 1u32
+    let h_filter: u64 = content.id_hash(MEK_NS, "upgrade_filter")
+    let h_anchor: u64 = content.id_hash(MEK_NS, "upgrade_anchor")
+
+    let live: MekLiveState = MekLiveState.new()
+    live.local_entity_id = pid.to_u64()
+
+    // 1. ElectricPump without and with Filter upgrade.
+    assert mek_on_block_place(mut live.state, "mekanism:electric_pump", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:electric_pump", 0i32, 2i32, 64i32, 0i32)
+    live.state.pumps[0u64].has_source_fluid = true
+    live.state.pumps[0u64].source_fluid_key = fluid_key(FLUID_WATER).bits
+    live.state.pumps[0u64].energy = 10_000i64
+    live.state.pumps[1u64].has_source_fluid = true
+    live.state.pumps[1u64].source_fluid_key = fluid_key(FLUID_WATER).bits
+    live.state.pumps[1u64].energy = 10_000i64
+
+    // 2. Machine at negative X (-5, 64, 20) -> chunk (-1, 1) for Anchor upgrade.
+    assert mek_on_block_place(mut live.state, "mekanism:crusher", 0i32, -5i32, 64i32, 20i32)
+
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(h_filter), amount: 1i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 1u16, marrow.StackHandle { key: resource.key_from_bits(h_anchor), amount: 1i64, aux_val: 0u64 })
+
+        // Select pump 1 via its world handle and install Filter upgrade (index 2).
+        let .Some((ph1, _, _, _, _)) = mmh_lookup_world(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+        live.state.selected_handle = ph1
+        live.state.selected_id = 1u32
+        let act_flt: MekGuiSdkAction = ubc_make_action(.InstallUpgrade)
+        act_flt.index = 2u8
+        assert mek_apply_gui_sdk_action(mut live, act_flt, pid)
+        assert live.state.pumps[1u64].upgrades.filter == 1u8
+        assert ubc_count_player_item(pid, h_filter) == 0i64
+
+        // Step 20 ticks: pump 0 yields 1000 mB water; pump 1 yields 10 mB heavy water.
+        let t: u32 = 0u32
+        while t < 20u32 {
+            mek_on_server_tick(mut live.state)
+            t += 1u32
+        }
+        assert live.state.pumps[0u64].fluid_key == fluid_key(FLUID_WATER).bits
+        assert live.state.pumps[0u64].fluid_mb == 1_000i64
+        assert live.state.pumps[1u64].fluid_key == fluid_key(FLUID_HEAVY_WATER).bits
+        assert live.state.pumps[1u64].fluid_mb == 10i64
+
+        // Install Anchor upgrade (index 5) on crusher at (-5, 64, 20) -> chunk (-1, 1).
+        assert !marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, -1i32, 1i32)
+        assert mek_on_block_interact(mut live.state, 0i32, -5i32, 64i32, 20i32).is_some()
+        let act_anc: MekGuiSdkAction = ubc_make_action(.InstallUpgrade)
+        act_anc.index = 5u8
+        assert mek_apply_gui_sdk_action(mut live, act_anc, pid)
+        assert MekMachinePool.is_chunk_anchored(live.state.machines, 0u64)
+        assert marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, -1i32, 1i32)
+
+        // Extract Anchor upgrade: chunk ticket is released immediately and item returned.
+        let act_anc_ext: MekGuiSdkAction = ubc_make_action(.ExtractUpgrade)
+        act_anc_ext.index = 5u8
+        assert mek_apply_gui_sdk_action(mut live, act_anc_ext, pid)
+        assert !MekMachinePool.is_chunk_anchored(live.state.machines, 0u64)
+        assert !marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, -1i32, 1i32)
+        assert ubc_count_player_item(pid, h_anchor) == 1i64
+
+        // Re-install Anchor and break the block: ticket is released immediately.
+        assert mek_apply_gui_sdk_action(mut live, act_anc, pid)
+        assert marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, -1i32, 1i32)
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.hook_id = 21u16
+        ev.dim = 0i32
+        ev.x = -5i32
+        ev.y = 64i32
+        ev.z = 20i32
+        ev.player_id = pid
+        mhk_on_block_break_body(mut live, ev)
+        assert !marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, -1i32, 1i32)
+    }
+}
+
+test "mek_issue40_core_machine_buttons_and_save_roundtrip" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    ubc_init_sim(sim)
+
+    let pid: u32 = 1u32
+    let live: MekLiveState = MekLiveState.new()
+    assert mek_on_block_place(mut live.state, "mekanism:metallurgic_infuser", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:electrolytic_separator", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:rotary_condensentrator", 0i32, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:basic_smelting_factory", 0i32, 3i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:basic_chemical_tank", 0i32, 4i32, 64i32, 0i32)
+
+    let .Some(inf_i) = find_machine_at(live.state, 0i32, 64i32, 0i32) else { assert false; return }
+    let .Some(sep_i) = find_machine_at(live.state, 1i32, 64i32, 0i32) else { assert false; return }
+    let .Some(rot_i) = find_machine_at(live.state, 2i32, 64i32, 0i32) else { assert false; return }
+    let .Some(fac_i) = find_machine_at(live.state, 3i32, 64i32, 0i32) else { assert false; return }
+
+    provide { marrow.SimHost(sim) } {
+        // 1. DumpTank on Metallurgic Infuser clears chem_in.
+        live.state.machines.chem_in_key[inf_i] = chemical_key(CHEM_REDSTONE).bits
+        live.state.machines.chem_in_mb[inf_i] = 500i64
+        assert mek_on_block_interact(mut live.state, 0i32, 0i32, 64i32, 0i32).is_some()
+        let dump_inf: MekGuiSdkAction = ubc_make_action(.DumpTank)
+        dump_inf.index = 0u8
+        dump_inf.value_u8 = MEK_GUI_VENT_DUMPING
+        assert mek_apply_gui_sdk_action(mut live, dump_inf, pid)
+        assert live.state.machines.chem_in_mb[inf_i] == 0i64
+        assert live.state.machines.chem_in_key[inf_i] == 0u64
+
+        // ToggleAutoSort is rejected on non-factory machine.
+        let sort_on: MekGuiSdkAction = ubc_make_action(.ToggleAutoSort)
+        sort_on.flag = true
+        assert !mek_apply_gui_sdk_action(mut live, sort_on, pid)
+        assert !live.state.machines.auto_sort[inf_i]
+
+        // 2. DumpTank on Electrolytic Separator: left DUMP_EXCESS (trims to 90%), right DUMPING (clears).
+        let sep_cap: i64 = live.state.machines.chem_out_cap[sep_i]
+        live.state.machines.chem_out_key[sep_i] = chemical_key(CHEM_HYDROGEN).bits
+        live.state.machines.chem_out_mb[sep_i] = sep_cap
+        live.state.machines.chem_out2_key[sep_i] = chemical_key(CHEM_OXYGEN).bits
+        live.state.machines.chem_out2_mb[sep_i] = 1_200i64
+        assert mek_on_block_interact(mut live.state, 0i32, 1i32, 64i32, 0i32).is_some()
+        let dl: MekGuiSdkAction = ubc_make_action(.DumpTank)
+        dl.index = 0u8
+        dl.value_u8 = MEK_GUI_VENT_DUMP_EXCESS
+        let dr: MekGuiSdkAction = ubc_make_action(.DumpTank)
+        dr.index = 1u8
+        dr.value_u8 = MEK_GUI_VENT_DUMPING
+        assert mek_apply_gui_sdk_action(mut live, dl, pid)
+        assert mek_apply_gui_sdk_action(mut live, dr, pid)
+        assert live.state.machines.dump_mode_left[sep_i] == MEK_GUI_VENT_DUMP_EXCESS
+        assert live.state.machines.dump_mode_right[sep_i] == MEK_GUI_VENT_DUMPING
+        assert live.state.machines.chem_out_mb[sep_i] == sep_cap - sep_cap / 10i64
+        assert live.state.machines.chem_out2_mb[sep_i] == 0i64
+        assert live.state.machines.chem_out2_key[sep_i] == 0u64
+
+        // Re-filling chem_out2 is automatically dumped on the next server tick while DUMPING.
+        live.state.machines.chem_out2_key[sep_i] = chemical_key(CHEM_OXYGEN).bits
+        live.state.machines.chem_out2_mb[sep_i] = 50i64
+        mek_on_server_tick(mut live.state)
+        assert live.state.machines.chem_out2_mb[sep_i] == 0i64
+
+        // 3. ToggleRotaryMode gates RotaryCondensentrator recipe direction.
+        assert mek_on_block_interact(mut live.state, 0i32, 2i32, 64i32, 0i32).is_some()
+        let _: i64 = MekMachinePool.insert_fluid_in(mut live.state.machines, rot_i, fluid_key(FLUID_WATER).bits, 10i64)
+        let _: i64 = MekMachinePool.insert_energy(mut live.state.machines, rot_i, 10_000i64)
+        let rot_cond: MekGuiSdkAction = ubc_make_action(.ToggleRotaryMode)
+        rot_cond.flag = false // Condensentrating: gas -> liquid only.
+        assert mek_apply_gui_sdk_action(mut live, rot_cond, pid)
+        assert live.state.machines.rotary_mode[rot_i] == MEK_ROTARY_CONDENSE
+        mek_on_server_tick(mut live.state)
+        mek_on_server_tick(mut live.state)
+        assert live.state.machines.fluid_in_mb[rot_i] == 10i64
+        assert live.state.machines.chem_out_mb[rot_i] == 0i64
+
+        let rot_dec: MekGuiSdkAction = ubc_make_action(.ToggleRotaryMode)
+        rot_dec.flag = true // Decondensentrating: liquid -> gas.
+        assert mek_apply_gui_sdk_action(mut live, rot_dec, pid)
+        assert live.state.machines.rotary_mode[rot_i] == MEK_ROTARY_DECONDENSE
+        let rt: u32 = 0u32
+        while rt < 5u32 {
+            mek_on_server_tick(mut live.state)
+            rt += 1u32
+        }
+        assert live.state.machines.chem_out_mb[rot_i] > 0i64
+        assert live.state.machines.chem_out_key[rot_i] == chemical_key(CHEM_WATER_VAPOR_ID).bits
+
+        // 4. ToggleAutoSort on Factory sets auto_sort authoritatively (idempotent).
+        assert mek_on_block_interact(mut live.state, 0i32, 3i32, 64i32, 0i32).is_some()
+        assert mek_apply_gui_sdk_action(mut live, sort_on, pid)
+        assert live.state.machines.auto_sort[fac_i]
+        assert mek_apply_gui_sdk_action(mut live, sort_on, pid)
+        assert live.state.machines.auto_sort[fac_i]
+
+        // 5. CycleFillMode + DumpTank on standalone ChemicalTank.
+        live.state.standalone_tanks[0u64].content_key = chemical_key(CHEM_HYDROGEN).bits
+        live.state.standalone_tanks[0u64].amount_mb = 2_000i64
+        assert mek_on_block_interact(mut live.state, 0i32, 4i32, 64i32, 0i32).is_some()
+        let fm: MekGuiSdkAction = ubc_make_action(.CycleFillMode)
+        fm.value_u8 = MEK_FILL_EMPTY
+        assert mek_apply_gui_sdk_action(mut live, fm, pid)
+        assert mmh_tank_fill_mode(live.state, 0u64) == MEK_FILL_EMPTY
+        let td: MekGuiSdkAction = ubc_make_action(.DumpTank)
+        td.value_u8 = MEK_GUI_VENT_DUMPING
+        assert mek_apply_gui_sdk_action(mut live, td, pid)
+        assert mmh_tank_dump_mode(live.state, 0u64) == MEK_GUI_VENT_DUMPING
+        assert live.state.standalone_tanks[0u64].amount_mb == 0i64
+        assert live.state.standalone_tanks[0u64].content_key == 0u64
+    }
+
+    // 6. MTLV save/load roundtrip preserves per-machine and per-tank modes.
+    let raw: Vec<u8> = encode_mek_mtlv(live.state)
+    let loaded: MekModState = MekModState.new()
+    assert decode_mek_mtlv(raw.view_of(), mut loaded).is_ok()
+    assert loaded.machines.dump_mode_left[sep_i] == MEK_GUI_VENT_DUMP_EXCESS
+    assert loaded.machines.dump_mode_right[sep_i] == MEK_GUI_VENT_DUMPING
+    assert loaded.machines.rotary_mode[rot_i] == MEK_ROTARY_DECONDENSE
+    assert loaded.machines.auto_sort[fac_i]
+    assert mmh_tank_fill_mode(loaded, 0u64) == MEK_FILL_EMPTY
+    assert mmh_tank_dump_mode(loaded, 0u64) == MEK_GUI_VENT_DUMPING
+}
+
+test "mek_issue40_energy_cube_charge_discharge_conservation_and_guards" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    ubc_init_sim(sim)
+
+    let live: MekLiveState = MekLiveState.new()
+    assert mek_on_block_place(mut live.state, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:creative_energy_cube", 0i32, 2i32, 64i32, 0i32)
+
+    let tab_k: resource.ResourceKey = resource.key_from_bits(recipe_mek_key("energy_tablet"))
+    let tool_k: resource.ResourceKey = resource.key_from_bits(recipe_mek_key("meka_tool"))
+    let dirt_k: resource.ResourceKey = resource.key_from_bits(recipe_mc_key("dirt"))
+    let cr_cube_k: resource.ResourceKey = resource.key_from_bits(recipe_mek_key("creative_energy_cube"))
+
+    let rate: i64 = live.state.energy_cubes.cubes[0u64].max_rate
+    assert rate > 0i64
+    let init_fe: i64 = rate * 2i64 + 123i64
+    live.state.energy_cubes.cubes[0u64].energy = init_fe
+    resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_new(tab_k, 1i64))
+
+    provide { marrow.SimHost(sim) } {
+        // Tick 1: charges by exact max_rate with strict FE conservation.
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let s1: resource.ResourceStack = resource.Inventory.get(live.state.energy_cubes.charge_inv[0u64], 0u64)
+        let m1: u32 = resource.key_meta_hash(s1.key)
+        assert m1 != 0u32
+        let .Some(d1) = mek_lookup_item_mcp1(live.mcp_table, m1) else { assert false; return }
+        assert d1.energy == rate
+        assert live.state.energy_cubes.cubes[0u64].energy + d1.energy == init_fe
+
+        // Ticks 2 & 3: drains remainder of cube into tablet cleanly.
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let s3: resource.ResourceStack = resource.Inventory.get(live.state.energy_cubes.charge_inv[0u64], 0u64)
+        let m3: u32 = resource.key_meta_hash(s3.key)
+        let .Some(d3) = mek_lookup_item_mcp1(live.mcp_table, m3) else { assert false; return }
+        assert d3.energy == init_fe
+        assert live.state.energy_cubes.cubes[0u64].energy == 0i64
+
+        // Move charged tablet to discharge slot (1) and drain back into cube with exact conservation.
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_empty())
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 1u64, s3)
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let sd: resource.ResourceStack = resource.Inventory.get(live.state.energy_cubes.charge_inv[0u64], 1u64)
+        assert live.state.energy_cubes.cubes[0u64].energy == init_fe
+        // Fully drained generic tablet returns to empty canonical patch (meta_id == 0).
+        assert resource.key_meta_hash(sd.key) == 0u32
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 1u64, resource.stack_empty())
+
+        // Safety guards: stacked amount=2, non-chargeable dirt, META_ID_INVALID, and foreign meta_id are skipped.
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_new(tab_k, 2i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        assert live.state.energy_cubes.cubes[0u64].energy == init_fe
+        assert resource.key_meta_hash(resource.Inventory.get(live.state.energy_cubes.charge_inv[0u64], 0u64).key) == 0u32
+
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_new(dirt_k, 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        assert live.state.energy_cubes.cubes[0u64].energy == init_fe
+
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_new(resource.key_with_meta(tab_k, MMH_META_ID_INVALID), 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        assert live.state.energy_cubes.cubes[0u64].energy == init_fe
+
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_new(resource.key_with_meta(tab_k, 42u32), 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        assert live.state.energy_cubes.cubes[0u64].energy == init_fe
+        assert resource.key_meta_hash(resource.Inventory.get(live.state.energy_cubes.charge_inv[0u64], 0u64).key) == 42u32
+
+        // Meka-Tool charging updates nested modules_mtlv so mek_decode_mekatool_mcp1 reads exact FE.
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_new(tool_k, 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let st_tool: resource.ResourceStack = resource.Inventory.get(live.state.energy_cubes.charge_inv[0u64], 0u64)
+        let .Some(dec_tool) = mek_decode_mekatool_mcp1(live.mcp_table, resource.key_meta_hash(st_tool.key)) else { assert false; return }
+        assert dec_tool.energy == rate
+        assert live.state.energy_cubes.cubes[0u64].energy == init_fe - rate
+
+        // Creative Energy Cube item in discharge slot fills survival cube up to max_rate.
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_empty())
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 1u64, resource.stack_new(cr_cube_k, 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        assert live.state.energy_cubes.cubes[0u64].energy == init_fe
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[0u64], 1u64, resource.stack_empty())
+
+        // Creative Energy Cube block charges tablet to full ENERGY_TABLET_CAP_FE in 1 tick.
+        resource.Inventory.set(mut live.state.energy_cubes.charge_inv[1u64], 0u64, resource.stack_new(tab_k, 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let sc: resource.ResourceStack = resource.Inventory.get(live.state.energy_cubes.charge_inv[1u64], 0u64)
+        let .Some(dc) = mek_lookup_item_mcp1(live.mcp_table, resource.key_meta_hash(sc.key)) else { assert false; return }
+        assert dc.energy == ENERGY_TABLET_CAP_FE
+        assert live.state.energy_cubes.cubes[1u64].energy == resource.I64_MAX
+
+        // Full mcp_table aborts without draining cube FE (zero voiding).
+        let live_full: MekLiveState = MekLiveState.new()
+        live_full.mcp_table = component.ComponentInternTable.with_limits(0u64, 0u64)
+        assert mek_on_block_place(mut live_full.state, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+        live_full.state.energy_cubes.cubes[0u64].energy = 5_000i64
+        resource.Inventory.set(mut live_full.state.energy_cubes.charge_inv[0u64], 0u64, resource.stack_new(tab_k, 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live_full)
+        assert live_full.state.energy_cubes.cubes[0u64].energy == 5_000i64
+        assert resource.key_meta_hash(resource.Inventory.get(live_full.state.energy_cubes.charge_inv[0u64], 0u64).key) == 0u32
+    }
+}
