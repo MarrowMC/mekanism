@@ -5023,6 +5023,7 @@ pub struct MekLiveState {
     priv e_tap_consumed_tick: u64,
     priv esc_tap_consumed: bool,
     priv esc_tap_consumed_tick: u64,
+    priv tp_portal_guards: Map<u32, MhkTpPortalGuard>,
 }
 
 /// Creates a fresh empty `MekLiveState`.
@@ -5134,6 +5135,7 @@ pub fn MekLiveState.new() -> MekLiveState {
         e_tap_consumed_tick: 0u64,
         esc_tap_consumed: false,
         esc_tap_consumed_tick: 0u64,
+        tp_portal_guards: Map.new<u32, MhkTpPortalGuard>(),
     }
 }
 
@@ -6528,6 +6530,169 @@ pub fn MekLiveState.flush_pending_spilled_loaded(mut live: MekLiveState) -> u32 
         live.dirty = true
     }
     dropped
+}
+
+@derive(Copy, Eq)
+priv struct MhkTpPortalGuard {
+    priv cooldown_until_tick: u64,
+    priv must_exit_portal: bool,
+}
+
+priv fn mhk_tp_arm_guard(mut live: MekLiveState, player_id: u32, tick: u64) {
+    let until: u64 = if std.u64.MAX - tick < TELEPORTER_COOLDOWN_TICKS {
+        std.u64.MAX
+    } else {
+        tick + TELEPORTER_COOLDOWN_TICKS
+    }
+    live.tp_portal_guards.insert(player_id, MhkTpPortalGuard {
+        cooldown_until_tick: until,
+        must_exit_portal: true,
+    })
+}
+
+priv fn mhk_tp_find_pad(reg: TeleporterRegistry, pad_id: u64) -> Option<TeleporterPad> {
+    let i: u64 = 0u64
+    while i < reg.pads.len() {
+        if reg.pads[i].id == pad_id {
+            return .Some(reg.pads[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mhk_tp_player_in_pad_portal(
+    st: MekModState,
+    tb: MekTeleporterBlock,
+    pdim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> bool {
+    if tb.dim != pdim {
+        return false
+    }
+    let .Some(y1) = prim.checked_add_i32(tb.y, 1i32) else { return false }
+    let .Some(y2) = prim.checked_add_i32(tb.y, 2i32) else { return false }
+    if by != y1 && by != y2 {
+        return false
+    }
+    if bx == tb.x && bz == tb.z {
+        return true
+    }
+    teleporter_portal_contains_block(st, tb.dim, tb.x, tb.y, tb.z, bx, by, bz)
+}
+
+priv fn mhk_tp_viewer_id(freq: TeleporterFreqKey, player_id: u32) -> (u64, u64) needs { marrow.WorldRead } {
+    let pid_lo: u64 = player_id.to_u64()
+    if freq.is_public || TeleporterFreqKey.can_access(freq, 0u64, pid_lo) {
+        return (0u64, pid_lo)
+    }
+    if marrow.WorldRead.player_uuid(player_id) is .Some((uhi, ulo)) {
+        if TeleporterFreqKey.can_access(freq, uhi, ulo) {
+            return (uhi, ulo)
+        }
+    }
+    (0u64, pid_lo)
+}
+
+priv fn mhk_step_teleporters_live(mut live: MekLiveState) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if live.state.tp_blocks.len() == 0u64 {
+        if live.tp_portal_guards.len() > 0u64 {
+            live.tp_portal_guards.clear()
+        }
+        return false
+    }
+    let ids: [u32; 256] = [0u32; 256]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    let lim: u64 = if n.to_u64() < ids.len() { n.to_u64() } else { ids.len() }
+    if lim == 0u64 {
+        return false
+    }
+    let tick: u64 = live.state.tick
+    let changed: bool = false
+    let pi: u64 = 0u64
+    while pi < lim {
+        let pid: u32 = ids[pi]
+        pi += 1u64
+        if pid == 0u32 {
+            continue
+        }
+        let (pp, yaw, pitch): (marrow.Vec3d, f32, f32) =
+            marrow.WorldRead.player_pose(pid) ?? (marrow.WorldRead.player_pos(pid), 0.0f32, 0.0f32)
+        let pdim: i32 = marrow.WorldRead.player_dim(pid)
+        let .Some(bx) = mhk_floor_f64_to_i32(pp.x) else { continue }
+        let .Some(by) = mhk_floor_f64_to_i32(pp.y) else { continue }
+        let .Some(bz) = mhk_floor_f64_to_i32(pp.z) else { continue }
+
+        let hit_idx: Option<u64> = .None
+        let hit_pad: Option<TeleporterPad> = .None
+        let ti: u64 = 0u64
+        while ti < live.state.tp_blocks.len() {
+            let tb: MekTeleporterBlock = live.state.tp_blocks[ti]
+            if mhk_tp_find_pad(live.state.teleporters, tb.pad_id) is .Some(pad) {
+                if pad.frame_ok && mhk_tp_player_in_pad_portal(live.state, tb, pdim, bx, by, bz) {
+                    hit_idx = .Some(ti)
+                    hit_pad = .Some(pad)
+                    break
+                }
+            }
+            ti += 1u64
+        }
+
+        let .Some(src_i) = hit_idx else {
+            if live.tp_portal_guards.lookup(pid) is .Some(g) {
+                if tick >= g.cooldown_until_tick {
+                    let _: Option<MhkTpPortalGuard> = live.tp_portal_guards.remove(pid)
+                } else if g.must_exit_portal {
+                    live.tp_portal_guards.insert(pid, MhkTpPortalGuard {
+                        cooldown_until_tick: g.cooldown_until_tick,
+                        must_exit_portal: false,
+                    })
+                }
+            }
+            continue
+        }
+        let .Some(pad) = hit_pad else { continue }
+        if live.tp_portal_guards.lookup(pid) is .Some(g) {
+            if g.must_exit_portal || tick < g.cooldown_until_tick {
+                continue
+            }
+        }
+        // `name_hash == 0` is the default unbound frequency on newly placed Teleporters.
+        if pad.freq.name_hash == 0u64 {
+            continue
+        }
+        let tb: MekTeleporterBlock = live.state.tp_blocks[src_i]
+        if tb.energy <= 0i64 {
+            continue
+        }
+        let (vhi, vlo): (u64, u64) = mhk_tp_viewer_id(pad.freq, pid)
+        let energy: i64 = tb.energy
+        let (_, dst_opt): (TeleporterStatus, Option<TeleporterPad>) = trigger_teleporter_player(
+            live.state.teleporters,
+            pid,
+            pad.id,
+            pad.freq,
+            vhi,
+            vlo,
+            pad.frame_ok,
+            tb.dim,
+            tb.x,
+            tb.y,
+            tb.z,
+            yaw,
+            pitch,
+            mut energy,
+        )
+        if dst_opt is .Some(dst) {
+            live.state.tp_blocks[src_i].energy = energy
+            mhk_tp_arm_guard(mut live, pid, tick)
+            marrow.Core.log(marrow.LogLevel.Info, "mekanism: portal teleport player=${pid} -> (${dst.dim}, ${dst.x}, ${dst.y}, ${dst.z})")
+            changed = true
+        }
+    }
+    changed
 }
 
 priv fn mhk_step_heat_gen_passive_lava(mut live: MekLiveState) -> bool needs { marrow.WorldRead } {
@@ -8043,6 +8208,7 @@ priv fn mhk_reset_player_state(mut live: MekLiveState) {
     live.last_teleport_dest = .None
     live.last_tp_selected_idx = -1i32
     live.last_held_item_hash = 0u64
+    live.tp_portal_guards.clear()
 }
 
 priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite } {
@@ -12400,6 +12566,26 @@ pub fn mek_apply_gui_sdk_action(
                     }
                 }
             }
+            if live.state.active_screen == .Teleporter && act.value_i32 >= 0i32 {
+                let vis: Vec<TeleporterFreqEntry> = TeleporterFreqBook.list_visible(
+                    live.state.tp_freq_book,
+                    0u64,
+                    player_id.to_u64(),
+                    act.flag,
+                )
+                let su: u64 = act.value_i32.to_u64()
+                if su < vis.len() {
+                    let fk: TeleporterFreqKey = vis[su].key
+                    if live.state.ui.teleporter_portable {
+                        PortableTeleporter.set_freq(mut live.state.portable_teleporter, fk)
+                    } else if mhk_selected_block_info(live.state) is .Some((.Teleporter, payload)) {
+                        let pu: u64 = payload.to_u64()
+                        if pu < live.state.tp_blocks.len() {
+                            let _: bool = TeleporterRegistry.set_pad_freq(mut live.state.teleporters, live.state.tp_blocks[pu].pad_id, fk)
+                        }
+                    }
+                }
+            }
             if mhk_selected_block_info(live.state) is .Some((.QuantumEntangloporter, _)) {
                 let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
             }
@@ -12453,23 +12639,28 @@ pub fn mek_apply_gui_sdk_action(
                         let _: bool = TeleporterFreqBook.remove(mut live.state.tp_freq_book, vis[du].key, 0u64, owner_lo)
                     }
                 }
+                changed = true
             } else if act.index == 2u8 {
-                let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+                let (pp, yaw, pitch): (marrow.Vec3d, f32, f32) =
+                    marrow.WorldRead.player_pose(player_id) ?? (marrow.WorldRead.player_pos(player_id), 0.0f32, 0.0f32)
                 let pdim: i32 = marrow.WorldRead.player_dim(player_id)
                 if mhk_floor_f64_to_i32(pp.x) is .Some(sx) {
                     if mhk_floor_f64_to_i32(pp.y) is .Some(sy) {
                         if mhk_floor_f64_to_i32(pp.z) is .Some(sz) {
                             let pt: PortableTeleporter = live.state.portable_teleporter
-                            if PortableTeleporter.teleport(mut pt, live.state.teleporters, pdim, sx, sy, sz) is .Some(dst) {
-                                live.last_teleport_dest = .Some((dst.dim, dst.x, dst.y, dst.z))
-                                let _: bool = mek_trigger_criterion(player_id, MEK_TRIG_TELEPORT, content.id_hash(MEK_NS, "portable_teleporter"), 0u32, "")
-                                marrow.Core.log(marrow.LogLevel.Info, "mekanism: teleport -> (${dst.dim}, ${dst.x}, ${dst.y}, ${dst.z})")
+                            if pt.freq.name_hash != 0u64 {
+                                if PortableTeleporter.teleport_player(mut pt, live.state.teleporters, player_id, pdim, sx, sy, sz, yaw, pitch) is .Some(dst) {
+                                    live.last_teleport_dest = .Some((dst.dim, dst.x, dst.y, dst.z))
+                                    mhk_tp_arm_guard(mut live, player_id, live.state.tick)
+                                    marrow.Core.log(marrow.LogLevel.Info, "mekanism: teleport -> (${dst.dim}, ${dst.x}, ${dst.y}, ${dst.z})")
+                                    changed = true
+                                }
                             }
                             live.state.portable_teleporter = pt
                         }
                     }
                 }
-            } else if act.index == 0u8 && !live.state.ui.teleporter_portable {
+            } else if act.index == 0u8 {
                 let vis: Vec<TeleporterFreqEntry> = TeleporterFreqBook.list_visible(
                     live.state.tp_freq_book,
                     0u64,
@@ -12477,16 +12668,21 @@ pub fn mek_apply_gui_sdk_action(
                     live.state.ui.teleporter_is_public,
                 )
                 if vis.len() > 0u64 {
-                    if mhk_selected_block_info(live.state) is .Some((.Teleporter, payload)) {
+                    let fk: TeleporterFreqKey = vis[vis.len() - 1u64].key
+                    if live.state.ui.teleporter_portable {
+                        PortableTeleporter.set_freq(mut live.state.portable_teleporter, fk)
+                        changed = true
+                    } else if mhk_selected_block_info(live.state) is .Some((.Teleporter, payload)) {
                         let pu: u64 = payload.to_u64()
                         if pu < live.state.tp_blocks.len() {
-                            let fk: TeleporterFreqKey = vis[vis.len() - 1u64].key
                             let _: bool = TeleporterRegistry.set_pad_freq(mut live.state.teleporters, live.state.tp_blocks[pu].pad_id, fk)
+                            changed = true
                         }
                     }
                 }
+            } else {
+                changed = true
             }
-            changed = true
         },
         .SorterAction => {
             if act.index == 3u8 {
@@ -13236,6 +13432,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     mmh_on_server_tick_inner(mut live.state, false)
     let tick: u64 = live.state.tick
     let miner_changed: bool = mhk_step_miners_live(mut live)
+    let tp_changed: bool = mhk_step_teleporters_live(mut live)
     let lava_gen: bool = mhk_step_heat_gen_passive_lava(mut live)
     let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
     let moved: u32 = MekLiveState.step_port_bus(mut live)
@@ -13258,6 +13455,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     }
     if moved > 0u32
         || miner_changed
+        || tp_changed
         || dropped > 0u32
         || spilled_changed
         || mcp_dropped > 0u32
@@ -13502,6 +13700,9 @@ priv fn mhk_on_net_c2s_body(mut live: MekLiveState) -> bool needs { marrow.Core,
 
 priv fn mhk_on_player_leave_body(mut live: MekLiveState, ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let ev_pid: u32 = ev.player_id
+    if ev_pid != 0u32 {
+        let _: Option<MhkTpPortalGuard> = live.tp_portal_guards.remove(ev_pid)
+    }
     let pid_u64: u64 = ev_pid.to_u64()
     let active_pid: u32 = mhk_active_player_id_u32(live)
     let owns_local: bool = if ev_pid != 0u32 {

@@ -1,0 +1,328 @@
+namespace mekanism
+
+// Live SimHost integration tests for placed Teleporter portals and Portable Teleporter (#36).
+
+priv fn mtlt_place_frame_4x4(
+    mut live: MekLiveState,
+    dim: i32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    along_x: bool,
+    core_last: bool,
+) -> (i32, i32, i32) {
+    let cx: i32 = if along_x { ox + 1i32 } else { ox }
+    let cz: i32 = if along_x { oz } else { oz + 1i32 }
+    if !core_last {
+        assert MekLiveState.place_block(mut live, "mekanism:teleporter", dim, cx, oy, cz)
+    }
+    let fy: i32 = 0i32
+    while fy < 4i32 {
+        let fx: i32 = 0i32
+        while fx < 4i32 {
+            let is_border: bool = fx == 0i32 || fx == 3i32 || fy == 0i32 || fy == 3i32
+            let is_core: bool = fx == 1i32 && fy == 0i32
+            if is_border && !is_core {
+                let wx: i32 = if along_x { ox + fx } else { ox }
+                let wz: i32 = if along_x { oz } else { oz + fx }
+                assert MekLiveState.place_block(mut live, "mekanism:teleporter_frame", dim, wx, oy + fy, wz)
+            }
+            fx += 1i32
+        }
+        fy += 1i32
+    }
+    if core_last {
+        assert MekLiveState.place_block(mut live, "mekanism:teleporter", dim, cx, oy, cz)
+    }
+    (cx, oy, cz)
+}
+
+priv fn mtlt_near(a: f64, b: f64) -> bool {
+    let d: f64 = if a >= b { a - b } else { b - a }
+    d < 0.0001f64
+}
+
+test "teleporter_live_portable_moves_player_and_refunds_on_reject" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 7u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        // Set a non-zero yaw/pitch to verify angle preservation.
+        assert marrow.WorldWrite.player_teleport(pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }, 45.0f32, -15.0f32)
+
+        let fk: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Home"))
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            // Two linked pads: pad 0 in dim -1 (cross-dim, lower id -> chosen first) and pad 1 in dim 0.
+            let _ = mtlt_place_frame_4x4(mut live, -1i32, 100i32, 70i32, -20i32, true, true)
+            let _ = mtlt_place_frame_4x4(mut live, 0i32, 40i32, 64i32, 0i32, true, false)
+            assert live.state.tp_blocks.len() == 2u64
+            live.state.tp_blocks[0u64].energy = 100_000i64
+            live.state.tp_blocks[1u64].energy = 100_000i64
+
+            // Unbound PortableTeleporter must not jump to unbound pads.
+            let _: i64 = PortableTeleporter.charge(mut live.state.portable_teleporter, 50_000i64)
+            let go: MekGuiSdkAction = MekGuiSdkAction.none()
+            go.kind = .TeleporterAction
+            go.index = 2u8
+            assert !mek_apply_gui_sdk_action(mut live, go, pid)
+            assert live.state.portable_teleporter.energy == 50_000i64
+            assert live.last_teleport_dest.is_none()
+
+            // Bind both pads and bind PortableTeleporter via GUI Set (index 0) and SelectFrequency.
+            let _: Option<TeleporterFreqKey> = TeleporterFreqBook.add(mut live.state.tp_freq_book, "Home", true, 0u64, pid.to_u64())
+            assert TeleporterRegistry.set_pad_freq(mut live.state.teleporters, live.state.tp_blocks[0u64].pad_id, fk)
+            assert TeleporterRegistry.set_pad_freq(mut live.state.teleporters, live.state.tp_blocks[1u64].pad_id, fk)
+            live.state.active_screen = .Teleporter
+            live.state.ui.teleporter_portable = true
+            live.state.ui.teleporter_is_public = true
+            let set_act: MekGuiSdkAction = MekGuiSdkAction.none()
+            set_act.kind = .TeleporterAction
+            set_act.index = 0u8
+            assert mek_apply_gui_sdk_action(mut live, set_act, pid)
+            assert live.state.portable_teleporter.freq == fk
+
+            // Reset freq and verify SelectFrequency binds it too.
+            PortableTeleporter.set_freq(mut live.state.portable_teleporter, TeleporterFreqKey.public(0u64))
+            let sel_act: MekGuiSdkAction = MekGuiSdkAction.none()
+            sel_act.kind = .SelectFrequency
+            sel_act.value_i32 = 0i32
+            sel_act.flag = true
+            assert mek_apply_gui_sdk_action(mut live, sel_act, pid)
+            assert live.state.portable_teleporter.freq == fk
+
+            // Rejected host teleport (unknown player 999) refunds FE completely.
+            assert !mek_apply_gui_sdk_action(mut live, go, 999u32)
+            assert live.state.portable_teleporter.energy == 50_000i64
+            assert live.last_teleport_dest.is_none()
+
+            // Insufficient FE does not move or charge.
+            live.state.portable_teleporter.energy = TELEPORT_CROSS_DIM_COST - 1i64
+            assert !mek_apply_gui_sdk_action(mut live, go, pid)
+            assert live.state.portable_teleporter.energy == TELEPORT_CROSS_DIM_COST - 1i64
+
+            // Queue valid action as on_hud_2d does so on_server_tick drains it server-side.
+            live.state.portable_teleporter.energy = 50_000i64
+            live.pending_gui_actions.push((go, pid))
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.player_dim(pid) == -1i32
+        let (pos, yaw, pitch): (marrow.Vec3d, f32, f32) =
+            marrow.WorldRead.player_pose(pid) ?? (marrow.WorldRead.player_pos(pid), 0.0f32, 0.0f32)
+        assert mtlt_near(pos.x, 101.5f64)
+        assert mtlt_near(pos.y, 71.0f64)
+        assert mtlt_near(pos.z, -19.5f64)
+        assert yaw == 45.0f32 && pitch == -15.0f32
+
+        // Standing inside destination pad 0 must NOT bounce the player to pad 1.
+        let _: u64 = on_server_tick()
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.player_dim(pid) == -1i32
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.portable_teleporter.energy == 50_000i64 - TELEPORT_CROSS_DIM_COST
+            assert live.last_teleport_dest == .Some((-1i32, 101i32, 70i32, -20i32))
+            assert live.state.tp_blocks[0u64].energy == 100_000i64
+            assert live.state.tp_blocks[1u64].energy == 100_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+        on_shutdown()
+    }
+}
+
+test "teleporter_live_placed_portal_teleports_and_guards_ping_pong" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 11u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.0f64, z: 0.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        let fk: TeleporterFreqKey = TeleporterFreqKey.public(tp_hash_name("Link"))
+        let expected_cost: i64 = calc_teleport_cost(true, teleport_distance(1i32, 64i32, 0i32, 50i32, 64i32, 11i32))
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            // Portal A along X at ox=0..3, core at (1, 64, 0) placed LAST; interior cols x=1,2.
+            let (ax, ay, az): (i32, i32, i32) = mtlt_place_frame_4x4(mut live, 0i32, 0i32, 64i32, 0i32, true, true)
+            assert ax == 1i32 && ay == 64i32 && az == 0i32
+            // Portal B along Z at oz=10..13, core at (50, 64, 11) placed first.
+            let (bx, by, bz): (i32, i32, i32) = mtlt_place_frame_4x4(mut live, 0i32, 50i32, 64i32, 10i32, false, false)
+            assert bx == 50i32 && by == 64i32 && bz == 11i32
+            assert live.state.teleporters.pads[0u64].frame_ok
+            assert live.state.teleporters.pads[1u64].frame_ok
+            // Powered but unbound: must NOT teleport.
+            live.state.tp_blocks[0u64].energy = 100_000i64
+            live.state.tp_blocks[1u64].energy = 100_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        let _: u64 = on_server_tick()
+        assert mtlt_near(marrow.WorldRead.player_pos(pid).x, 2.5f64)
+
+        // Bind frequency, drain portal A -> unpowered must NOT teleport.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert TeleporterRegistry.set_pad_freq(mut live.state.teleporters, live.state.tp_blocks[0u64].pad_id, fk)
+            assert TeleporterRegistry.set_pad_freq(mut live.state.teleporters, live.state.tp_blocks[1u64].pad_id, fk)
+            live.state.tp_blocks[0u64].energy = 0i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+        let _: u64 = on_server_tick()
+        assert mtlt_near(marrow.WorldRead.player_pos(pid).x, 2.5f64)
+
+        // Power portal A: player standing in second interior column (2.5, 65.0, 0.5) jumps to B.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            live.state.tp_blocks[0u64].energy = 100_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+        let _: u64 = on_server_tick()
+        let p_after_a: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+        assert mtlt_near(p_after_a.x, 50.5f64)
+        assert mtlt_near(p_after_a.y, 65.0f64)
+        assert mtlt_near(p_after_a.z, 11.5f64)
+
+        // Stay inside portal B well past TELEPORTER_COOLDOWN_TICKS: exit-portal guard prevents ping-pong.
+        let t: u64 = 0u64
+        while t < TELEPORTER_COOLDOWN_TICKS + 5u64 {
+            let _: u64 = on_server_tick()
+            t += 1u64
+        }
+        assert mtlt_near(marrow.WorldRead.player_pos(pid).x, 50.5f64)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.tp_blocks[0u64].energy == 100_000i64 - expected_cost
+            assert live.state.tp_blocks[1u64].energy == 100_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        // Step out of portal B for 1 tick (cooldown already elapsed), then step into B's 2nd Z column (50.5, 65, 12.5).
+        assert marrow.WorldWrite.player_teleport(pid, 0i32, marrow.Vec3d { x: 55.5f64, y: 65.0f64, z: 11.5f64 }, 0.0f32, 0.0f32)
+        let _: u64 = on_server_tick()
+        assert marrow.WorldWrite.player_teleport(pid, 0i32, marrow.Vec3d { x: 50.5f64, y: 65.0f64, z: 12.5f64 }, 0.0f32, 0.0f32)
+        let _: u64 = on_server_tick()
+        let p_back_a: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+        assert mtlt_near(p_back_a.x, 1.5f64)
+        assert mtlt_near(p_back_a.y, 65.0f64)
+        assert mtlt_near(p_back_a.z, 0.5f64)
+
+        // Step out immediately and re-enter A BEFORE cooldown expires: must wait for cooldown.
+        assert marrow.WorldWrite.player_teleport(pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 65.0f64, z: 5.5f64 }, 0.0f32, 0.0f32)
+        let _: u64 = on_server_tick()
+        assert marrow.WorldWrite.player_teleport(pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 65.0f64, z: 0.5f64 }, 0.0f32, 0.0f32)
+        let _: u64 = on_server_tick()
+        assert mtlt_near(marrow.WorldRead.player_pos(pid).x, 1.5f64)
+
+        // Once remaining cooldown ticks finish, player already re-entered so portal A fires again.
+        let w: u64 = 0u64
+        while w < TELEPORTER_COOLDOWN_TICKS {
+            let _: u64 = on_server_tick()
+            w += 1u64
+        }
+        assert mtlt_near(marrow.WorldRead.player_pos(pid).x, 50.5f64)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.tp_blocks[0u64].energy == 100_000i64 - expected_cost * 2i64
+            assert live.state.tp_blocks[1u64].energy == 100_000i64 - expected_cost
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+        on_shutdown()
+    }
+}
+
+test "teleporter_live_cross_dim_private_and_broken_frame" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let owner: u32 = 21u32
+    let guest: u32 = 22u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, owner, 0i32, marrow.Vec3d { x: 1.5f64, y: 65.0f64, z: 0.5f64 })
+    let _: ai.EntityId = marrow.sim_add_player(sim, guest, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.0f64, z: 0.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        let fk_priv: TeleporterFreqKey = TeleporterFreqKey.private(tp_hash_name("Vault"), 0u64, owner.to_u64())
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let _ = mtlt_place_frame_4x4(mut live, 0i32, 0i32, 64i32, 0i32, true, true)
+            let _ = mtlt_place_frame_4x4(mut live, -1i32, 20i32, 40i32, 30i32, true, true)
+            assert TeleporterRegistry.set_pad_freq(mut live.state.teleporters, live.state.tp_blocks[0u64].pad_id, fk_priv)
+            assert TeleporterRegistry.set_pad_freq(mut live.state.teleporters, live.state.tp_blocks[1u64].pad_id, fk_priv)
+            live.state.tp_blocks[0u64].energy = 10_000i64
+            live.state.tp_blocks[1u64].energy = 10_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        let _: u64 = on_server_tick()
+        // Owner crosses into dim -1; guest is denied and stays in dim 0.
+        assert marrow.WorldRead.player_dim(owner) == -1i32
+        assert mtlt_near(marrow.WorldRead.player_pos(owner).x, 21.5f64)
+        assert mtlt_near(marrow.WorldRead.player_pos(owner).y, 41.0f64)
+        assert mtlt_near(marrow.WorldRead.player_pos(owner).z, 30.5f64)
+        assert marrow.WorldRead.player_dim(guest) == 0i32
+        assert mtlt_near(marrow.WorldRead.player_pos(guest).x, 2.5f64)
+
+        // Break one frame block on portal B and verify owner cannot teleport back even after guard clears.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.tp_blocks[0u64].energy == 10_000i64 - TELEPORT_CROSS_DIM_COST
+            assert live.tp_portal_guards.contains(owner)
+            let ev: marrow.EventContext = marrow.event_context_empty()
+            ev.player_id = owner
+            mhk_on_player_leave_body(mut live, ev)
+            assert !live.tp_portal_guards.contains(owner)
+            let _: Vec<(u64, i64)> = MekLiveState.break_block(mut live, -1i32, 20i32, 43i32, 30i32)
+            assert !live.state.teleporters.pads[1u64].frame_ok
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+            return
+        }
+
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.player_dim(owner) == -1i32
+        on_shutdown()
+    }
+}
