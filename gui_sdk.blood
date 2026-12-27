@@ -469,6 +469,8 @@ pub struct MekGuiSdkState {
     pub miner_visuals: bool,
     /// Selected filter type to add on the Digital Miner Config tab (`0` Tag, `1` Item, `2` Mod, `3` Material).
     pub miner_filter_kind: u8,
+    /// Editable filter pattern typed on the Digital Miner Config tab (for example `"c:ores"` or `"minecraft:diamond_ore"`).
+    pub miner_filter_text: str,
     /// Active Robit tab across all 8 `RobitPanelTab` tabs (`MEK_GUI_SDK_ROBIT_*`).
     pub robit_tab: u8,
     /// Editable draft name displayed on the Robit `Name` tab.
@@ -524,6 +526,7 @@ pub fn MekGuiSdkState.new() -> MekGuiSdkState {
         miner_tab: 0u8,
         miner_visuals: false,
         miner_filter_kind: 0u8,
+        miner_filter_text: "",
         robit_tab: MEK_GUI_SDK_ROBIT_MAIN,
         robit_name_draft: "Robit",
         heater_target_fe: 100i64,
@@ -4534,19 +4537,27 @@ priv fn mgs_render_miner(
         }
         if mgs_button(th, "mgs.miner.reset", "Reset", true, marrow.rect(ox + 124.0f32, oy + 50.0f32, 96.0f32, 14.0f32)) {
             if has {
-                st.miners[idx].running = false
-                st.miners[idx].scanned_sections = 0u32
-                st.miners[idx].found_queue.clear()
-                st.miners[idx].tick_acc = 0u32
+                MinerState.reset_scan(mut st.miners[idx], true)
             }
             act = mgs_pick(act, mgs_act(.MinerReset))
         }
-        // 27-slot output inventory (9x3).
+        // 27-slot output inventory (9x3), backed by st.miner_out_invs[idx] and session slots 0..27.
+        let has_inv: bool = has && idx < st.miner_out_invs.len()
         let oi: u64 = 0u64
         while oi < 27u64 {
             let col: u64 = oi % 9u64
             let row: u64 = oi / 9u64
-            act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.miner.out.", oi), 0u64, 0i64, .Output, (40u64 + oi).to_u16(), marrow.rect(ox + 8.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 78.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            let (ok, oa): (u64, i64) = if has_inv && oi < resource.Inventory.slot_count(st.miner_out_invs[idx]) {
+                let rs: resource.ResourceStack = resource.Inventory.get(st.miner_out_invs[idx], oi)
+                if resource.stack_is_empty(rs) {
+                    (0u64, 0i64)
+                } else {
+                    (mgs_display_item_key(st.canonical_item_hashes, rs.key.bits), rs.amount)
+                }
+            } else {
+                (0u64, 0i64)
+            }
+            act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.miner.out.", oi), ok, oa, .Output, oi.to_u16(), marrow.rect(ox + 8.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 78.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             oi += 1u64
         }
         act = mgs_pick(act, mgs_slot(th, "mgs.miner.power", 0u64, 0i64, .Power, 70u16, marrow.rect(ox + 186.0f32, oy + 78.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
@@ -4557,7 +4568,7 @@ priv fn mgs_render_miner(
             let nr: u8 = rad - 1u8
             if has {
                 st.miners[idx].config.radius = nr
-                st.miners[idx].total_sections = MinerConfig.total_sections(st.miners[idx].config)
+                MinerState.reset_scan(mut st.miners[idx], false)
             }
             let a: MekGuiSdkAction = mgs_act(.MinerSetBound)
             a.index = 0u8
@@ -4568,7 +4579,7 @@ priv fn mgs_render_miner(
             let nr: u8 = rad + 1u8
             if has {
                 st.miners[idx].config.radius = nr
-                st.miners[idx].total_sections = MinerConfig.total_sections(st.miners[idx].config)
+                MinerState.reset_scan(mut st.miners[idx], false)
             }
             let a: MekGuiSdkAction = mgs_act(.MinerSetBound)
             a.index = 0u8
@@ -4578,7 +4589,10 @@ priv fn mgs_render_miner(
         mgs_label(th, "mgs.miner.miny_lbl", mgs_cat2("MinY:", mgs_fmt_i64(min_y.to_i64())), ox + 8.0f32, oy + 50.0f32)
         if mgs_button(th, "mgs.miner.miny_dec", "-", true, marrow.rect(ox + 56.0f32, oy + 48.0f32, 16.0f32, 12.0f32)) {
             let ny: i32 = mgs_clamp_i32(min_y.to_i32() - 4i32, -2048i32, max_y.to_i32())
-            if has { st.miners[idx].config.min_y = ny.to_i16() }
+            if has {
+                st.miners[idx].config.min_y = ny.to_i16()
+                MinerState.reset_scan(mut st.miners[idx], false)
+            }
             let a: MekGuiSdkAction = mgs_act(.MinerSetBound)
             a.index = 1u8
             a.value_i32 = ny
@@ -4586,7 +4600,10 @@ priv fn mgs_render_miner(
         }
         if mgs_button(th, "mgs.miner.miny_inc", "+", true, marrow.rect(ox + 74.0f32, oy + 48.0f32, 16.0f32, 12.0f32)) {
             let ny: i32 = mgs_clamp_i32(min_y.to_i32() + 4i32, -2048i32, max_y.to_i32())
-            if has { st.miners[idx].config.min_y = ny.to_i16() }
+            if has {
+                st.miners[idx].config.min_y = ny.to_i16()
+                MinerState.reset_scan(mut st.miners[idx], false)
+            }
             let a: MekGuiSdkAction = mgs_act(.MinerSetBound)
             a.index = 1u8
             a.value_i32 = ny
@@ -4595,7 +4612,10 @@ priv fn mgs_render_miner(
         mgs_label(th, "mgs.miner.maxy_lbl", mgs_cat2("MaxY:", mgs_fmt_i64(max_y.to_i64())), ox + 8.0f32, oy + 64.0f32)
         if mgs_button(th, "mgs.miner.maxy_dec", "-", true, marrow.rect(ox + 56.0f32, oy + 62.0f32, 16.0f32, 12.0f32)) {
             let ny: i32 = mgs_clamp_i32(max_y.to_i32() - 4i32, min_y.to_i32(), 2048i32)
-            if has { st.miners[idx].config.max_y = ny.to_i16() }
+            if has {
+                st.miners[idx].config.max_y = ny.to_i16()
+                MinerState.reset_scan(mut st.miners[idx], false)
+            }
             let a: MekGuiSdkAction = mgs_act(.MinerSetBound)
             a.index = 2u8
             a.value_i32 = ny
@@ -4603,7 +4623,10 @@ priv fn mgs_render_miner(
         }
         if mgs_button(th, "mgs.miner.maxy_inc", "+", true, marrow.rect(ox + 74.0f32, oy + 62.0f32, 16.0f32, 12.0f32)) {
             let ny: i32 = mgs_clamp_i32(max_y.to_i32() + 4i32, min_y.to_i32(), 2048i32)
-            if has { st.miners[idx].config.max_y = ny.to_i16() }
+            if has {
+                st.miners[idx].config.max_y = ny.to_i16()
+                MinerState.reset_scan(mut st.miners[idx], false)
+            }
             let a: MekGuiSdkAction = mgs_act(.MinerSetBound)
             a.index = 2u8
             a.value_i32 = ny
@@ -4617,7 +4640,10 @@ priv fn mgs_render_miner(
         }
         let ni: bool = kit_vanilla.mc_toggle_sdk(th, "mgs.miner.inverse", "Inverse", inv_m, marrow.rect(ox + 8.0f32, oy + 91.0f32, 82.0f32, 12.0f32))
         if ni != inv_m {
-            if has { st.miners[idx].config.inverse_mode = ni }
+            if has {
+                st.miners[idx].config.inverse_mode = ni
+                MinerState.reset_scan(mut st.miners[idx], false)
+            }
             let a: MekGuiSdkAction = mgs_act(.MinerToggleOption); a.index = 1u8; a.flag = ni; act = mgs_pick(act, a)
         }
         let nae: bool = kit_vanilla.mc_toggle_sdk(th, "mgs.miner.auto_eject", "Auto-Ej", ae, marrow.rect(ox + 8.0f32, oy + 104.0f32, 82.0f32, 12.0f32))
@@ -4631,25 +4657,42 @@ priv fn mgs_render_miner(
             let a: MekGuiSdkAction = mgs_act(.MinerToggleOption); a.index = 3u8; a.flag = nap; act = mgs_pick(act, a)
         }
 
-        // Filter list well + Tag/Item/Mod/Mat add buttons + remove.
-        let wr: marrow.Rect = marrow.rect(ox + 96.0f32, oy + 34.0f32, 126.0f32, 74.0f32)
+        // Filter list well + pattern input + Tag/Item/Mod/Mat add buttons + remove.
+        let wr: marrow.Rect = marrow.rect(ox + 96.0f32, oy + 34.0f32, 126.0f32, 58.0f32)
         mgs_recessed_well(th, wr)
         let fi: u64 = 0u64
-        while fi < st.ui.miner_filter_labels.len() && fi < 5u64 {
+        while fi < st.ui.miner_filter_labels.len() && fi < 4u64 {
             let rr: marrow.Rect = marrow.rect(wr.x + 2.0f32, wr.y + 2.0f32 + fi.to_f32() * 14.0f32, wr.w - 4.0f32, 13.0f32)
             if kit_vanilla.mc_list_row_sdk(th, mgs_fmt_id_idx("mgs.miner.f.", fi), st.ui.miner_filter_labels[fi], st.ui.miner_selected_filter == fi.to_i32(), rr) {
                 st.ui.miner_selected_filter = fi.to_i32()
             }
             fi += 1u64
         }
+        let fir: marrow.InputResult = mgs_text_box(th, "mgs.miner.filter_input", sdk.miner_filter_text, "c:ores / id", 64u32, marrow.rect(ox + 96.0f32, oy + 95.0f32, 126.0f32, 14.0f32))
+        if fir.focused { sdk.text_input_focused = true }
+        if fir.changed { sdk.miner_filter_text = fir.value.clone() }
         let fk: u8 = 0u8
         while fk < 4u8 {
             let fl: str = match fk { 0u8 => "Tag", 1u8 => "Item", 2u8 => "Mod", _ => "Mat" }
             if mgs_button(th, mgs_fmt_id_idx("mgs.miner.add_f.", fk.to_u64()), fl, true, marrow.rect(ox + 96.0f32 + fk.to_f32() * 25.0f32, oy + 112.0f32, 24.0f32, 14.0f32)) {
                 sdk.miner_filter_kind = fk
-                st.ui.miner_filter_labels.push(mgs_cat2(mgs_miner_filter_prefix(fk), "ores"))
+                let (fkind, norm, fhash): (MinerFilterKind, str, u64) = miner_normalize_filter_spec(fk, sdk.miner_filter_text)
+                let added_ui: bool = if has {
+                    mmh_ensure_miner_buffers(mut st)
+                    let ok: bool = miner_add_rich_filter(mut st.miner_filters[idx], MinerFilter.new(fkind, fhash), MINER_MAX_FILTERS)
+                    if ok {
+                        MinerState.reset_scan(mut st.miners[idx], false)
+                    }
+                    ok
+                } else {
+                    st.ui.miner_filter_labels.len() < MINER_MAX_FILTERS
+                }
+                if added_ui && st.ui.miner_filter_labels.len() < MINER_MAX_FILTERS {
+                    st.ui.miner_filter_labels.push(mgs_cat2(mgs_miner_filter_prefix(fk), norm))
+                }
                 let a: MekGuiSdkAction = mgs_act(.MinerEditFilter)
                 a.index = fk
+                a.value_u8 = 1u8
                 a.flag = true
                 act = mgs_pick(act, a)
             }

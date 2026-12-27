@@ -6588,6 +6588,713 @@ priv fn mhk_step_heat_gen_passive_lava(mut live: MekLiveState) -> bool needs { m
     generated_any
 }
 
+
+priv const MHK_MINER_MAX_UNLOADED_SKIPS_PER_TICK: u32 = 64u32
+priv const MHK_MINER_MAX_STALE_POPS_PER_TICK: u32 = 16u32
+priv const MHK_MINER_MAX_QUEUE_LEN: u64 = 1_048_576u64
+priv const MHK_MINER_AUTO_EJECT_MAX: i64 = 64i64
+priv const MHK_MINER_AUTO_PULL_MAX: i64 = 16i64
+
+priv fn mhk_remove_u32_value(mut list: Vec<u32>, target: u32) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == target {
+            return mhk_remove_u32_at(mut list, i)
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mhk_miner_read_state_name(state_id: u32) -> str needs { marrow.WorldRead } {
+    if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
+        return ""
+    }
+    let small: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(state_id, mut small)
+    if n <= 0i64 {
+        return ""
+    }
+    let nu: u64 = n.to_u64()
+    if nu <= 256u64 {
+        return try { std.text.from_utf8_slice(small[0u64..nu])? } catch { std.Malformed { .. } => "" }
+    }
+    if nu > 512u64 {
+        return ""
+    }
+    let big: Vec<u8> = Vec.filled<u8>(nu, 0u8)
+    let bm: [u8] = big.view_of_mut()
+    let n2: i64 = marrow.WorldRead.block_state_name(state_id, mut bm)
+    if n2 <= 0i64 || n2.to_u64() > nu {
+        return ""
+    }
+    try { std.text.from_utf8_slice(big.view_of()[0u64..n2.to_u64()])? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn mhk_miner_block_item_hash(state_id: u32) -> u64 needs { marrow.WorldRead } {
+    if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
+        return 0u64
+    }
+    let direct: u64 = marrow.WorldRead.block_to_item(state_id)
+    if direct != 0u64 {
+        return direct
+    }
+    if marrow.WorldRead.block_meta(state_id) is .Some(bm) {
+        if bm.block_item_hash != 0u64 {
+            return bm.block_item_hash
+        }
+    }
+    let raw_name: str = mhk_miner_read_state_name(state_id)
+    if raw_name.is_empty() {
+        return 0u64
+    }
+    let base: str = miner_strip_block_state_props(raw_name)
+    if base.is_empty() || miner_is_unmineable_name(base) {
+        return 0u64
+    }
+    prim.id_hash_full(base)
+}
+
+priv fn mhk_miner_state_matches(
+    state_id: u32,
+    cfg: MinerConfig,
+    filters: [MinerFilter],
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
+        return false
+    }
+    if cfg.replace_state != 0u32 && state_id == cfg.replace_state {
+        return false
+    }
+    let s_arr: [u32; 1] = [state_id]
+    let f_arr: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let got_f: u32 = marrow.WorldRead.block_facts(s_arr, mut f_arr)
+    if got_f > 0u32 && (f_arr[0u64].flags & marrow.BLOCK_KNOWN) != 0u32 {
+        let fl: u32 = f_arr[0u64].flags
+        if (fl & marrow.BLOCK_AIR) != 0u32 {
+            return false
+        }
+        if f_arr[0u64].hardness < 0.0f32 {
+            return false
+        }
+        if (fl & marrow.BLOCK_FLUID_ANY) != 0u32 && f_arr[0u64].box_count == 0u32 {
+            return false
+        }
+    }
+    if marrow.WorldRead.block_properties(state_id) is .Some(bp) {
+        if bp.destroy_time < 0.0f32 {
+            return false
+        }
+    }
+    let raw_name: str = mhk_miner_read_state_name(state_id)
+    let base_name: str = if raw_name.is_empty() { "" } else { miner_strip_block_state_props(raw_name) }
+    if !base_name.is_empty() && miner_is_unmineable_name(base_name) {
+        return false
+    }
+    let meta_block_hash: u64 = 0u64
+    let meta_item_hash: u64 = 0u64
+    let map_color_id: u8 = 0u8
+    if marrow.WorldRead.block_meta(state_id) is .Some(bm) {
+        if bm.fluid_hash != 0u64 && bm.block_item_hash == 0u64 {
+            return false
+        }
+        meta_block_hash = bm.block_hash
+        meta_item_hash = bm.block_item_hash
+        map_color_id = bm.map_color_id
+    }
+    let matched: bool = false
+    let si: u64 = 0u64
+    while si < cfg.filter_states.len() {
+        if cfg.filter_states[si] == state_id {
+            matched = true
+            break
+        }
+        si += 1u64
+    }
+    if !matched && filters.len() > 0u64 {
+        let block_hash: u64 = if meta_block_hash != 0u64 {
+            meta_block_hash
+        } else if !base_name.is_empty() {
+            prim.id_hash_full(base_name)
+        } else {
+            0u64
+        }
+        let direct_item: u64 = marrow.WorldRead.block_to_item(state_id)
+        let item_hash: u64 = if direct_item != 0u64 {
+            direct_item
+        } else if meta_item_hash != 0u64 {
+            meta_item_hash
+        } else {
+            block_hash
+        }
+        let mod_hash: u64 = if !base_name.is_empty() {
+            prim.id_hash_full(miner_block_namespace(base_name))
+        } else {
+            0u64
+        }
+        let mat_name: str = if !base_name.is_empty() { miner_material_name(base_name) } else { "" }
+        let mat_hash: u64 = if !mat_name.is_empty() { prim.id_hash_full(mat_name) } else { 0u64 }
+        let fi: u64 = 0u64
+        while fi < filters.len() {
+            let f: MinerFilter = filters[fi]
+            if f.enabled && f.hash_or_state != 0u64 {
+                let hit: bool = match f.kind {
+                    .BlockState => f.hash_or_state == state_id.to_u64(),
+                    .ItemStack => f.hash_or_state == item_hash || f.hash_or_state == block_hash,
+                    .Tag => (block_hash != 0u64 && marrow.Data.tag_has(f.hash_or_state, resource.key_from_bits(block_hash)))
+                        || (item_hash != 0u64 && item_hash != block_hash && marrow.Data.tag_has(f.hash_or_state, resource.key_from_bits(item_hash))),
+                    .ModId => f.hash_or_state == mod_hash,
+                    .Material => f.hash_or_state == mat_hash
+                        || (map_color_id != 0u8 && f.hash_or_state == map_color_id.to_u64()),
+                }
+                if hit {
+                    matched = true
+                    break
+                }
+            }
+            fi += 1u64
+        }
+    }
+    if cfg.inverse_mode { !matched } else { matched }
+}
+
+priv fn mhk_miner_clone_inv(src: resource.Inventory) -> resource.Inventory {
+    let n: u64 = resource.Inventory.slot_count(src)
+    let dst: resource.Inventory = resource.Inventory.new(n, 64i64)
+    let i: u64 = 0u64
+    while i < n {
+        resource.Inventory.set(mut dst, i, resource.Inventory.get(src, i))
+        i += 1u64
+    }
+    dst
+}
+
+priv fn mhk_miner_find_key_slot(inv: resource.Inventory, key: resource.ResourceKey) -> Option<u64> {
+    if !resource.key_is_valid(key) {
+        return .None
+    }
+    let n: u64 = resource.Inventory.slot_count(inv)
+    let i: u64 = 0u64
+    while i < n {
+        let sk: resource.ResourceStack = resource.Inventory.get(inv, i)
+        if !resource.stack_is_empty(sk) && sk.key.bits == key.bits {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mhk_miner_can_record_raw_hash(canon: Map<u32, u64>, raw_hash: u64, meta_id: u32) -> bool {
+    if !mmh_is_raw_canonical_hash(raw_hash, meta_id) {
+        return true
+    }
+    let id28: u32 = content.canonical_fold_id28(raw_hash)
+    match canon.lookup(id28) {
+        .Some(existing) => existing == raw_hash,
+        .None => true,
+    }
+}
+
+priv fn mhk_miner_auto_pull(
+    mut st: MekModState,
+    di: u64,
+    pos: world_pool.DimPos,
+    repl_hash: u64,
+    repl_key: resource.ResourceKey,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !resource.key_is_valid(repl_key) {
+        return false
+    }
+    let can_fit: i64 = resource.Inventory.insert(mut st.miner_out_invs[di], repl_key, MHK_MINER_AUTO_PULL_MAX, true)
+    if can_fit <= 0i64 {
+        return false
+    }
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        if world_pool.DimPos.offset(pos, f) is .Some(np) {
+            let cx: i32 = prim.floor_div_i32(np.x, 16i32)
+            let cz: i32 = prim.floor_div_i32(np.z, 16i32)
+            if marrow.WorldRead.is_loaded(np.dim, cx, cz) {
+                if mmh_lookup_world(st, np.dim, np.x, np.y, np.z) is .Some((_, _, nb_bk, _, nb_p)) {
+                    let pu: u64 = nb_p.to_u64()
+                    let pulled: i64 = 0i64
+                    if nb_bk == .Bin && pu < st.bins.len() {
+                        let b: MekBinState = st.bins[pu]
+                        if b.item_key == repl_key.bits && (b.count > 0i64 || b.tier >= 4u8) {
+                            let (_, got): (u64, i64) = mek_bin_extract(mut b, can_fit)
+                            st.bins[pu] = b
+                            pulled = got
+                        }
+                    } else if (nb_bk == .PersonalChest || nb_bk == .PersonalBarrel) && pu < st.personal_storages.len() {
+                        if mhk_miner_find_key_slot(st.personal_storages[pu].inv, repl_key) is .Some(sl) {
+                            pulled = resource.Inventory.extract_at(mut st.personal_storages[pu].inv, sl, can_fit, false).amount
+                        }
+                    } else if nb_bk == .Machine && pu < st.machines.output_inv.len() {
+                        if mhk_miner_find_key_slot(st.machines.output_inv[pu], repl_key) is .Some(sl) {
+                            pulled = resource.Inventory.extract_at(mut st.machines.output_inv[pu], sl, can_fit, false).amount
+                        }
+                    } else if nb_bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
+                        if mhk_miner_find_key_slot(st.assemblicators[pu].outputs, repl_key) is .Some(sl) {
+                            pulled = resource.Inventory.extract_at(mut st.assemblicators[pu].outputs, sl, can_fit, false).amount
+                        }
+                    }
+                    if pulled > 0i64 {
+                        if mmh_is_raw_canonical_hash(repl_hash, 0u32) {
+                            mmh_record_canonical_item_hash(mut st.canonical_item_hashes, repl_hash)
+                        }
+                        let _: i64 = resource.Inventory.insert(mut st.miner_out_invs[di], repl_key, pulled, false)
+                        return true
+                    }
+                } else {
+                    let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, f, marrow.PORT_DOMAIN_ITEM)
+                    if mhk_nb_allows_extract(nb)
+                        && nb.meta_id == 0u32
+                        && mhk_port_to_res_key(nb.resource_hash, 0u32).bits == repl_key.bits
+                    {
+                        let want: i64 = mhk_min_i64(can_fit, nb.amount)
+                        let got: i64 = marrow.WorldWrite.port_extract(np.dim, np.x, np.y, np.z, nb.face, marrow.PORT_DOMAIN_ITEM, nb.resource_hash, 0u32, want, false)
+                        if got > 0i64 {
+                            if mmh_is_raw_canonical_hash(nb.resource_hash, 0u32) {
+                                mmh_record_canonical_item_hash(mut st.canonical_item_hashes, nb.resource_hash)
+                            }
+                            let put: i64 = resource.Inventory.insert(mut st.miner_out_invs[di], repl_key, got, false)
+                            if put < got {
+                                let _: i64 = marrow.WorldWrite.port_insert(np.dim, np.x, np.y, np.z, nb.face, marrow.PORT_DOMAIN_ITEM, nb.resource_hash, 0u32, got - put, false)
+                            }
+                            if put > 0i64 {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        f += 1u8
+    }
+    false
+}
+
+priv fn mhk_miner_auto_eject(
+    mut st: MekModState,
+    di: u64,
+    pos: world_pool.DimPos,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !st.miners[di].config.auto_eject {
+        return false
+    }
+    let mcx: i32 = prim.floor_div_i32(pos.x, 16i32)
+    let mcz: i32 = prim.floor_div_i32(pos.z, 16i32)
+    if !marrow.WorldRead.is_loaded(pos.dim, mcx, mcz) {
+        return false
+    }
+    let rep_state: u32 = st.miners[di].config.replace_state
+    let rep_key_bits: u64 = if rep_state != 0u32 && st.miners[di].upgrades.stone_gen == 0u8 {
+        let rh: u64 = mhk_miner_block_item_hash(rep_state)
+        if rh != 0u64 { mhk_port_to_res_key(rh, 0u32).bits } else { 0u64 }
+    } else {
+        0u64
+    }
+    let slots: u64 = resource.Inventory.slot_count(st.miner_out_invs[di])
+    let s: u64 = 0u64
+    while s < slots {
+        let sk: resource.ResourceStack = resource.Inventory.get(st.miner_out_invs[di], s)
+        if !resource.stack_is_empty(sk) && (rep_key_bits == 0u64 || sk.key.bits != rep_key_bits) {
+            let want: i64 = mhk_min_i64(sk.amount, MHK_MINER_AUTO_EJECT_MAX)
+            let f: u8 = 0u8
+            while f < world_pool.FACE_COUNT {
+                if world_pool.DimPos.offset(pos, f) is .Some(np) {
+                    let cx: i32 = prim.floor_div_i32(np.x, 16i32)
+                    let cz: i32 = prim.floor_div_i32(np.z, 16i32)
+                    if marrow.WorldRead.is_loaded(np.dim, cx, cz) {
+                        if mmh_lookup_world(st, np.dim, np.x, np.y, np.z) is .Some((_, _, nb_bk, _, nb_p)) {
+                            if nb_bk != .DigitalMiner {
+                                let acc: i64 = mmh_insert_block_item_into(mut st, nb_bk, nb_p.to_u64(), sk.key.bits, want, TRANSIT_COLOR_NONE, f ^ 1u8)
+                                if acc > 0i64 {
+                                    let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.miner_out_invs[di], s, acc, false)
+                                    return true
+                                }
+                            }
+                        } else {
+                            let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, f, marrow.PORT_DOMAIN_ITEM)
+                            if mhk_nb_allows_insert(nb) {
+                                let (rh, mid): (u64, u32) = mhk_item_key_to_port(mut st, sk.key)
+                                let sim: i64 = marrow.WorldWrite.port_insert(np.dim, np.x, np.y, np.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, want, true)
+                                if sim > 0i64 {
+                                    let take: i64 = mhk_min_i64(sim, want)
+                                    let ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.miner_out_invs[di], s, take, false)
+                                    if ex.amount > 0i64 {
+                                        let acc: i64 = marrow.WorldWrite.port_insert(np.dim, np.x, np.y, np.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, ex.amount, false)
+                                        if acc < ex.amount {
+                                            let _: i64 = resource.Inventory.insert_at(mut st.miner_out_invs[di], s, ex.key, ex.amount - acc, false)
+                                        }
+                                        if acc > 0i64 {
+                                            return true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                f += 1u8
+            }
+        }
+        s += 1u64
+    }
+    false
+}
+
+priv fn mhk_miner_scan_tick(
+    mut st: MekModState,
+    di: u64,
+    pos: world_pool.DimPos,
+    mut sec_buf: Vec<u32>,
+    mut state_cache: Map<u32, bool>,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let (w_min_y, w_max_y): (i32, i32) = match marrow.WorldRead.world_info(pos.dim) {
+        .Some(wi) => if wi.height > 0i32 {
+            let hi64: i64 = wi.min_y.to_i64() + wi.height.to_i64() - 1i64
+            let hi: i32 = if hi64 > prim.BLOCK_POS_Y_MAX.to_i64() { prim.BLOCK_POS_Y_MAX } else { hi64.to_i32() }
+            (wi.min_y, hi)
+        } else {
+            (prim.BLOCK_POS_Y_MIN, prim.BLOCK_POS_Y_MAX)
+        },
+        .None => (prim.BLOCK_POS_Y_MIN, prim.BLOCK_POS_Y_MAX),
+    }
+    let .Some(grid) = miner_block_bounds_grid(st.miners[di].config, pos.x, pos.z, w_min_y, w_max_y) else {
+        st.miners[di].total_sections = 0u32
+        return false
+    }
+    st.miners[di].total_sections = grid.total
+    if st.miners[di].scanned_sections >= grid.total {
+        return false
+    }
+    if !st.miners[di].config.inverse_mode
+        && st.miners[di].config.filter_states.is_empty()
+        && st.miner_filters[di].is_empty()
+    {
+        st.miners[di].scanned_sections = grid.total
+        return false
+    }
+    state_cache.clear()
+    let plane: u32 = grid.nx * grid.nz
+    let skipped_unloaded: u32 = 0u32
+    let changed: bool = false
+    while st.miners[di].scanned_sections < grid.total
+        && st.miners[di].sections_scanned_this_tick < MINER_MAX_SECTIONS_PER_TICK
+        && skipped_unloaded < MHK_MINER_MAX_UNLOADED_SKIPS_PER_TICK
+        && st.miners[di].found_queue.len() < MHK_MINER_MAX_QUEUE_LEN
+    {
+        let cursor: u32 = st.miners[di].scanned_sections
+        st.miners[di].scanned_sections = cursor + 1u32
+        let sy_off: u32 = cursor / plane
+        let rem: u32 = cursor % plane
+        let cz_off: u32 = rem / grid.nx
+        let cx_off: u32 = rem % grid.nx
+        let cx: i32 = grid.cx0 + cx_off.to_i32()
+        let cz: i32 = grid.cz0 + cz_off.to_i32()
+        let sy: i32 = grid.sy0 + sy_off.to_i32()
+        if !marrow.WorldRead.is_loaded(pos.dim, cx, cz) {
+            skipped_unloaded += 1u32
+            continue
+        }
+        st.miners[di].sections_scanned_this_tick += 1u8
+        let sec_x0: i32 = cx * 16i32
+        let sec_y0: i32 = sy * 16i32
+        let sec_z0: i32 = cz * 16i32
+        let bx0: i32 = if sec_x0 < grid.min_x { grid.min_x } else { sec_x0 }
+        let bx1: i32 = if sec_x0 + 15i32 > grid.max_x { grid.max_x } else { sec_x0 + 15i32 }
+        let by0: i32 = if sec_y0 < grid.min_y { grid.min_y } else { sec_y0 }
+        let by1: i32 = if sec_y0 + 15i32 > grid.max_y { grid.max_y } else { sec_y0 + 15i32 }
+        let bz0: i32 = if sec_z0 < grid.min_z { grid.min_z } else { sec_z0 }
+        let bz1: i32 = if sec_z0 + 15i32 > grid.max_z { grid.max_z } else { sec_z0 + 15i32 }
+        let sx: u32 = (bx1 - bx0 + 1i32).to_u32()
+        let sy_len: u32 = (by1 - by0 + 1i32).to_u32()
+        let sz: u32 = (bz1 - bz0 + 1i32).to_u32()
+        let vol: u64 = sx.to_u64() * sy_len.to_u64() * sz.to_u64()
+        if sec_buf.len() < SECTION_VOXEL_COUNT {
+            sec_buf = Vec.filled<u32>(SECTION_VOXEL_COUNT, 0u32)
+        }
+        let bm: [u32] = sec_buf.view_of_mut()
+        let got: u32 = marrow.WorldRead.get_blocks(pos.dim, bx0, by0, bz0, sx, sy_len, sz, mut bm[0u64..vol])
+        if got.to_u64() != vol {
+            continue
+        }
+        let vi: u64 = 0u64
+        let dy: u32 = 0u32
+        while dy < sy_len {
+            let wy: i32 = by0 + dy.to_i32()
+            let dz: u32 = 0u32
+            while dz < sz {
+                let wz: i32 = bz0 + dz.to_i32()
+                let dx: u32 = 0u32
+                while dx < sx {
+                    let sid: u32 = sec_buf[vi]
+                    vi += 1u64
+                    if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
+                        let wx: i32 = bx0 + dx.to_i32()
+                        if !(wx == pos.x && wy == pos.y && wz == pos.z) {
+                            let ok: bool = match state_cache.lookup(sid) {
+                                .Some(cached) => cached,
+                                .None => {
+                                    let m: bool = mhk_miner_state_matches(sid, st.miners[di].config, st.miner_filters[di].view_of())
+                                    state_cache.insert(sid, m)
+                                    m
+                                },
+                            }
+                            if ok && st.miners[di].found_queue.len() < MHK_MINER_MAX_QUEUE_LEN {
+                                st.miners[di].found_queue.push(pack_block_pos(wx, wy, wz))
+                                changed = true
+                            }
+                        }
+                    }
+                    dx += 1u32
+                }
+                dz += 1u32
+            }
+            dy += 1u32
+        }
+    }
+    changed
+}
+
+priv fn mhk_miner_extract_tick(
+    mut st: MekModState,
+    di: u64,
+    pos: world_pool.DimPos,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if st.miners[di].found_queue.is_empty() {
+        return false
+    }
+    let cost: i64 = miner_energy_per_block(st.miners[di].config, st.miners[di].upgrades)
+    if st.miners[di].energy < cost {
+        return false
+    }
+    let changed: bool = false
+    let rep_state: u32 = st.miners[di].config.replace_state
+    let consume_repl: bool = false
+    let repl_slot: u64 = 0u64
+    if rep_state != 0u32 && st.miners[di].upgrades.stone_gen == 0u8 {
+        let repl_hash: u64 = mhk_miner_block_item_hash(rep_state)
+        if repl_hash == 0u64 {
+            return false
+        }
+        let repl_key: resource.ResourceKey = mhk_port_to_res_key(repl_hash, 0u32)
+        let slot_opt: Option<u64> = mhk_miner_find_key_slot(st.miner_out_invs[di], repl_key)
+        if slot_opt.is_none() && st.miners[di].config.auto_pull {
+            if mhk_miner_auto_pull(mut st, di, pos, repl_hash, repl_key) {
+                changed = true
+            }
+            slot_opt = mhk_miner_find_key_slot(st.miner_out_invs[di], repl_key)
+        }
+        let .Some(rs) = slot_opt else {
+            return changed
+        }
+        consume_repl = true
+        repl_slot = rs
+    }
+
+    // Peek top target, dropping up to MHK_MINER_MAX_STALE_POPS_PER_TICK blocks that changed or vanished.
+    let stale: u32 = 0u32
+    let has_target: bool = false
+    let tx: i32 = 0i32
+    let ty: i32 = 0i32
+    let tz: i32 = 0i32
+    let cur_state: u32 = 0u32
+    while !st.miners[di].found_queue.is_empty() && stale < MHK_MINER_MAX_STALE_POPS_PER_TICK {
+        let qlen: u64 = st.miners[di].found_queue.len()
+        let packed: u64 = st.miners[di].found_queue[qlen - 1u64]
+        let (bx, by, bz): (i32, i32, i32) = unpack_block_pos(packed)
+        let cx: i32 = prim.floor_div_i32(bx, 16i32)
+        let cz: i32 = prim.floor_div_i32(bz, 16i32)
+        if !marrow.WorldRead.is_loaded(pos.dim, cx, cz) {
+            return changed
+        }
+        let sid: u32 = marrow.WorldRead.get_block(pos.dim, bx, by, bz)
+        if sid == marrow.BLOCK_UNLOADED {
+            return changed
+        }
+        if sid == 0u32
+            || (bx == pos.x && by == pos.y && bz == pos.z)
+            || !mhk_miner_state_matches(sid, st.miners[di].config, st.miner_filters[di].view_of())
+        {
+            let _: Option<u64> = try { .Some(st.miners[di].found_queue.pop()?) } catch { std.NotFound { .. } => .None }
+            stale += 1u32
+            changed = true
+            continue
+        }
+        tx = bx
+        ty = by
+        tz = bz
+        cur_state = sid
+        has_target = true
+        break
+    }
+    if !has_target {
+        return changed
+    }
+
+    let delay: u32 = miner_ticks_per_block(st.miners[di].upgrades)
+    if st.miners[di].tick_acc + 1u32 < delay {
+        st.miners[di].tick_acc += 1u32
+        return changed
+    }
+
+    // Roll drops using a synthetic netherite pickaxe (with Silk Touch I when configured).
+    let drop_keys: [resource.ResourceKey; 16] = [resource.key_empty(); 16]
+    let drop_raws: [u64; 16] = [0u64; 16]
+    let drop_metas: [u32; 16] = [0u32; 16]
+    let drop_amts: [i64; 16] = [0i64; 16]
+    let drop_n: u64 = 0u64
+    let override_key: u64 = st.miner_drop_keys[di]
+    if override_key != 0u64 {
+        let rk: resource.ResourceKey = mhk_port_to_res_key(override_key, 0u32)
+        if resource.key_is_valid(rk) {
+            drop_keys[0u64] = rk
+            drop_raws[0u64] = override_key
+            drop_metas[0u64] = 0u32
+            drop_amts[0u64] = 1i64
+            drop_n = 1u64
+        }
+    } else {
+        let pick_hash: u64 = prim.id_hash_full("minecraft:netherite_pickaxe")
+        let silk: bool = st.miners[di].config.silk_touch
+        let flags: u32 = if silk { marrow.ROLL_LOOT_FORCE_SILK_TOUCH } else { 0u32 }
+        let loot_buf: [marrow.LootStack; 16] = [marrow.loot_stack_empty(); 16]
+        let got_n: u64 = marrow.WorldWrite.roll_block_loot(
+            pos.dim, tx, ty, tz, cur_state, 0u32, pick_hash, 0u32, flags, mut loot_buf,
+        ).to_u64()
+        let li: u64 = 0u64
+        while li < got_n && li < 16u64 {
+            let ls: marrow.LootStack = loot_buf[li]
+            if ls.item_hash != 0u64 && ls.count > 0u32 {
+                if ls.meta_id == marrow.META_ID_INVALID {
+                    st.miners[di].tick_acc = delay - 1u32
+                    return changed
+                }
+                let rk: resource.ResourceKey = mhk_port_to_res_key(ls.item_hash, ls.meta_id)
+                if resource.key_is_valid(rk) {
+                    drop_keys[drop_n] = rk
+                    drop_raws[drop_n] = ls.item_hash
+                    drop_metas[drop_n] = ls.meta_id
+                    drop_amts[drop_n] = ls.count.to_i64()
+                    drop_n += 1u64
+                }
+            }
+            li += 1u64
+        }
+        if drop_n == 0u64 && silk {
+            let drops_rule: Option<bool> = marrow.WorldRead.game_rule_bool(pos.dim, prim.id_hash_full("minecraft:block_drops"))
+            if drops_rule != .Some(false) {
+                let bh: u64 = mhk_miner_block_item_hash(cur_state)
+                if bh != 0u64 {
+                    let rk: resource.ResourceKey = mhk_port_to_res_key(bh, 0u32)
+                    if resource.key_is_valid(rk) {
+                        drop_keys[0u64] = rk
+                        drop_raws[0u64] = bh
+                        drop_metas[0u64] = 0u32
+                        drop_amts[0u64] = 1i64
+                        drop_n = 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify canonical id28 uniqueness and full atomic fit before mutating world or inventory.
+    mmh_seed_canonical_item_hashes(mut st)
+    let ci: u64 = 0u64
+    while ci < drop_n {
+        if !mhk_miner_can_record_raw_hash(st.canonical_item_hashes, drop_raws[ci], drop_metas[ci]) {
+            st.miners[di].tick_acc = delay - 1u32
+            return changed
+        }
+        ci += 1u64
+    }
+    let sim_inv: resource.Inventory = mhk_miner_clone_inv(st.miner_out_invs[di])
+    if consume_repl {
+        let taken: resource.ResourceStack = resource.Inventory.extract_at(mut sim_inv, repl_slot, 1i64, false)
+        if taken.amount < 1i64 {
+            st.miners[di].tick_acc = delay - 1u32
+            return changed
+        }
+    }
+    let ii: u64 = 0u64
+    while ii < drop_n {
+        let ins: i64 = resource.Inventory.insert(mut sim_inv, drop_keys[ii], drop_amts[ii], false)
+        if ins < drop_amts[ii] {
+            st.miners[di].tick_acc = delay - 1u32
+            return changed
+        }
+        ii += 1u64
+    }
+
+    // Commit: record canonical hashes, pop target, replace inventory, write world, charge FE.
+    let ri: u64 = 0u64
+    while ri < drop_n {
+        if mmh_is_raw_canonical_hash(drop_raws[ri], drop_metas[ri]) {
+            mmh_record_canonical_item_hash(mut st.canonical_item_hashes, drop_raws[ri])
+        }
+        ri += 1u64
+    }
+    let _: Option<u64> = try { .Some(st.miners[di].found_queue.pop()?) } catch { std.NotFound { .. } => .None }
+    st.miner_out_invs[di] = move sim_inv
+    marrow.WorldWrite.set_block(pos.dim, tx, ty, tz, rep_state)
+    st.miners[di].energy -= cost
+    st.miners[di].mined_count = prim.sat_add_u64(st.miners[di].mined_count, 1u64)
+    st.miners[di].tick_acc = 0u32
+    true
+}
+
+priv fn mhk_step_miners_live(mut live: MekLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let mn: u64 = live.state.miners.len()
+    if mn == 0u64 {
+        return false
+    }
+    mmh_ensure_miner_buffers(mut live.state)
+    let positions: Vec<Option<world_pool.DimPos>> = Vec.filled<Option<world_pool.DimPos>>(mn, .None)
+    let miner_kind: u16 = mek_block_kind_to_u16(.DigitalMiner)
+    let wn: u64 = live.state.world_pool.dense_kind.len()
+    let wi: u64 = 0u64
+    while wi < wn {
+        if live.state.world_pool.dense_kind[wi] == miner_kind && wi < live.state.world_payload.len() {
+            let pu: u64 = live.state.world_payload[wi].to_u64()
+            if pu < mn {
+                positions[pu] = .Some(live.state.world_pool.dense_pos[wi])
+            }
+        }
+        wi += 1u64
+    }
+    let sec_buf: Vec<u32> = Vec.new<u32>()
+    let state_cache: Map<u32, bool> = Map.new<u32, bool>()
+    let rs_mode: u8 = live.state.ui.miner_redstone_mode
+    let changed: bool = false
+    let di: u64 = 0u64
+    while di < mn {
+        begin_miner_tick(mut live.state.miners[di])
+        if positions[di] is .Some(pos) {
+            if mhk_miner_auto_eject(mut live.state, di, pos) {
+                changed = true
+            }
+            let rs_ok: bool = if rs_mode == world_pool.REDSTONE_IGNORE {
+                true
+            } else {
+                world_pool.redstone_allows(rs_mode, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8)
+            }
+            if live.state.miners[di].running && rs_ok {
+                if mhk_miner_scan_tick(mut live.state, di, pos, mut sec_buf, mut state_cache) {
+                    changed = true
+                }
+                if mhk_miner_extract_tick(mut live.state, di, pos) {
+                    changed = true
+                }
+            }
+        }
+        di += 1u64
+    }
+    changed
+}
 /// Advances all Mekanism server-side subsystems by one deterministic tick.
 pub fn MekLiveState.tick_server(mut live: MekLiveState) -> u64 {
     mek_on_server_tick(mut live.state)
@@ -7490,8 +8197,14 @@ priv fn mhk_apply_ghost_set(mut live: MekLiveState, pkt: net.GhostSetC2s) -> boo
             }
             let su: u64 = pkt.slot_id.to_u64()
             let state_id: u32 = (pkt.item_hash & 0xFFFF_FFFFu64).to_u32()
+            mmh_ensure_miner_buffers(mut live.state)
             if pkt.item_hash == 0u64 {
-                return mhk_remove_u32_at(mut live.state.miners[midx].config.filter_states, su)
+                let r1: bool = mhk_remove_u32_at(mut live.state.miners[midx].config.filter_states, su)
+                let r2: bool = miner_remove_rich_filter_at(mut live.state.miner_filters[midx], su)
+                if r1 || r2 {
+                    MinerState.reset_scan(mut live.state.miners[midx], false)
+                }
+                return r1 || r2
             }
             if su >= MHK_MINER_MAX_FILTERS {
                 return false
@@ -7512,6 +8225,10 @@ priv fn mhk_apply_ghost_set(mut live: MekLiveState, pkt: net.GhostSetC2s) -> boo
                 }
                 live.state.miners[midx].config.filter_states.push(state_id)
             }
+            if mmh_is_raw_canonical_hash(pkt.item_hash, pkt.meta_id) {
+                let _: bool = miner_add_rich_filter(mut live.state.miner_filters[midx], MinerFilter.new(.ItemStack, pkt.item_hash), MHK_MINER_MAX_FILTERS)
+            }
+            MinerState.reset_scan(mut live.state.miners[midx], false)
             true
         },
         .Qio => {
@@ -11559,15 +12276,111 @@ pub fn mek_apply_gui_sdk_action(
         .FissionActivate | .FissionScram | .FissionSetBurnRate | .CycleTurbineVent | .FusionSetInjectionRate => {
             changed = true
         },
-        .MinerStart | .MinerStop | .MinerReset | .MinerSetBound | .MinerToggleOption => {
+        .MinerStart => {
+            if mhk_select_idx(live.state.miners.len(), live.state.selected_id) is .Some(midx) {
+                live.state.miners[midx].running = true
+            }
+            changed = true
+        },
+        .MinerStop => {
+            if mhk_select_idx(live.state.miners.len(), live.state.selected_id) is .Some(midx) {
+                live.state.miners[midx].running = false
+            }
+            changed = true
+        },
+        .MinerReset => {
+            if mhk_select_idx(live.state.miners.len(), live.state.selected_id) is .Some(midx) {
+                MinerState.reset_scan(mut live.state.miners[midx], true)
+            }
+            changed = true
+        },
+        .MinerSetBound => {
+            if mhk_select_idx(live.state.miners.len(), live.state.selected_id) is .Some(midx) {
+                if act.index == 0u8 {
+                    let r_cl: i32 = mgs_clamp_i32(act.value_i32, MINER_MIN_RADIUS.to_i32(), MINER_MAX_RADIUS.to_i32())
+                    live.state.miners[midx].config.radius = r_cl.to_u8()
+                } else if act.index == 1u8 {
+                    let hi: i32 = live.state.miners[midx].config.max_y.to_i32()
+                    let ny: i32 = mgs_clamp_i32(act.value_i32, prim.BLOCK_POS_Y_MIN, hi)
+                    live.state.miners[midx].config.min_y = ny.to_i16()
+                } else if act.index == 2u8 {
+                    let lo: i32 = live.state.miners[midx].config.min_y.to_i32()
+                    let ny: i32 = mgs_clamp_i32(act.value_i32, lo, prim.BLOCK_POS_Y_MAX)
+                    live.state.miners[midx].config.max_y = ny.to_i16()
+                }
+                MinerState.reset_scan(mut live.state.miners[midx], false)
+            }
+            changed = true
+        },
+        .MinerToggleOption => {
+            if act.index == 4u8 {
+                live.render_cache.show_miner_bounds = act.flag
+            } else if mhk_select_idx(live.state.miners.len(), live.state.selected_id) is .Some(midx) {
+                if act.index == 0u8 {
+                    live.state.miners[midx].config.silk_touch = act.flag
+                } else if act.index == 1u8 {
+                    live.state.miners[midx].config.inverse_mode = act.flag
+                    MinerState.reset_scan(mut live.state.miners[midx], false)
+                } else if act.index == 2u8 {
+                    live.state.miners[midx].config.auto_eject = act.flag
+                } else if act.index == 3u8 {
+                    live.state.miners[midx].config.auto_pull = act.flag
+                }
+            }
             changed = true
         },
         .MinerEditFilter => {
-            if !act.flag && act.value_i32 >= 0i32 {
+            mmh_ensure_miner_buffers(mut live.state)
+            if act.flag {
+                let (fkind, norm, fhash): (MinerFilterKind, str, u64) = miner_normalize_filter_spec(act.index, live.gui_sdk.miner_filter_text)
+                let added: bool = false
+                if mhk_select_idx(live.state.miners.len(), live.state.selected_id) is .Some(midx) {
+                    added = miner_add_rich_filter(mut live.state.miner_filters[midx], MinerFilter.new(fkind, fhash), MHK_MINER_MAX_FILTERS)
+                    if fkind == .ItemStack {
+                        let sid_opt: Option<u32> = match marrow.WorldRead.block_state_id(norm) {
+                            .Some(sid) => .Some(sid),
+                            .None => marrow.WorldRead.item_to_block(fhash),
+                        }
+                        if sid_opt is .Some(sid) {
+                            if sid != 0u32 {
+                                MinerConfig.add_filter(mut live.state.miners[midx].config, sid)
+                            }
+                        }
+                    }
+                    MinerState.reset_scan(mut live.state.miners[midx], false)
+                } else {
+                    added = true
+                }
+                if act.value_u8 == 0u8 && added && live.state.ui.miner_filter_labels.len() < MHK_MINER_MAX_FILTERS {
+                    live.state.ui.miner_filter_labels.push(mgs_cat2(mgs_miner_filter_prefix(act.index), norm))
+                }
+            } else if act.value_i32 >= 0i32 {
                 let rem_idx: u64 = act.value_i32.to_u64()
                 let _: bool = mhk_remove_str_at(mut live.state.ui.miner_filter_labels, rem_idx)
                 if mhk_select_idx(live.state.miners.len(), live.state.selected_id) is .Some(midx) {
-                    let _: bool = mhk_remove_u32_at(mut live.state.miners[midx].config.filter_states, rem_idx)
+                    if rem_idx < live.state.miner_filters[midx].len() {
+                        let rf: MinerFilter = live.state.miner_filters[midx][rem_idx]
+                        if rf.kind == .BlockState {
+                            let _: bool = mhk_remove_u32_value(mut live.state.miners[midx].config.filter_states, (rf.hash_or_state & 0xFFFF_FFFFu64).to_u32())
+                        } else if rf.kind == .ItemStack {
+                            if marrow.WorldRead.item_to_block(rf.hash_or_state) is .Some(sid) {
+                                let _: bool = mhk_remove_u32_value(mut live.state.miners[midx].config.filter_states, sid)
+                            }
+                            let fsi: u64 = 0u64
+                            while fsi < live.state.miners[midx].config.filter_states.len() {
+                                let fs: u32 = live.state.miners[midx].config.filter_states[fsi]
+                                if mhk_miner_block_item_hash(fs) == rf.hash_or_state {
+                                    let _: bool = mhk_remove_u32_at(mut live.state.miners[midx].config.filter_states, fsi)
+                                } else {
+                                    fsi += 1u64
+                                }
+                            }
+                        }
+                        let _: bool = miner_remove_rich_filter_at(mut live.state.miner_filters[midx], rem_idx)
+                    } else {
+                        let _: bool = mhk_remove_u32_at(mut live.state.miners[midx].config.filter_states, rem_idx)
+                    }
+                    MinerState.reset_scan(mut live.state.miners[midx], false)
                 }
             }
             changed = true
@@ -12385,7 +13198,7 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save } {
     }
 }
 
-priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     mhk_flush_pending_mcp_hydrate(mut live)
     mhk_sync_local_player_id(mut live, 0u64, false)
     // Host streamEntityMirror has republished MID1 item details for this tick.
@@ -12420,7 +13233,9 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
         }
     }
     let prev_spilled: u64 = live.state.transmitters.pending_spilled.len()
-    let tick: u64 = MekLiveState.tick_server(mut live)
+    mmh_on_server_tick_inner(mut live.state, false)
+    let tick: u64 = live.state.tick
+    let miner_changed: bool = mhk_step_miners_live(mut live)
     let lava_gen: bool = mhk_step_heat_gen_passive_lava(mut live)
     let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
     let moved: u32 = MekLiveState.step_port_bus(mut live)
@@ -12442,6 +13257,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
         }
     }
     if moved > 0u32
+        || miner_changed
         || dropped > 0u32
         || spilled_changed
         || mcp_dropped > 0u32
@@ -12457,7 +13273,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
 /// Canonical SDK v2 `HOOK_SERVER_TICK` entrypoint (`bmod_entry`): steps `MekLiveState.tick_server`,
 /// syncs `PortBus` registrations on topology changes, and pushes/pulls across adjacent external
 /// `PortBus` endpoints with exact conservation. Returns the updated Mekanism tick counter.
-pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     let host_tick: u64 = marrow.Core.tick()
     match mhk_acquire_live_state() {
         .Busy => host_tick,

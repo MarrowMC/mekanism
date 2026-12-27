@@ -1,0 +1,598 @@
+namespace mekanism
+
+// Live SimHost integration tests for Digital Miner scanning, filtering, mining,
+// replacement, auto-pull/auto-eject, GUI slot backing, and persistence (#33).
+
+priv const MLT_STATE_STONE: u32 = 101u32
+priv const MLT_STATE_COBBLE: u32 = 102u32
+priv const MLT_STATE_IRON_ORE: u32 = 103u32
+priv const MLT_STATE_DIAMOND_ORE: u32 = 104u32
+priv const MLT_STATE_OSMIUM_ORE: u32 = 105u32
+priv const MLT_STATE_DIRT: u32 = 106u32
+priv const MLT_STATE_BEDROCK: u32 = 107u32
+priv const MLT_STATE_WATER: u32 = 108u32
+
+priv fn mlt_register_world_palette(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let no_box: [f32; 0] = []
+    let solid: u32 = marrow.BLOCK_KNOWN | marrow.BLOCK_SOLID_RENDER
+    marrow.sim_register_block_state(sim, MLT_STATE_STONE, "minecraft:stone", true, solid, 1.5f32, full_box)
+    marrow.sim_register_block_state(sim, MLT_STATE_COBBLE, "minecraft:cobblestone", true, solid, 2.0f32, full_box)
+    marrow.sim_register_block_state(sim, MLT_STATE_IRON_ORE, "minecraft:iron_ore", true, solid, 3.0f32, full_box)
+    marrow.sim_register_block_state(sim, MLT_STATE_DIAMOND_ORE, "minecraft:diamond_ore", true, solid, 3.0f32, full_box)
+    marrow.sim_register_block_state(sim, MLT_STATE_OSMIUM_ORE, "mekanism:osmium_ore", true, solid, 3.0f32, full_box)
+    marrow.sim_register_block_state(sim, MLT_STATE_DIRT, "minecraft:dirt", true, solid, 0.5f32, full_box)
+    marrow.sim_register_block_state(sim, MLT_STATE_BEDROCK, "minecraft:bedrock", true, solid, -1.0f32, full_box)
+    marrow.sim_register_block_state(sim, MLT_STATE_WATER, "minecraft:water[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER, 100.0f32, no_box)
+
+    let h_ores: u64 = prim.id_hash_full("c:ores")
+    let h_iron_ore: u64 = prim.id_hash_full("minecraft:iron_ore")
+    let h_raw_iron: u64 = prim.id_hash_full("minecraft:raw_iron")
+    let h_diam_ore: u64 = prim.id_hash_full("minecraft:diamond_ore")
+    let h_diam: u64 = prim.id_hash_full("minecraft:diamond")
+    let h_osm_ore: u64 = prim.id_hash_full("mekanism:osmium_ore")
+    let h_raw_osm: u64 = prim.id_hash_full("mekanism:raw_osmium")
+    let h_cobble: u64 = prim.id_hash_full("minecraft:cobblestone")
+    let h_stone: u64 = prim.id_hash_full("minecraft:stone")
+    let h_dirt: u64 = prim.id_hash_full("minecraft:dirt")
+
+    marrow.sim_add_tag(sim, h_ores, resource.key_from_bits(h_iron_ore))
+    marrow.sim_add_tag(sim, h_ores, resource.key_from_bits(h_diam_ore))
+    marrow.sim_add_tag(sim, h_ores, resource.key_from_bits(h_osm_ore))
+
+    // Normal drops first, silk-only entries after (SimHost scans in reverse order).
+    let d_stone: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: h_cobble, count: 1u32, meta_id: 0u32 }]
+    let d_stone_s: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: h_stone, count: 1u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, MLT_STATE_STONE, false, d_stone)
+    marrow.sim_set_roll_block_loot(sim, MLT_STATE_STONE, true, d_stone_s)
+
+    let d_iron: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: h_raw_iron, count: 1u32, meta_id: 0u32 }]
+    let d_iron_s: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: h_iron_ore, count: 1u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, MLT_STATE_IRON_ORE, false, d_iron)
+    marrow.sim_set_roll_block_loot(sim, MLT_STATE_IRON_ORE, true, d_iron_s)
+
+    let d_diam: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: h_diam, count: 1u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, MLT_STATE_DIAMOND_ORE, false, d_diam)
+
+    let d_osm: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: h_raw_osm, count: 1u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, MLT_STATE_OSMIUM_ORE, false, d_osm)
+
+    let d_dirt: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: h_dirt, count: 1u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, MLT_STATE_DIRT, false, d_dirt)
+}
+
+priv fn mlt_load_chunk_ring(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, r: i32) {
+    let cx: i32 = -r
+    while cx <= r {
+        let cz: i32 = -r
+        while cz <= r {
+            marrow.sim_set_chunk_loaded(sim, 0i32, cx, cz, true)
+            cz += 1i32
+        }
+        cx += 1i32
+    }
+}
+
+priv fn mlt_fast_upgrades() -> UpgradeCounts {
+    let u: UpgradeCounts = UpgradeCounts.none()
+    u.speed = 8u8
+    u.energy = 8u8
+    u
+}
+
+priv fn mlt_item_key(id: str) -> resource.ResourceKey {
+    mhk_port_to_res_key(prim.id_hash_full(id), 0u32)
+}
+
+test "miner_live_scan_tag_filter_mine_and_energy" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mlt_register_world_palette(sim)
+    mlt_load_chunk_ring(sim, 1i32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        // Place in-bounds ores, non-matching blocks, unmineable blocks, out-of-bounds ores, and self-pos ore.
+        marrow.WorldWrite.set_block(0i32, 2i32, 62i32, 2i32, MLT_STATE_IRON_ORE)
+        marrow.WorldWrite.set_block(0i32, 3i32, 63i32, 1i32, MLT_STATE_IRON_ORE)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, MLT_STATE_IRON_ORE) // miner itself
+        marrow.WorldWrite.set_block(0i32, 10i32, 62i32, 0i32, MLT_STATE_IRON_ORE) // outside radius 4
+        marrow.WorldWrite.set_block(0i32, 1i32, 50i32, 1i32, MLT_STATE_IRON_ORE) // below min_y 60
+        marrow.WorldWrite.set_block(0i32, 1i32, 62i32, 1i32, MLT_STATE_STONE)
+        marrow.WorldWrite.set_block(0i32, 1i32, 61i32, 1i32, MLT_STATE_BEDROCK)
+        marrow.WorldWrite.set_block(0i32, 1i32, 63i32, 2i32, MLT_STATE_WATER)
+
+        let cost_per: i64 = 0i64
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "digital_miner", 0i32, 0i32, 64i32, 0i32)
+            live.state.selected_id = 0u32
+            live.state.miners[0u64].config.radius = 4u8
+            live.state.miners[0u64].config.min_y = 60i16
+            live.state.miners[0u64].config.max_y = 65i16
+            MinerState.set_upgrades(mut live.state.miners[0u64], mlt_fast_upgrades())
+            live.state.miners[0u64].energy = 100_000i64
+            cost_per = miner_energy_per_block(live.state.miners[0u64].config, live.state.miners[0u64].upgrades)
+
+            // Add default Tag filter ("c:ores") via GUI action and start.
+            let add_f: MekGuiSdkAction = MekGuiSdkAction.none()
+            add_f.kind = .MinerEditFilter
+            add_f.index = 0u8
+            add_f.flag = true
+            assert mek_apply_gui_sdk_action(mut live, add_f, 1u32)
+            assert live.state.miner_filters[0u64].len() == 1u64
+            assert live.state.ui.miner_filter_labels.len() == 1u64
+
+            let start_a: MekGuiSdkAction = MekGuiSdkAction.none()
+            start_a.kind = .MinerStart
+            assert mek_apply_gui_sdk_action(mut live, start_a, 1u32)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // First tick scans up to 4 sections (y=60..65 spans 2 sections, x/z=-4..4 spans 2x2=4 chunks -> 8 sections total).
+        let _: u64 = on_server_tick()
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].scanned_sections == live.state.miners[0u64].total_sections
+            assert live.state.miners[0u64].found_queue.len() == 2u64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Advance enough ticks for both ores to be mined (delay = 8 ticks at speed=8).
+        let t: u32 = 0u32
+        while t < 20u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+
+        assert marrow.WorldRead.get_block(0i32, 2i32, 62i32, 2i32) == 0u32
+        assert marrow.WorldRead.get_block(0i32, 3i32, 63i32, 1i32) == 0u32
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 0i32) == MLT_STATE_IRON_ORE
+        assert marrow.WorldRead.get_block(0i32, 10i32, 62i32, 0i32) == MLT_STATE_IRON_ORE
+        assert marrow.WorldRead.get_block(0i32, 1i32, 50i32, 1i32) == MLT_STATE_IRON_ORE
+        assert marrow.WorldRead.get_block(0i32, 1i32, 62i32, 1i32) == MLT_STATE_STONE
+        assert marrow.WorldRead.get_block(0i32, 1i32, 61i32, 1i32) == MLT_STATE_BEDROCK
+        assert marrow.WorldRead.get_block(0i32, 1i32, 63i32, 2i32) == MLT_STATE_WATER
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].mined_count == 2u64
+            assert live.state.miners[0u64].found_queue.len() == 0u64
+            assert live.state.miners[0u64].energy == 100_000i64 - cost_per * 2i64
+            let k_raw: resource.ResourceKey = mlt_item_key("minecraft:raw_iron")
+            assert resource.Inventory.count_of(live.state.miner_out_invs[0u64], k_raw, false) == 2i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}
+
+test "miner_live_silk_touch_and_item_mod_mat_filters_add_remove" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mlt_register_world_palette(sim)
+    mlt_load_chunk_ring(sim, 0i32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 4i32, MLT_STATE_IRON_ORE)
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 4i32, MLT_STATE_DIAMOND_ORE)
+        marrow.WorldWrite.set_block(0i32, 6i32, 64i32, 4i32, MLT_STATE_OSMIUM_ORE)
+        marrow.WorldWrite.set_block(0i32, 7i32, 64i32, 4i32, MLT_STATE_STONE)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 4i32, MLT_STATE_DIRT)
+
+        let silk_cost: i64 = 0i64
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "digital_miner", 0i32, 6i32, 66i32, 6i32)
+            live.state.selected_id = 0u32
+            live.state.miners[0u64].config.radius = 4u8
+            live.state.miners[0u64].config.min_y = 64i16
+            live.state.miners[0u64].config.max_y = 66i16
+            MinerState.set_upgrades(mut live.state.miners[0u64], mlt_fast_upgrades())
+            live.state.miners[0u64].energy = 200_000i64
+
+            // Add Item filter "diamond_ore", verify both miner_filters & filter_states populated, then remove it.
+            live.gui_sdk.miner_filter_text = "diamond_ore"
+            let add_item: MekGuiSdkAction = MekGuiSdkAction.none()
+            add_item.kind = .MinerEditFilter
+            add_item.index = 1u8
+            add_item.flag = true
+            assert mek_apply_gui_sdk_action(mut live, add_item, 1u32)
+            assert live.state.miner_filters[0u64].len() == 1u64
+            assert live.state.miners[0u64].config.filter_states.len() == 1u64
+            assert live.state.miners[0u64].config.filter_states[0u64] == MLT_STATE_DIAMOND_ORE
+
+            let rem_item: MekGuiSdkAction = MekGuiSdkAction.none()
+            rem_item.kind = .MinerEditFilter
+            rem_item.flag = false
+            rem_item.value_i32 = 0i32
+            assert mek_apply_gui_sdk_action(mut live, rem_item, 1u32)
+            assert live.state.miner_filters[0u64].len() == 0u64
+            assert live.state.miners[0u64].config.filter_states.len() == 0u64
+            assert live.state.ui.miner_filter_labels.len() == 0u64
+
+            // Add Item filter "iron_ore" with Silk Touch enabled.
+            live.gui_sdk.miner_filter_text = "minecraft:iron_ore"
+            assert mek_apply_gui_sdk_action(mut live, add_item, 1u32)
+            let silk_a: MekGuiSdkAction = MekGuiSdkAction.none()
+            silk_a.kind = .MinerToggleOption
+            silk_a.index = 0u8
+            silk_a.flag = true
+            assert mek_apply_gui_sdk_action(mut live, silk_a, 1u32)
+            silk_cost = miner_energy_per_block(live.state.miners[0u64].config, live.state.miners[0u64].upgrades)
+            live.state.miners[0u64].running = true
+            mhk_test_put_live(h_box, move live)
+        }
+
+        let t: u32 = 0u32
+        while t < 10u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == 0u32
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 4i32) == MLT_STATE_DIAMOND_ORE
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].energy == 200_000i64 - silk_cost
+            assert resource.Inventory.count_of(live.state.miner_out_invs[0u64], mlt_item_key("minecraft:iron_ore"), false) == 1i64
+            assert resource.Inventory.count_of(live.state.miner_out_invs[0u64], mlt_item_key("minecraft:raw_iron"), false) == 0i64
+
+            // Switch to Mod filter "mekanism" (no silk touch) and Mat filter "stone".
+            live.state.miners[0u64].config.silk_touch = false
+            live.gui_sdk.miner_filter_text = "mekanism"
+            let add_mod: MekGuiSdkAction = MekGuiSdkAction.none()
+            add_mod.kind = .MinerEditFilter
+            add_mod.index = 2u8
+            add_mod.flag = true
+            assert mek_apply_gui_sdk_action(mut live, add_mod, 1u32)
+
+            live.gui_sdk.miner_filter_text = "stone"
+            let add_mat: MekGuiSdkAction = MekGuiSdkAction.none()
+            add_mat.kind = .MinerEditFilter
+            add_mat.index = 3u8
+            add_mat.flag = true
+            assert mek_apply_gui_sdk_action(mut live, add_mat, 1u32)
+            mhk_test_put_live(h_box, move live)
+        }
+
+        t = 0u32
+        while t < 20u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 6i32, 64i32, 4i32) == 0u32 // osmium_ore mined by Mod
+        assert marrow.WorldRead.get_block(0i32, 7i32, 64i32, 4i32) == 0u32 // stone mined by Mat
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 4i32) == MLT_STATE_DIAMOND_ORE // untouched
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 4i32) == MLT_STATE_DIRT // untouched
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert resource.Inventory.count_of(live.state.miner_out_invs[0u64], mlt_item_key("mekanism:raw_osmium"), false) == 1i64
+            assert resource.Inventory.count_of(live.state.miner_out_invs[0u64], mlt_item_key("minecraft:cobblestone"), false) == 1i64
+            mhk_test_put_live(h_box, move live)
+        }
+        on_shutdown()
+    }
+}
+
+test "miner_live_inverse_replace_auto_pull_and_auto_eject" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mlt_register_world_palette(sim)
+    mlt_load_chunk_ring(sim, 0i32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 5i32, MLT_STATE_IRON_ORE)
+        marrow.WorldWrite.set_block(0i32, 6i32, 64i32, 5i32, MLT_STATE_STONE) // blacklisted
+        marrow.WorldWrite.set_block(0i32, 7i32, 64i32, 5i32, MLT_STATE_COBBLE) // equals replace_state
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 5i32, MLT_STATE_BEDROCK) // unbreakable
+        marrow.WorldWrite.set_block(0i32, 9i32, 64i32, 5i32, MLT_STATE_WATER) // fluid
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "digital_miner", 0i32, 6i32, 66i32, 6i32)
+            live.state.selected_id = 0u32
+            live.state.miners[0u64].config.radius = 4u8
+            live.state.miners[0u64].config.min_y = 64i16
+            live.state.miners[0u64].config.max_y = 64i16
+            live.state.miners[0u64].config.inverse_mode = true
+            live.state.miners[0u64].config.replace_state = MLT_STATE_COBBLE
+            MinerConfig.add_filter(mut live.state.miners[0u64].config, MLT_STATE_STONE)
+            MinerState.set_upgrades(mut live.state.miners[0u64], mlt_fast_upgrades())
+            live.state.miners[0u64].energy = 100_000i64
+            live.state.miners[0u64].running = true
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Without replacement blocks and auto_pull=false: zero idle energy drain, ore untouched.
+        let t: u32 = 0u32
+        while t < 12u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 5i32) == MLT_STATE_IRON_ORE
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].found_queue.len() == 1u64
+            assert live.state.miners[0u64].energy == 100_000i64
+            assert live.state.miners[0u64].mined_count == 0u64
+
+            // Place adjacent cobble supply bin (west) and empty output bin (east); enable auto_pull + auto_eject.
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 5i32, 66i32, 6i32)
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 7i32, 66i32, 6i32)
+            let .Some(b_sup) = mek_find_bin_at(live.state, 0i32, 5i32, 66i32, 6i32) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            let bs: MekBinState = live.state.bins[b_sup]
+            let k_cobble: resource.ResourceKey = mlt_item_key("minecraft:cobblestone")
+            assert mek_bin_insert(mut bs, k_cobble.bits, 4i64) == 4i64
+            live.state.bins[b_sup] = bs
+            live.state.miners[0u64].config.auto_pull = true
+            live.state.miners[0u64].config.auto_eject = true
+            mhk_test_put_live(h_box, move live)
+        }
+
+        t = 0u32
+        while t < 12u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 5i32) == MLT_STATE_COBBLE
+        assert marrow.WorldRead.get_block(0i32, 6i32, 64i32, 5i32) == MLT_STATE_STONE
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 5i32) == MLT_STATE_BEDROCK
+        assert marrow.WorldRead.get_block(0i32, 9i32, 64i32, 5i32) == MLT_STATE_WATER
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].mined_count == 1u64
+            let k_cobble: resource.ResourceKey = mlt_item_key("minecraft:cobblestone")
+            let k_raw: resource.ResourceKey = mlt_item_key("minecraft:raw_iron")
+            // 4 cobble pulled, 1 consumed for replacement, 3 kept (not auto-ejected).
+            assert resource.Inventory.count_of(live.state.miner_out_invs[0u64], k_cobble, false) == 3i64
+            // Mined raw_iron was auto-ejected to an adjacent bin.
+            assert resource.Inventory.count_of(live.state.miner_out_invs[0u64], k_raw, false) == 0i64
+            let ejected: i64 = 0i64
+            let bi: u64 = 0u64
+            while bi < live.state.bins.len() {
+                if live.state.bins[bi].item_key == k_raw.bits {
+                    ejected += live.state.bins[bi].count
+                }
+                bi += 1u64
+            }
+            assert ejected == 1i64
+            mhk_test_put_live(h_box, move live)
+        }
+        on_shutdown()
+    }
+}
+
+test "miner_live_full_buffer_unloaded_chunk_reset_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mlt_register_world_palette(sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        // One ore in loaded chunk (0, 0), one ore in unloaded chunk (1, 0).
+        marrow.WorldWrite.set_block(0i32, 12i32, 64i32, 4i32, MLT_STATE_IRON_ORE)
+        marrow.WorldWrite.set_block(0i32, 18i32, 64i32, 4i32, MLT_STATE_IRON_ORE)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+
+        let k_dirt: resource.ResourceKey = mlt_item_key("minecraft:dirt")
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "digital_miner", 0i32, 14i32, 66i32, 4i32)
+            live.state.selected_id = 0u32
+            live.state.miners[0u64].config.radius = 6u8
+            live.state.miners[0u64].config.min_y = 64i16
+            live.state.miners[0u64].config.max_y = 64i16
+            MinerConfig.add_filter(mut live.state.miners[0u64].config, MLT_STATE_IRON_ORE)
+            MinerState.set_upgrades(mut live.state.miners[0u64], mlt_fast_upgrades())
+            live.state.miners[0u64].energy = 100_000i64
+            // Fill all 27 output slots to capacity.
+            let s: u64 = 0u64
+            while s < MMH_MINER_INV_SLOTS {
+                resource.Inventory.set(mut live.state.miner_out_invs[0u64], s, resource.stack_new(k_dirt, 64i64))
+                s += 1u64
+            }
+            live.state.miners[0u64].running = true
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Full buffer: must NOT void drop, break block, pop queue, or drain FE; unloaded chunk (1,0) skipped.
+        let t: u32 = 0u32
+        while t < 12u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 12i32, 64i32, 4i32) == MLT_STATE_IRON_ORE
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].found_queue.len() == 1u64
+            assert live.state.miners[0u64].energy == 100_000i64
+            assert live.state.miners[0u64].mined_count == 0u64
+            let delay: u32 = miner_ticks_per_block(live.state.miners[0u64].upgrades)
+            assert live.state.miners[0u64].tick_acc < delay
+            // Free slot 0 -> next tick mines (12, 64, 4).
+            resource.Inventory.set(mut live.state.miner_out_invs[0u64], 0u64, resource.stack_empty())
+            mhk_test_put_live(h_box, move live)
+        }
+
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 12i32, 64i32, 4i32) == 0u32
+
+        // Load chunk (1, 0), Reset, and restart -> finds and mines (18, 64, 4).
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].mined_count == 1u64
+            let rst: MekGuiSdkAction = MekGuiSdkAction.none()
+            rst.kind = .MinerReset
+            assert mek_apply_gui_sdk_action(mut live, rst, 1u32)
+            assert !live.state.miners[0u64].running
+            assert live.state.miners[0u64].scanned_sections == 0u32
+            assert live.state.miners[0u64].found_queue.len() == 0u64
+            live.state.miners[0u64].running = true
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Scan 1 tick, then unload chunk (1, 0) while queued: must pause without popping or draining FE.
+        let _: u64 = on_server_tick()
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+        let e_before: i64 = 0i64
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].found_queue.len() == 1u64
+            e_before = live.state.miners[0u64].energy
+            mhk_test_put_live(h_box, move live)
+        }
+        t = 0u32
+        while t < 10u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].found_queue.len() == 1u64
+            assert live.state.miners[0u64].energy == e_before
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Reload chunk (1, 0) -> finishes mining (18, 64, 4).
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        t = 0u32
+        while t < 10u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 18i32, 64i32, 4i32) == 0u32
+
+        // Bounded per-tick scan budget: radius 32, y=0..63 across loaded chunks scans <= 4 sections/tick.
+        mlt_load_chunk_ring(sim, 3i32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            live.state.miners[0u64].config.radius = 32u8
+            live.state.miners[0u64].config.min_y = 0i16
+            live.state.miners[0u64].config.max_y = 63i16
+            MinerState.reset_scan(mut live.state.miners[0u64], false)
+            live.state.miners[0u64].running = true
+            mhk_test_put_live(h_box, move live)
+        }
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.miners[0u64].sections_scanned_this_tick == MINER_MAX_SECTIONS_PER_TICK
+            assert live.state.miners[0u64].scanned_sections == MINER_MAX_SECTIONS_PER_TICK.to_u32()
+            assert live.state.miners[0u64].total_sections > 4u32
+            mhk_test_put_live(h_box, move live)
+        }
+        on_shutdown()
+    }
+}
+
+test "miner_live_gui_output_slots_extract_and_save_roundtrip" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    assert mek_session_container_slot_count(.DigitalMiner, 0u8) == 27u16
+    assert mek_session_player_inv_base(.DigitalMiner, 0u8) == .Some(27u16)
+
+    let st: MekModState = MekModState.new()
+    let sdk: MekGuiSdkState = MekGuiSdkState.new()
+    assert mek_on_block_place(mut st, "digital_miner", 0i32, 0i32, 64i32, 0i32)
+    let h_raw_iron: u64 = prim.id_hash_full("minecraft:raw_iron")
+    mmh_record_canonical_item_hash(mut st.canonical_item_hashes, h_raw_iron)
+    let k_raw: resource.ResourceKey = mhk_port_to_res_key(h_raw_iron, 0u32)
+    resource.Inventory.set(mut st.miner_out_invs[0u64], 0u64, resource.stack_new(k_raw, 5i64))
+
+    // Open Digital Miner session -> 27 miner slots + 36 player inv slots = 63.
+    assert on_block_interact_ex(mut st, 1u64, 0i32, 0.5f64, 64.5f64, 0.5f64, 0i32, 0i32, 64i32, 0i32) == .Some(.Core(.DigitalMiner))
+    assert st.ui.active_session.slots.len() == 63u64
+    assert storage.ContainerSession.get_slot(st.ui.active_session, 0u16).count == 5i32
+
+    // Render Main tab and click slot 0 -> emits SlotClick with slot_index == 0.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "mgs.miner.out.0", .QuickMove)
+    provide { marrow.SimHost(sim) } {
+        let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.DigitalMiner), mut st, mut sdk)
+        assert a.kind == .SlotClick && a.slot_index == 0u16
+    }
+
+    // Shift-click slot 0 moves all 5 raw_iron into player inventory and clears miner_out_invs[0][0].
+    let .Some(cr) = mek_apply_active_slot_click(mut st, 0i32, .QuickMove, 0i32) else {
+        assert false
+        return
+    }
+    assert cr.changed
+    assert resource.Inventory.get(st.miner_out_invs[0u64], 0u64).amount == 0i64
+    let player_total: i64 = 0i64
+    let pi: u64 = 0u64
+    while pi < 36u64 {
+        if st.ui.player_inv_keys[pi] == h_raw_iron {
+            player_total += st.ui.player_inv_amounts[pi]
+        }
+        pi += 1u64
+    }
+    assert player_total == 5i64
+
+    // Switch to Config tab, add a Tag filter via GUI button, verify miner_filters populated.
+    sdk.miner_tab = 1u8
+    sdk.miner_filter_text = "#c:ores/iron"
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "mgs.miner.add_f.0")
+    provide { marrow.SimHost(sim) } {
+        let a: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.DigitalMiner), mut st, mut sdk)
+        assert a.kind == .MinerEditFilter && a.flag && a.index == 0u8
+    }
+    assert st.miner_filters[0u64].len() == 1u64
+    assert st.miner_filters[0u64][0u64].kind == .Tag
+    assert st.miner_filters[0u64][0u64].hash_or_state == prim.id_hash_full("c:ores/iron")
+    assert st.ui.miner_filter_labels.len() == 1u64
+    assert st.ui.miner_filter_labels[0u64] == "Tag: c:ores/iron"
+
+    // Filter list codec roundtrip + malformed rejection.
+    let enc_f: Vec<u8> = miner_encode_filter_list(st.miner_filters[0u64].view_of())
+    let .Some(dec_f) = miner_decode_filter_list(enc_f.view_of(), MINER_MAX_FILTERS) else {
+        assert false
+        return
+    }
+    assert dec_f.len() == 1u64 && dec_f[0u64] == st.miner_filters[0u64][0u64]
+    let bad_f: [u8; 3] = [0u8, 0u8, 0u8]
+    assert miner_decode_filter_list(bad_f, MINER_MAX_FILTERS).is_none()
+
+    // Full MTLV world save/load roundtrip preserves miner_filters.
+    let blob: Vec<u8> = mek_on_world_save(mut st)
+    let loaded: MekModState = MekModState.new()
+    assert mek_on_world_load(mut loaded, blob.view_of()) is .Ok(_)
+    assert loaded.miner_filters.len() == 1u64
+    assert loaded.miner_filters[0u64].len() == 1u64
+    assert loaded.miner_filters[0u64][0u64].kind == .Tag
+    assert loaded.miner_filters[0u64][0u64].hash_or_state == prim.id_hash_full("c:ores/iron")
+}
