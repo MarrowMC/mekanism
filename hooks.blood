@@ -1058,6 +1058,19 @@ priv fn mhk_desired_endpoint(
         return (mhk_port_mode_to_access(pm), st.energy_cubes.cubes[pu].capacity)
     }
 
+    if (bk == .ElectricPump || bk == .FluidicPlenisher) && domain == marrow.PORT_DOMAIN_FLUID {
+        if pu >= st.pumps.len() {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let role_acc: u8 = if bk == .ElectricPump { marrow.PORT_ACCESS_EXTRACT } else { marrow.PORT_ACCESS_INSERT }
+        let acc: u8 = if mhk_block_has_explicit_port_cfg(st.ports, du) {
+            if (kmask & MEK_PORT_MASK_FLUID) != 0u8 { mhk_port_mode_to_access(pm) & role_acc } else { marrow.PORT_ACCESS_NONE }
+        } else {
+            role_acc
+        }
+        return (acc, mhk_mb_to_units_sat(st.pumps[pu].fluid_cap_mb))
+    }
+
     if bk == .FluidTank || bk == .ChemicalTank {
         if pu >= st.standalone_tanks.len() {
             return (marrow.PORT_ACCESS_NONE, 0i64)
@@ -1933,6 +1946,10 @@ priv fn mhk_push_nb_fluid(
             let cap_r: i64 = if t.tier == MHK_CREATIVE_TIER_U8 { MHK_PORT_MAX_CREATIVE_MB } else { MHK_PORT_MAX_FLUID_MB }
             (t.content_key, mhk_mb_to_units_sat(mhk_min_i64(t.amount_mb, cap_r)), true)
         } else { (0u64, 0i64, true) }
+    } else if bk == .ElectricPump && pu < live.state.pumps.len() {
+        if !live.state.pumps[pu].is_plenisher && live.state.pumps[pu].fluid_key != 0u64 && live.state.pumps[pu].fluid_mb > 0i64 {
+            (live.state.pumps[pu].fluid_key, mhk_mb_to_units_sat(mhk_min_i64(live.state.pumps[pu].fluid_mb, MHK_PORT_MAX_FLUID_MB)), true)
+        } else { (0u64, 0i64, true) }
     } else if bk == .QuantumEntangloporter {
         let (efk, efv): (u64, i64) = mmh_entangle_probe_fluid(live.state, payload)
         (efk, mhk_mb_to_units_sat(mhk_min_i64(efv, MHK_PORT_MAX_FLUID_MB)), true)
@@ -1999,6 +2016,19 @@ priv fn mhk_push_nb_fluid(
             take
         }
         mhk_mb_to_units_sat(took_mb)
+    } else if bk == .ElectricPump && pu < live.state.pumps.len() {
+        let req_mb: i64 = mhk_units_to_mb(req_u)
+        let took_mb: i64 = if req_mb <= 0i64 || live.state.pumps[pu].is_plenisher {
+            0i64
+        } else {
+            let take: i64 = mhk_min_i64(req_mb, live.state.pumps[pu].fluid_mb)
+            live.state.pumps[pu].fluid_mb -= take
+            if live.state.pumps[pu].fluid_mb == 0i64 {
+                live.state.pumps[pu].fluid_key = 0u64
+            }
+            take
+        }
+        mhk_mb_to_units_sat(took_mb)
     } else if bk == .QuantumEntangloporter {
         let req_mb: i64 = mhk_units_to_mb(req_u)
         let (_, took_mb): (u64, i64) = if req_mb > 0i64 {
@@ -2060,6 +2090,17 @@ priv fn mhk_push_nb_fluid(
                 t.content_key = fk
                 t.amount_mb = mhk_min_i64(resource.sat_add_i64(t.amount_mb, ret_mb), t.capacity_mb)
                 live.state.standalone_tanks[pu] = t
+            }
+            let rem_u: i64 = ret_u - mhk_mb_to_units_sat(ret_mb)
+            if rem_u > 0i64 {
+                let skey: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_FLUID)
+                mhk_buf_list_push(mut live.port_saved_bufs, skey, rh, mid, rem_u)
+            }
+        } else if bk == .ElectricPump && pu < live.state.pumps.len() {
+            let ret_mb: i64 = mhk_units_to_mb(ret_u)
+            if ret_mb > 0i64 {
+                live.state.pumps[pu].fluid_key = fk
+                live.state.pumps[pu].fluid_mb = mhk_min_i64(resource.sat_add_i64(live.state.pumps[pu].fluid_mb, ret_mb), live.state.pumps[pu].fluid_cap_mb)
             }
             let rem_u: i64 = ret_u - mhk_mb_to_units_sat(ret_mb)
             if rem_u > 0i64 {
@@ -2161,6 +2202,25 @@ priv fn mhk_insert_block_fluid(
             t.content_key = rk.bits
             t.amount_mb += want_mb
             st.standalone_tanks[pu] = t
+        }
+        return mhk_mb_to_units_sat(want_mb)
+    }
+    if bk == .FluidicPlenisher && pu < st.pumps.len() {
+        if !st.pumps[pu].is_plenisher {
+            return 0i64
+        }
+        if st.pumps[pu].fluid_key != 0u64 && st.pumps[pu].fluid_key != rk.bits {
+            return 0i64
+        }
+        let src_mb: i64 = mhk_units_to_mb(amount_u)
+        if src_mb <= 0i64 {
+            return 0i64
+        }
+        let sp_mb: i64 = if st.pumps[pu].fluid_cap_mb > st.pumps[pu].fluid_mb { st.pumps[pu].fluid_cap_mb - st.pumps[pu].fluid_mb } else { 0i64 }
+        let want_mb: i64 = if uncapped { mhk_min_i64(src_mb, sp_mb) } else { mhk_min_i64(src_mb, mhk_min_i64(sp_mb, MHK_PORT_MAX_FLUID_MB)) }
+        if !simulate && want_mb > 0i64 {
+            st.pumps[pu].fluid_key = rk.bits
+            st.pumps[pu].fluid_mb += want_mb
         }
         return mhk_mb_to_units_sat(want_mb)
     }
@@ -7457,6 +7517,465 @@ priv fn mhk_step_miners_live(mut live: MekLiveState) -> bool needs { marrow.Worl
             }
         }
         di += 1u64
+    }
+    changed
+}
+
+priv const MHK_PUMP_SEARCH_MAX: u64 = 256u64
+priv const MHK_PUMP_SEARCH_RADIUS: i32 = 16i32
+
+priv fn mhk_fluid_key_from_hash(fluid_hash: u64) -> u64 {
+    if fluid_hash == 0u64 {
+        return 0u64
+    }
+    if fluid_hash == prim.id_hash_full("minecraft:water") {
+        return fluid_key(FLUID_WATER).bits
+    }
+    if fluid_hash == prim.id_hash_full("minecraft:lava") {
+        return fluid_key(FLUID_LAVA).bits
+    }
+    let fid: u16 = 3u16
+    while fid <= FLUID_DEF_BIOETHANOL {
+        if fluid_registry_id(fid) is .Some((ns, path)) {
+            if content.id_hash(ns, path) == fluid_hash {
+                return fluid_key(fid).bits
+            }
+        }
+        fid += 1u16
+    }
+    mhk_port_to_res_key_for_kind(fluid_hash, 0u32, .Fluid).bits
+}
+
+priv fn mhk_fluid_hash_and_name_from_key(fk: u64) -> (u64, str) {
+    if fk == 0u64 {
+        return (0u64, "")
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(fk)
+    if resource.key_kind(rk) != .Some(.Fluid) || resource.key_meta_hash(rk) != 0u32 {
+        return (0u64, "")
+    }
+    let raw_id: u32 = resource.key_id(rk)
+    if raw_id == FLUID_WATER.to_u32() {
+        return (prim.id_hash_full("minecraft:water"), "minecraft:water")
+    }
+    if raw_id == FLUID_LAVA.to_u32() {
+        return (prim.id_hash_full("minecraft:lava"), "minecraft:lava")
+    }
+    if raw_id >= 3u32 && raw_id <= FLUID_DEF_BIOETHANOL.to_u32() {
+        if fluid_registry_id(raw_id.to_u16()) is .Some((ns, path)) {
+            return (content.id_hash(ns, path), "${ns}:${path}")
+        }
+    }
+    (0u64, "")
+}
+
+priv fn mhk_resolve_fluid_source_state(fk: u64) -> Option<u32> needs { marrow.WorldRead } {
+    let (fhash, fname): (u64, str) = mhk_fluid_hash_and_name_from_key(fk)
+    if fhash != 0u64 {
+        if marrow.WorldRead.fluid_to_block(fhash) is .Some(sid) {
+            if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
+                return .Some(sid)
+            }
+        }
+    }
+    if !fname.is_empty() {
+        if marrow.WorldRead.block_state_id(fname) is .Some(sid) {
+            if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
+                return .Some(sid)
+            }
+        }
+    }
+    .None
+}
+
+priv fn mhk_classify_fluid_block(state_id: u32) -> (u64, bool) needs { marrow.WorldRead } {
+    if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
+        return (0u64, false)
+    }
+    let s_arr: [u32; 1] = [state_id]
+    let f_arr: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let got: u32 = marrow.WorldRead.block_facts(s_arr, mut f_arr)
+    if got > 0u32 && (f_arr[0u64].flags & marrow.BLOCK_KNOWN) != 0u32 {
+        let fl: u32 = f_arr[0u64].flags
+        let is_src: bool = (fl & marrow.BLOCK_FLUID_SOURCE) != 0u32
+        if (fl & marrow.BLOCK_FLUID_WATER) != 0u32 && f_arr[0u64].box_count == 0u32 {
+            return (fluid_key(FLUID_WATER).bits, is_src)
+        }
+        if (fl & marrow.BLOCK_FLUID_LAVA) != 0u32 && f_arr[0u64].box_count == 0u32 {
+            return (fluid_key(FLUID_LAVA).bits, is_src)
+        }
+    }
+    if marrow.WorldRead.block_meta(state_id) is .Some(bm) {
+        if bm.fluid_hash != 0u64 && bm.block_item_hash == 0u64 {
+            let is_src: bool = (bm.flags & marrow.BLOCK_META_FLUID_SOURCE) != 0u8
+            return (mhk_fluid_key_from_hash(bm.fluid_hash), is_src)
+        }
+    }
+    let raw: str = mhk_miner_read_state_name(state_id)
+    if !raw.is_empty() {
+        let base: str = miner_strip_block_state_props(raw)
+        let is_src: bool = !raw.contains("[") || raw.contains("level=0")
+        if base == "minecraft:water" {
+            return (fluid_key(FLUID_WATER).bits, is_src)
+        }
+        if base == "minecraft:lava" {
+            return (fluid_key(FLUID_LAVA).bits, is_src)
+        }
+    }
+    (0u64, false)
+}
+
+priv fn mhk_is_replaceable_for_fluid(state_id: u32) -> bool needs { marrow.WorldRead } {
+    if state_id == 0u32 {
+        return true
+    }
+    if state_id == marrow.BLOCK_UNLOADED {
+        return false
+    }
+    let s_arr: [u32; 1] = [state_id]
+    let f_arr: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let got: u32 = marrow.WorldRead.block_facts(s_arr, mut f_arr)
+    if got > 0u32 && (f_arr[0u64].flags & marrow.BLOCK_KNOWN) != 0u32 {
+        let fl: u32 = f_arr[0u64].flags
+        if (fl & marrow.BLOCK_AIR) != 0u32 {
+            return true
+        }
+        if (fl & marrow.BLOCK_FLUID_ANY) != 0u32 {
+            return (fl & marrow.BLOCK_FLUID_SOURCE) == 0u32 && f_arr[0u64].box_count == 0u32
+        }
+        return (fl & marrow.BLOCK_REPLACEABLE) != 0u32
+    }
+    let (fk, is_src): (u64, bool) = mhk_classify_fluid_block(state_id)
+    if fk != 0u64 {
+        return !is_src
+    }
+    false
+}
+
+priv fn mhk_is_infinite_water_source(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let water_k: u64 = fluid_key(FLUID_WATER).bits
+    let dx: [i32; 4] = [1i32, -1i32, 0i32, 0i32]
+    let dz: [i32; 4] = [0i32, 0i32, 1i32, -1i32]
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let nx: i32 = x + dx[i]
+        let nz: i32 = z + dz[i]
+        if marrow.WorldRead.is_loaded(dim, prim.floor_div_i32(nx, 16i32), prim.floor_div_i32(nz, 16i32)) {
+            let sid: u32 = marrow.WorldRead.get_block(dim, nx, y, nz)
+            let (fk, is_src): (u64, bool) = mhk_classify_fluid_block(sid)
+            if fk == water_k && is_src {
+                count += 1u32
+                if count >= 2u32 {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mhk_pump_in_search_box(origin: world_pool.DimPos, x: i32, y: i32, z: i32, w_min_y: i32) -> bool {
+    if y < w_min_y || y > origin.y - 1i32 || y < prim.BLOCK_POS_Y_MIN {
+        return false
+    }
+    if x < prim.BLOCK_POS_XZ_MIN || x > prim.BLOCK_POS_XZ_MAX
+        || z < prim.BLOCK_POS_XZ_MIN || z > prim.BLOCK_POS_XZ_MAX
+    {
+        return false
+    }
+    let dx: i64 = x.to_i64() - origin.x.to_i64()
+    let dz: i64 = z.to_i64() - origin.z.to_i64()
+    let dy: i64 = (origin.y - 1i32).to_i64() - y.to_i64()
+    let r: i64 = MHK_PUMP_SEARCH_RADIUS.to_i64()
+    dx >= -r && dx <= r && dz >= -r && dz <= r && dy >= 0i64 && dy <= r
+}
+
+priv fn mhk_pump_find_source(
+    pos: world_pool.DimPos,
+    w_min_y: i32,
+    stop_on_first_water: bool,
+) -> Option<(i32, i32, i32, u64)> needs { marrow.WorldRead } {
+    if pos.y <= w_min_y || pos.y <= prim.BLOCK_POS_Y_MIN {
+        return .None
+    }
+    let sy: i32 = pos.y - 1i32
+    if !marrow.WorldRead.is_loaded(pos.dim, prim.floor_div_i32(pos.x, 16i32), prim.floor_div_i32(pos.z, 16i32)) {
+        return .None
+    }
+    let start_sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, sy, pos.z)
+    let (seed_fk, start_src): (u64, bool) = mhk_classify_fluid_block(start_sid)
+    if seed_fk == 0u64 {
+        return .None
+    }
+    let water_k: u64 = fluid_key(FLUID_WATER).bits
+    if start_src && seed_fk == water_k && (stop_on_first_water || mhk_is_infinite_water_source(pos.dim, pos.x, sy, pos.z)) {
+        return .Some((pos.x, sy, pos.z, seed_fk))
+    }
+    let queue: Vec<u64> = Vec.new<u64>()
+    let visited: Set<u64> = Set.new<u64>()
+    let start_pk: u64 = pack_block_pos(pos.x, sy, pos.z)
+    queue.push(start_pk)
+    let _: bool = visited.insert(start_pk)
+    let best: Option<(i32, i32, i32, u64)> = if start_src { .Some((pos.x, sy, pos.z, seed_fk)) } else { .None }
+    let best_dist: i64 = if start_src { 0i64 } else { -1i64 }
+    let dirs: [(i32, i32, i32); 5] = [
+        (1i32, 0i32, 0i32),
+        (-1i32, 0i32, 0i32),
+        (0i32, 0i32, 1i32),
+        (0i32, 0i32, -1i32),
+        (0i32, -1i32, 0i32),
+    ]
+    let head: u64 = 0u64
+    while head < queue.len() && visited.len() < MHK_PUMP_SEARCH_MAX {
+        let (cx, cy, cz): (i32, i32, i32) = unpack_block_pos(queue[head])
+        head += 1u64
+        let d: u64 = 0u64
+        while d < 5u64 && visited.len() < MHK_PUMP_SEARCH_MAX {
+            let (ox, oy, oz): (i32, i32, i32) = dirs[d]
+            let nx: i32 = cx + ox
+            let ny: i32 = cy + oy
+            let nz: i32 = cz + oz
+            if mhk_pump_in_search_box(pos, nx, ny, nz, w_min_y) {
+                let pk: u64 = pack_block_pos(nx, ny, nz)
+                if !visited.contains(pk) {
+                    if marrow.WorldRead.is_loaded(pos.dim, prim.floor_div_i32(nx, 16i32), prim.floor_div_i32(nz, 16i32)) {
+                        let sid: u32 = marrow.WorldRead.get_block(pos.dim, nx, ny, nz)
+                        let (fk, is_src): (u64, bool) = mhk_classify_fluid_block(sid)
+                        if fk == seed_fk {
+                            let _: bool = visited.insert(pk)
+                            queue.push(pk)
+                            if is_src {
+                                if seed_fk == water_k && stop_on_first_water {
+                                    return .Some((nx, ny, nz, seed_fk))
+                                }
+                                let adx: i64 = if nx >= pos.x { (nx - pos.x).to_i64() } else { (pos.x - nx).to_i64() }
+                                let ady: i64 = (sy - ny).to_i64()
+                                let adz: i64 = if nz >= pos.z { (nz - pos.z).to_i64() } else { (pos.z - nz).to_i64() }
+                                let dist: i64 = adx + ady + adz
+                                if dist > best_dist {
+                                    best_dist = dist
+                                    best = .Some((nx, ny, nz, seed_fk))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            d += 1u64
+        }
+    }
+    best
+}
+
+priv fn mhk_plenisher_find_target(
+    pos: world_pool.DimPos,
+    target_fk: u64,
+    w_min_y: i32,
+) -> Option<(i32, i32, i32)> needs { marrow.WorldRead } {
+    if pos.y <= w_min_y || pos.y <= prim.BLOCK_POS_Y_MIN {
+        return .None
+    }
+    let sy: i32 = pos.y - 1i32
+    if !marrow.WorldRead.is_loaded(pos.dim, prim.floor_div_i32(pos.x, 16i32), prim.floor_div_i32(pos.z, 16i32)) {
+        return .None
+    }
+    let start_sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, sy, pos.z)
+    let start_rep: bool = mhk_is_replaceable_for_fluid(start_sid)
+    let (start_fk, start_src): (u64, bool) = mhk_classify_fluid_block(start_sid)
+    if !start_rep && !(start_src && start_fk == target_fk) {
+        return .None
+    }
+    let queue: Vec<u64> = Vec.new<u64>()
+    let visited: Set<u64> = Set.new<u64>()
+    let start_pk: u64 = pack_block_pos(pos.x, sy, pos.z)
+    queue.push(start_pk)
+    let _: bool = visited.insert(start_pk)
+    let best: Option<(i32, i32, i32)> = if start_rep { .Some((pos.x, sy, pos.z)) } else { .None }
+    let best_y: i32 = if start_rep { sy } else { std.i32.MAX }
+    let best_dist: i64 = if start_rep { 0i64 } else { std.i64.MAX }
+    let dirs: [(i32, i32, i32); 5] = [
+        (0i32, -1i32, 0i32),
+        (1i32, 0i32, 0i32),
+        (-1i32, 0i32, 0i32),
+        (0i32, 0i32, 1i32),
+        (0i32, 0i32, -1i32),
+    ]
+    let head: u64 = 0u64
+    while head < queue.len() && visited.len() < MHK_PUMP_SEARCH_MAX {
+        let (cx, cy, cz): (i32, i32, i32) = unpack_block_pos(queue[head])
+        head += 1u64
+        let d: u64 = 0u64
+        while d < 5u64 && visited.len() < MHK_PUMP_SEARCH_MAX {
+            let (ox, oy, oz): (i32, i32, i32) = dirs[d]
+            let nx: i32 = cx + ox
+            let ny: i32 = cy + oy
+            let nz: i32 = cz + oz
+            if mhk_pump_in_search_box(pos, nx, ny, nz, w_min_y) {
+                let pk: u64 = pack_block_pos(nx, ny, nz)
+                if !visited.contains(pk) {
+                    if marrow.WorldRead.is_loaded(pos.dim, prim.floor_div_i32(nx, 16i32), prim.floor_div_i32(nz, 16i32)) {
+                        let sid: u32 = marrow.WorldRead.get_block(pos.dim, nx, ny, nz)
+                        let rep: bool = mhk_is_replaceable_for_fluid(sid)
+                        let (fk, is_src): (u64, bool) = mhk_classify_fluid_block(sid)
+                        if rep || (is_src && fk == target_fk) {
+                            let _: bool = visited.insert(pk)
+                            queue.push(pk)
+                            if rep {
+                                let adx: i64 = if nx >= pos.x { (nx - pos.x).to_i64() } else { (pos.x - nx).to_i64() }
+                                let adz: i64 = if nz >= pos.z { (nz - pos.z).to_i64() } else { (pos.z - nz).to_i64() }
+                                let hdist: i64 = adx + adz
+                                if ny < best_y || (ny == best_y && hdist < best_dist) {
+                                    best_y = ny
+                                    best_dist = hdist
+                                    best = .Some((nx, ny, nz))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            d += 1u64
+        }
+    }
+    best
+}
+
+priv fn mhk_step_pumps_live(mut live: MekLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pn: u64 = live.state.pumps.len()
+    if pn == 0u64 {
+        return false
+    }
+    let positions: Vec<Option<world_pool.DimPos>> = Vec.filled<Option<world_pool.DimPos>>(pn, .None)
+    let k_pump: u16 = mek_block_kind_to_u16(.ElectricPump)
+    let k_plen: u16 = mek_block_kind_to_u16(.FluidicPlenisher)
+    let wn: u64 = live.state.world_pool.dense_kind.len()
+    let wi: u64 = 0u64
+    while wi < wn {
+        let dk: u16 = live.state.world_pool.dense_kind[wi]
+        if (dk == k_pump || dk == k_plen) && wi < live.state.world_payload.len() {
+            let pu: u64 = live.state.world_payload[wi].to_u64()
+            if pu < pn {
+                positions[pu] = .Some(live.state.world_pool.dense_pos[wi])
+            }
+        }
+        wi += 1u64
+    }
+    let water_k: u64 = fluid_key(FLUID_WATER).bits
+    let heavy_k: u64 = fluid_key(FLUID_HEAVY_WATER).bits
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < pn {
+        if positions[i] is .Some(pos) {
+            let upg: UpgradeCounts = live.state.pumps[i].upgrades
+            let delay: u32 = factory_ticks_for_speed(MMH_PUMP_BASE_TICKS, upg).to_u32()
+            let cost: i64 = factory_energy_per_tick(MMH_PUMP_COST_FE, upg)
+            let w_min_y: i32 = match marrow.WorldRead.world_info(pos.dim) {
+                .Some(info) => if info.height > 0i32 { info.min_y } else { prim.BLOCK_POS_Y_MIN },
+                .None => prim.BLOCK_POS_Y_MIN,
+            }
+            if !live.state.pumps[i].is_plenisher {
+                let has_filter: bool = upg.filter > 0u8
+                let min_need: i64 = if has_filter { MMH_PUMP_HEAVY_WATER_MB } else { MMH_PUMP_BUCKET_MB }
+                let space: i64 = live.state.pumps[i].fluid_cap_mb - live.state.pumps[i].fluid_mb
+                if live.state.pumps[i].energy < cost || space < min_need {
+                    live.state.pumps[i].tick_acc = 0u32
+                    live.state.pumps[i].active = false
+                } else {
+                    let need_full: bool = live.state.pumps[i].tick_acc == 0u32 || live.state.pumps[i].tick_acc + 1u32 >= delay
+                    if !need_full {
+                        let sy: i32 = pos.y - 1i32
+                        let ok_below: bool = pos.y > w_min_y
+                            && marrow.WorldRead.is_loaded(pos.dim, prim.floor_div_i32(pos.x, 16i32), prim.floor_div_i32(pos.z, 16i32))
+                            && mhk_classify_fluid_block(marrow.WorldRead.get_block(pos.dim, pos.x, sy, pos.z)).0 != 0u64
+                        if ok_below {
+                            live.state.pumps[i].tick_acc += 1u32
+                            live.state.pumps[i].active = true
+                        } else {
+                            live.state.pumps[i].has_source_fluid = false
+                            live.state.pumps[i].tick_acc = 0u32
+                            live.state.pumps[i].active = false
+                        }
+                    } else if mhk_pump_find_source(pos, w_min_y, has_filter) is .Some((tx, ty, tz, src_fk)) {
+                        live.state.pumps[i].has_source_fluid = true
+                        live.state.pumps[i].source_fluid_key = src_fk
+                        let is_heavy: bool = has_filter && src_fk == water_k
+                        let out_fk: u64 = if is_heavy { heavy_k } else { src_fk }
+                        let out_mb: i64 = if is_heavy { MMH_PUMP_HEAVY_WATER_MB } else { MMH_PUMP_BUCKET_MB }
+                        let cur_fk: u64 = live.state.pumps[i].fluid_key
+                        if (cur_fk == 0u64 || cur_fk == out_fk) && space >= out_mb {
+                            live.state.pumps[i].tick_acc += 1u32
+                            live.state.pumps[i].active = true
+                            if live.state.pumps[i].tick_acc >= delay {
+                                let keep_src: bool = is_heavy
+                                    || (src_fk == water_k && mhk_is_infinite_water_source(pos.dim, tx, ty, tz))
+                                if !keep_src {
+                                    marrow.WorldWrite.set_block(pos.dim, tx, ty, tz, 0u32)
+                                }
+                                live.state.pumps[i].energy -= cost
+                                live.state.pumps[i].fluid_key = out_fk
+                                live.state.pumps[i].fluid_mb += out_mb
+                                live.state.pumps[i].ops_done = prim.sat_add_u64(live.state.pumps[i].ops_done, 1u64)
+                                live.state.pumps[i].tick_acc = 0u32
+                                changed = true
+                            }
+                        } else {
+                            live.state.pumps[i].tick_acc = 0u32
+                            live.state.pumps[i].active = false
+                        }
+                    } else {
+                        live.state.pumps[i].has_source_fluid = false
+                        live.state.pumps[i].tick_acc = 0u32
+                        live.state.pumps[i].active = false
+                    }
+                }
+            } else {
+                let fk: u64 = live.state.pumps[i].fluid_key
+                if fk == 0u64 || live.state.pumps[i].fluid_mb < MMH_PUMP_BUCKET_MB || live.state.pumps[i].energy < cost {
+                    live.state.pumps[i].tick_acc = 0u32
+                    live.state.pumps[i].active = false
+                } else if mhk_resolve_fluid_source_state(fk) is .Some(src_sid) {
+                    let need_full: bool = live.state.pumps[i].tick_acc == 0u32 || live.state.pumps[i].tick_acc + 1u32 >= delay
+                    if !need_full {
+                        let ok_loaded: bool = pos.y > w_min_y
+                            && marrow.WorldRead.is_loaded(pos.dim, prim.floor_div_i32(pos.x, 16i32), prim.floor_div_i32(pos.z, 16i32))
+                        if ok_loaded && live.state.pumps[i].has_source_fluid {
+                            live.state.pumps[i].tick_acc += 1u32
+                            live.state.pumps[i].active = true
+                        } else {
+                            live.state.pumps[i].has_source_fluid = false
+                            live.state.pumps[i].tick_acc = 0u32
+                            live.state.pumps[i].active = false
+                        }
+                    } else if mhk_plenisher_find_target(pos, fk, w_min_y) is .Some((tx, ty, tz)) {
+                        live.state.pumps[i].has_source_fluid = true
+                        live.state.pumps[i].tick_acc += 1u32
+                        live.state.pumps[i].active = true
+                        if live.state.pumps[i].tick_acc >= delay {
+                            marrow.WorldWrite.set_block(pos.dim, tx, ty, tz, src_sid)
+                            live.state.pumps[i].energy -= cost
+                            live.state.pumps[i].fluid_mb -= MMH_PUMP_BUCKET_MB
+                            if live.state.pumps[i].fluid_mb == 0i64 {
+                                live.state.pumps[i].fluid_key = 0u64
+                            }
+                            live.state.pumps[i].ops_done = prim.sat_add_u64(live.state.pumps[i].ops_done, 1u64)
+                            live.state.pumps[i].tick_acc = 0u32
+                            changed = true
+                        }
+                    } else {
+                        live.state.pumps[i].has_source_fluid = false
+                        live.state.pumps[i].tick_acc = 0u32
+                        live.state.pumps[i].active = false
+                    }
+                } else {
+                    live.state.pumps[i].has_source_fluid = false
+                    live.state.pumps[i].tick_acc = 0u32
+                    live.state.pumps[i].active = false
+                }
+            }
+        }
+        i += 1u64
     }
     changed
 }
@@ -13433,6 +13952,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     let tick: u64 = live.state.tick
     let miner_changed: bool = mhk_step_miners_live(mut live)
     let tp_changed: bool = mhk_step_teleporters_live(mut live)
+    let pump_changed: bool = mhk_step_pumps_live(mut live)
     let lava_gen: bool = mhk_step_heat_gen_passive_lava(mut live)
     let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
     let moved: u32 = MekLiveState.step_port_bus(mut live)
@@ -13456,6 +13976,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     if moved > 0u32
         || miner_changed
         || tp_changed
+        || pump_changed
         || dropped > 0u32
         || spilled_changed
         || mcp_dropped > 0u32

@@ -1115,7 +1115,8 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
     provide { marrow.SimHost(sim) } {
         let (reg1, unreg1): (u32, u32) = MekLiveState.sync_port_bus(mut live)
-        assert reg1 == ((MPBT_STANDALONE_SINK_COUNT + 1u64) * 6u64).to_u32() && unreg1 == 0u32
+        // 16 energy sinks + 1 AdvancedSolarGenerator + 2 fluid-capable pumps (ElectricPump, FluidicPlenisher), 6 faces each.
+        assert reg1 == ((MPBT_STANDALONE_SINK_COUNT + 3u64) * 6u64).to_u32() && unreg1 == 0u32
         let (reg2, unreg2): (u32, u32) = MekLiveState.sync_port_bus(mut live)
         assert reg2 == 0u32 && unreg2 == 0u32
     }
@@ -1131,7 +1132,13 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
             assert pv.access == marrow.PORT_ACCESS_INSERT
             assert pv.capacity == want_cap
             assert mpbt_port_absent(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_ITEM)
-            assert mpbt_port_absent(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_FLUID)
+            if i == 6u64 || i == 7u64 {
+                let fpv: marrow.PortView = mpbt_expect_port(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_FLUID)
+                let want_facc: u8 = if i == 6u64 { marrow.PORT_ACCESS_EXTRACT } else { marrow.PORT_ACCESS_INSERT }
+                assert fpv.access == want_facc && fpv.capacity == mhk_mb_to_units_sat(MMH_PUMP_FLUID_CAP_MB)
+            } else {
+                assert mpbt_port_absent(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_FLUID)
+            }
             assert mpbt_port_absent(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_CHEMICAL)
             f += 1u8
         }
