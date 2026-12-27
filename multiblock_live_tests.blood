@@ -425,7 +425,7 @@ test "mek_mb39_portbus_multiblock_fluid_and_heat_io" {
     assert live.state.multiblocks.fusions.len() == 1u64
 
     let hdom: u64 = mek_port_domain_heat()
-    assert hdom >= marrow.PORT_DOMAIN_COUNT
+    assert hdom == marrow.PORT_DOMAIN_HEAT && hdom < marrow.PORT_DOMAIN_COUNT
 
     // Seed outputs and external neighbor endpoints facing south (z = -1 -> FACE_SOUTH).
     let b0: BoilerWrap = live.state.multiblocks.boilers[0u64]
@@ -462,7 +462,7 @@ test "mek_mb39_portbus_multiblock_fluid_and_heat_io" {
         assert m39_port_view(sim, 21i32, 65i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_FLUID).access == marrow.PORT_ACCESS_BOTH
         assert m39_port_view(sim, 42i32, 66i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_FLUID).access == marrow.PORT_ACCESS_BOTH
 
-        // Boiler, Evap, and Fusion valves register heat ports on mekanism:heat.
+        // Boiler, Evap, and Fusion valves register heat ports on canonical PORT_DOMAIN_HEAT.
         assert m39_port_view(sim, 1i32, 65i32, 0i32, mesh.FACE_NORTH, hdom).access == marrow.PORT_ACCESS_BOTH
         assert m39_port_view(sim, 31i32, 65i32, 0i32, mesh.FACE_NORTH, hdom).access == marrow.PORT_ACCESS_BOTH
         assert m39_port_view(sim, 42i32, 66i32, 0i32, mesh.FACE_NORTH, hdom).access == marrow.PORT_ACCESS_BOTH

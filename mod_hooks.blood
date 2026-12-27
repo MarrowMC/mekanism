@@ -6045,6 +6045,8 @@ priv fn mmh_port_domain_to_entangle(domain: u64) -> Option<u8> {
         .Some(ENTANGLE_DOMAIN_ENERGY)
     } else if domain == marrow.PORT_DOMAIN_CHEMICAL {
         .Some(ENTANGLE_DOMAIN_CHEMICAL)
+    } else if domain == marrow.PORT_DOMAIN_HEAT {
+        .Some(ENTANGLE_DOMAIN_HEAT)
     } else {
         .None
     }

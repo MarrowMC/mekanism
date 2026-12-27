@@ -382,23 +382,19 @@ priv const MHK_PORT_MAX_FLUID_MB: i64 = 1_000i64
 priv const MHK_PORT_MAX_FLUID_UNITS: i64 = MHK_PORT_MAX_FLUID_MB * MHK_DROPLETS_PER_MB
 priv const MHK_PORT_MAX_CHEM_MB: i64 = 1_000i64
 priv const MHK_PORT_MAX_ENERGY_FE: i64 = 1_000_000i64
-priv const MHK_PORT_DOMAIN_SLOTS: u64 = 5u64
+priv const MHK_PORT_DOMAIN_SLOTS: u64 = marrow.PORT_DOMAIN_COUNT
 
-/// Returns Mekanism's open namespaced `PortBus` domain identifier for heat (`mekanism:heat`).
+/// Returns the canonical Marrow `PortBus` domain identifier for heat (`marrow.PORT_DOMAIN_HEAT`).
 pub fn mek_port_domain_heat() -> u64 {
-    marrow.port_domain_id("mekanism:heat")
+    marrow.PORT_DOMAIN_HEAT
 }
 
 priv fn mhk_port_domain_at(idx: u64) -> u64 {
-    if idx < marrow.PORT_DOMAIN_COUNT {
-        idx
-    } else {
-        mek_port_domain_heat()
-    }
+    idx
 }
 
 priv fn mhk_is_supported_port_domain(dom: u64) -> bool {
-    dom < marrow.PORT_DOMAIN_COUNT || dom == mek_port_domain_heat()
+    dom < marrow.PORT_DOMAIN_COUNT
 }
 priv const MHK_PORT_MAX_MB_RATE: i64 = 1_000_000_000i64
 priv const MHK_PORT_MAX_FLUID_UNIT_RATE: i64 = MHK_PORT_MAX_MB_RATE * MHK_DROPLETS_PER_MB
@@ -1076,6 +1072,18 @@ priv fn mhk_desired_endpoint(
         return (mhk_port_mode_to_access(pm), st.energy_cubes.cubes[pu].capacity)
     }
 
+    if (bk == .ResistiveHeater || bk == .FuelwoodHeater) && domain == marrow.PORT_DOMAIN_HEAT {
+        if pu >= st.heaters.len() {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let acc: u8 = if mhk_block_has_explicit_port_cfg(st.ports, du) {
+            if (kmask & MEK_PORT_MASK_HEAT) != 0u8 { mhk_port_mode_to_access(pm) & marrow.PORT_ACCESS_EXTRACT } else { marrow.PORT_ACCESS_NONE }
+        } else {
+            marrow.PORT_ACCESS_EXTRACT
+        }
+        return (acc, mhk_max_i64(0i64, MMH_HEATER_MAX_TEMP_MK - thermo.TEMP_AMBIENT_MK))
+    }
+
     if bk == .FuelwoodHeater && domain == marrow.PORT_DOMAIN_ITEM {
         if pu >= st.heaters.len() || st.heaters[pu].is_resistive {
             return (marrow.PORT_ACCESS_NONE, 0i64)
@@ -1176,7 +1184,7 @@ priv fn mhk_desired_endpoint(
             .MechanicalPipe => (marrow.PORT_DOMAIN_FLUID, tx_capacity(tk, tt)),
             .PressurizedTube => (marrow.PORT_DOMAIN_CHEMICAL, tx_capacity(tk, tt) / MHK_DROPLETS_PER_MB),
             .LogisticalTransporter => (marrow.PORT_DOMAIN_ITEM, tx_transporter_pull_stack(tt)),
-            .ThermodynamicConductor => return (marrow.PORT_ACCESS_NONE, 0i64),
+            .ThermodynamicConductor => (marrow.PORT_DOMAIN_HEAT, tx_capacity(tk, tt)),
         }
         if domain != want_dom {
             return (marrow.PORT_ACCESS_NONE, 0i64)
@@ -1335,6 +1343,8 @@ priv fn mhk_desired_endpoint(
             mhk_mb_to_units_sat(ENTANGLE_FLUID_CAP_MB)
         } else if domain == marrow.PORT_DOMAIN_ENERGY {
             ENTANGLE_ENERGY_CAP_FE
+        } else if domain == marrow.PORT_DOMAIN_HEAT {
+            thermo.TEMP_MAX_MK - thermo.TEMP_AMBIENT_MK
         } else {
             ENTANGLE_CHEM_CAP_MB
         }
@@ -1592,7 +1602,7 @@ priv fn mhk_tx_port_domain(kind: TxKind) -> Option<u64> {
         .MechanicalPipe => .Some(marrow.PORT_DOMAIN_FLUID),
         .PressurizedTube => .Some(marrow.PORT_DOMAIN_CHEMICAL),
         .LogisticalTransporter => .Some(marrow.PORT_DOMAIN_ITEM),
-        .ThermodynamicConductor => .None,
+        .ThermodynamicConductor => .Some(marrow.PORT_DOMAIN_HEAT),
     }
 }
 
@@ -3446,11 +3456,42 @@ priv fn mhk_insert_block_heat(
     simulate: bool,
     uncapped: bool,
 ) -> i64 {
-    if amount_j <= 0i64 || !mek_block_is_mb_port(bk) {
+    if amount_j <= 0i64 {
         return 0i64
+    }
+    if bk == .Transmitter {
+        if mhk_tx_kind_of(st.transmitters, payload) != .Some(.ThermodynamicConductor) {
+            return 0i64
+        }
+        let want_tx: i64 = if uncapped {
+            amount_j
+        } else {
+            mhk_min_i64(amount_j, tx_pull_rate(.ThermodynamicConductor, mhk_tx_tier_of(st.transmitters, payload)))
+        }
+        if want_tx <= 0i64 {
+            return 0i64
+        }
+        return TransmitterGrid.insert(mut st.transmitters, payload, tx_heat_key(), want_tx, simulate)
     }
     let want_j: i64 = if uncapped { amount_j } else { mhk_min_i64(amount_j, TX_CONDUCTOR_PULL_MK) }
     if want_j <= 0i64 {
+        return 0i64
+    }
+    if bk == .QuantumEntangloporter {
+        let .Some(freq) = mmh_entangle_bound_freq(st, payload) else {
+            return 0i64
+        }
+        if !simulate {
+            return mpbr_insert_heat(mut st, bk, payload, pos, want_j)
+        }
+        let cur_t: i64 = match EntangloporterNetwork.find(st.entangle_net, freq) {
+            .Some(ci) => thermo.clamp_temp_mk(st.entangle_net.channels[ci].heat_mk),
+            .None => thermo.TEMP_AMBIENT_MK,
+        }
+        let next_t: i64 = thermo.clamp_temp_mk(thermo.sat_add_i64(cur_t, want_j))
+        return mhk_min_i64(want_j, mhk_max_i64(0i64, thermo.sat_sub_i64(next_t, cur_t)))
+    }
+    if !mek_block_is_mb_port(bk) {
         return 0i64
     }
     if !simulate {
@@ -3514,12 +3555,16 @@ priv fn mhk_push_nb_heat(
     }
     let want: i64 = mhk_min_i64(avail, rate)
     let hdom: u64 = mek_port_domain_heat()
-    let rh: u64 = tx_heat_key().bits
-    let sim: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, hdom, rh, 0u32, want, true)
+    let (rh, mid): (u64, u32) = if nb.resource_hash != 0u64 && (nb.amount > 0i64 || (nb.flags & marrow.PORT_FLAG_FILTERED) != 0u32) {
+        (nb.resource_hash, nb.meta_id)
+    } else {
+        (marrow.channel_hash("marrow:heat"), 0u32)
+    }
+    let sim: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, hdom, rh, mid, want, true)
     if sim <= 0i64 {
         return false
     }
-    let acc: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, hdom, rh, 0u32, mhk_min_i64(sim, want), false)
+    let acc: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, hdom, rh, mid, mhk_min_i64(sim, want), false)
     if acc > 0i64 {
         mpbr_extract_heat(mut st, bk, payload, pos, acc)
         return true
