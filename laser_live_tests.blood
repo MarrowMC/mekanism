@@ -1,0 +1,423 @@
+namespace mekanism
+
+// Live SimHost integration tests for Laser, LaserAmplifier, and LaserTractorBeam
+// raycasting, block breaking, drop collection, entity damage, and redstone (#42).
+
+priv const LLT_STATE_STONE: u32 = 201u32
+priv const LLT_STATE_DIRT: u32 = 202u32
+priv const LLT_STATE_IRON_ORE: u32 = 203u32
+priv const LLT_STATE_BEDROCK: u32 = 204u32
+priv const LLT_STATE_WATER: u32 = 205u32
+priv const LLT_STATE_LASER_NORTH: u32 = 206u32
+priv const LLT_STATE_LASER_DOWN: u32 = 207u32
+
+priv fn llt_register_palette(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let no_box: [f32; 0] = []
+    let solid: u32 = marrow.BLOCK_KNOWN | marrow.BLOCK_SOLID_RENDER
+    marrow.sim_register_block_state(sim, LLT_STATE_STONE, "minecraft:stone", true, solid, 1.5f32, full_box)
+    marrow.sim_register_block_state(sim, LLT_STATE_DIRT, "minecraft:dirt", true, solid, 0.5f32, full_box)
+    marrow.sim_register_block_state(sim, LLT_STATE_IRON_ORE, "minecraft:iron_ore", true, solid, 3.0f32, full_box)
+    marrow.sim_register_block_state(sim, LLT_STATE_BEDROCK, "minecraft:bedrock", true, solid, -1.0f32, full_box)
+    marrow.sim_register_block_state(
+        sim,
+        LLT_STATE_WATER,
+        "minecraft:water[level=0]",
+        true,
+        marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER,
+        100.0f32,
+        no_box,
+    )
+    marrow.sim_register_block_state(sim, LLT_STATE_LASER_NORTH, "mekanism:laser[active=false,facing=north]", true, solid, 3.5f32, full_box)
+    marrow.sim_register_block_state(sim, LLT_STATE_LASER_DOWN, "mekanism:laser[active=false,facing=down]", true, solid, 3.5f32, full_box)
+
+    let d_stone: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: prim.id_hash_full("minecraft:cobblestone"), count: 1u32, meta_id: 0u32 }]
+    let d_dirt: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: prim.id_hash_full("minecraft:dirt"), count: 1u32, meta_id: 0u32 }]
+    let d_iron: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: prim.id_hash_full("minecraft:raw_iron"), count: 1u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, LLT_STATE_STONE, false, d_stone)
+    marrow.sim_set_roll_block_loot(sim, LLT_STATE_DIRT, false, d_dirt)
+    marrow.sim_set_roll_block_loot(sim, LLT_STATE_IRON_ORE, false, d_iron)
+}
+
+priv fn llt_load_chunks(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, r: i32) {
+    let cx: i32 = -r
+    while cx <= r {
+        let cz: i32 = -r
+        while cz <= r {
+            marrow.sim_set_chunk_loaded(sim, 0i32, cx, cz, true)
+            cz += 1i32
+        }
+        cx += 1i32
+    }
+}
+
+priv fn llt_dropped_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item_id: str) -> i64 {
+    let h: u64 = prim.id_hash_full(item_id)
+    std.sync.Shared.with_mutex<marrow.SimState, i64>(sim, |mut st: marrow.SimState| -> i64 {
+        let total: i64 = 0i64
+        let i: u64 = 0u64
+        while i < st.dropped_items.len() {
+            if st.dropped_items[i].stack.key.bits == h {
+                total += st.dropped_items[i].stack.amount
+            }
+            i += 1u64
+        }
+        total
+    })
+}
+
+test "laser_live_raycast_breaks_blocks_by_hardness_passes_fluid_and_stops_at_bedrock" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    llt_register_palette(sim)
+    llt_load_chunks(sim, 1i32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        // Water at x=1 (pass through), stone (hardness 1.5 -> 150 kJ, 2 ticks) at x=2,
+        // bedrock (unbreakable) at x=3, dirt behind bedrock at x=4 (must stay intact).
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 0i32, LLT_STATE_WATER)
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, LLT_STATE_STONE)
+        marrow.WorldWrite.set_block(0i32, 3i32, 64i32, 0i32, LLT_STATE_BEDROCK)
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 0i32, LLT_STATE_DIRT)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "laser", 0i32, 0i32, 64i32, 0i32)
+            live.state.lasers[0u64].facing = world_pool.FACE_EAST
+            live.state.lasers[0u64].energy = 400_000i64 // 10 ticks at 40k FE/t, 100 kJ/t
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Tick 1: 100 kJ < 150 kJ needed for stone.
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 1i32, 64i32, 0i32) == LLT_STATE_WATER
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == LLT_STATE_STONE
+        assert llt_dropped_count(sim, "minecraft:cobblestone") == 0i64
+
+        // Tick 2: 200 kJ >= 150 kJ -> stone breaks and drops cobblestone.
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == 0u32
+        assert llt_dropped_count(sim, "minecraft:cobblestone") == 1i64
+
+        // Ticks 3..=6: beam hits bedrock and stops without breaking bedrock or dirt behind it.
+        let t: u32 = 0u32
+        while t < 4u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 1i32, 64i32, 0i32) == LLT_STATE_WATER
+        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 0i32) == LLT_STATE_BEDROCK
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 0i32) == LLT_STATE_DIRT
+        assert llt_dropped_count(sim, "minecraft:dirt") == 0i64
+
+        on_shutdown()
+    }
+}
+
+test "laser_live_solid_block_occludes_receiver_until_broken_and_resets_dig_when_unpowered" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    llt_register_palette(sim)
+    llt_load_chunks(sim, 1i32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        // Stone at x=2 blocks the Laser at x=0 from charging LaserAmplifier at x=4.
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, LLT_STATE_STONE)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "laser", 0i32, 0i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "laser_amplifier", 0i32, 4i32, 64i32, 0i32)
+            live.state.lasers[0u64].energy = 40_000i64 // only 1 tick of power
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Tick 1: 100 kJ into stone (not broken), amp gets 0 J.
+        let _: u64 = on_server_tick()
+        // Tick 2: unpowered -> dig progress pruned!
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == LLT_STATE_STONE
+
+        // Re-power for 3 ticks: needs 2 fresh ticks to break stone, then tick 3 charges amp.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert !live.state.lasers[0u64].active
+            assert live.state.laser_amplifiers[0u64].amp.stored_j == 0i64
+            live.state.lasers[0u64].energy = 120_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == LLT_STATE_STONE
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == 0u32
+        let _: u64 = on_server_tick()
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.laser_amplifiers[0u64].amp.stored_j == 100_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}
+
+test "laser_tractor_beam_live_collects_drops_and_spills_overflow" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    llt_register_palette(sim)
+    llt_load_chunks(sim, 1i32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        // Laser (0,64,0) -> LaserTractorBeam (1,64,0) -> iron ore (3,64,0, 300 kJ) -> dirt (4,64,0, 50 kJ).
+        marrow.WorldWrite.set_block(0i32, 3i32, 64i32, 0i32, LLT_STATE_IRON_ORE)
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 0i32, LLT_STATE_DIRT)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "laser", 0i32, 0i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "laser_tractor_beam", 0i32, 1i32, 64i32, 0i32)
+            live.state.lasers[0u64].energy = 200_000i64 // 5 ticks
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // 3 ticks to break iron ore (300 kJ).
+        let _: u64 = on_server_tick()
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 0i32) == LLT_STATE_IRON_ORE
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 0i32) == 0u32
+        assert llt_dropped_count(sim, "minecraft:raw_iron") == 0i64
+
+        // Fill all 27 slots of the tractor beam with raw_iron so the next dirt drop spills in-world.
+        let k_raw_iron: resource.ResourceKey = mhk_port_to_res_key(prim.id_hash_full("minecraft:raw_iron"), 0u32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.laser_tractor_beams[0u64].active
+            assert resource.Inventory.count_of(live.state.laser_tractor_beams[0u64].inv, k_raw_iron, false) == 1i64
+            let s: u64 = 0u64
+            while s < 27u64 {
+                resource.Inventory.set(mut live.state.laser_tractor_beams[0u64].inv, s, resource.stack_new(k_raw_iron, 64i64))
+                s += 1u64
+            }
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Tick 4: breaks dirt (50 kJ <= 100 kJ); full inventory spills dirt into the world.
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 0i32) == 0u32
+        assert llt_dropped_count(sim, "minecraft:dirt") == 1i64
+
+        on_shutdown()
+    }
+}
+
+test "laser_live_damages_entities_in_beam_only_before_occlusion" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    llt_register_palette(sim)
+    llt_load_chunks(sim, 1i32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        // Bedrock at x=4 blocks beam from reaching entity at x=6.
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 0i32, LLT_STATE_BEDROCK)
+        let in_beam: ai.EntityId = marrow.WorldWrite.spawn_entity(
+            1u32, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 0.5f64 }, 0.3f32, 1.8f32, 20.0f32,
+        )
+        let behind_wall: ai.EntityId = marrow.WorldWrite.spawn_entity(
+            1u32, 0i32, marrow.Vec3d { x: 6.5f64, y: 64.0f64, z: 0.5f64 }, 0.3f32, 1.8f32, 20.0f32,
+        )
+        let off_axis: ai.EntityId = marrow.WorldWrite.spawn_entity(
+            1u32, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 3.5f64 }, 0.3f32, 1.8f32, 20.0f32,
+        )
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "laser", 0i32, 0i32, 64i32, 0i32)
+            live.state.lasers[0u64].energy = 80_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        let _: u64 = on_server_tick()
+        let .Some(i_hit) = marrow.WorldRead.entity_get(in_beam) else { assert false; return }
+        let .Some(i_wall) = marrow.WorldRead.entity_get(behind_wall) else { assert false; return }
+        let .Some(i_off) = marrow.WorldRead.entity_get(off_axis) else { assert false; return }
+        assert i_hit.health < 20.0f32 && i_hit.health == 16.0f32
+        assert i_wall.health == 20.0f32
+        assert i_off.health == 20.0f32
+
+        on_shutdown()
+    }
+}
+
+test "laser_amplifier_live_redstone_input_and_energy_output_and_break_cleanup" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    llt_register_palette(sim)
+    llt_load_chunks(sim, 1i32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        // Amp at (0,64,0) in RedstoneHigh mode aimed east at stone (2,64,0).
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, LLT_STATE_STONE)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "laser_amplifier", 0i32, 0i32, 64i32, 0i32)
+            live.state.laser_amplifiers[0u64].amp.mode = .RedstoneHigh
+            live.state.laser_amplifiers[0u64].amp.stored_j = 500_000i64
+            live.state.laser_amplifiers[0u64].amp.min_threshold_j = 100_000i64
+            // Second amp at (0,64,4) in Energy mode at 50% capacity (below min_threshold) emits redstone.
+            assert mek_on_block_place(mut live.state, "laser_amplifier", 0i32, 0i32, 64i32, 4i32)
+            live.state.laser_amplifiers[1u64].amp.mode = .Energy
+            live.state.laser_amplifiers[1u64].amp.stored_j = 2_500_000_000i64
+            live.state.laser_amplifiers[1u64].amp.min_threshold_j = 4_000_000_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Low redstone: amp 0 holds charge and stone remains. Amp 1 emits proportional signal 8.
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == LLT_STATE_STONE
+        assert marrow.WorldRead.redstone_get(0i32, 0i32, 64i32, 4i32) == 8u8
+
+        // Raise redstone on amp 0: fires 500 kJ pulse and breaks stone (150 kJ) in one tick.
+        marrow.WorldWrite.redstone_set(0i32, 0i32, 64i32, 0i32, 15u8)
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == 0u32
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.laser_amplifiers[0u64].redstone_high
+            assert live.state.laser_amplifiers[0u64].amp.stored_j == 0i64
+            assert live.state.laser_amplifiers[0u64].total_fired_j == 500_000i64
+            // Recharge amp 0, then drop redstone to confirm it stops firing (no self-latch).
+            live.state.laser_amplifiers[0u64].amp.stored_j = 200_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        marrow.WorldWrite.redstone_set(0i32, 0i32, 64i32, 0i32, 0u8)
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert !live.state.laser_amplifiers[0u64].redstone_high
+            assert live.state.laser_amplifiers[0u64].amp.stored_j == 200_000i64
+            // Switch amp 1 from Energy (emitting 8) to RedstoneHigh: must clear output and NOT self-fire.
+            live.state.laser_amplifiers[1u64].amp.min_threshold_j = 100_000i64
+            live.state.laser_amplifiers[1u64].amp.mode = .RedstoneHigh
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.redstone_get(0i32, 0i32, 64i32, 4i32) == 0u8
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert !live.state.laser_amplifiers[1u64].redstone_high
+            assert live.state.laser_amplifiers[1u64].amp.stored_j == 2_500_000_000i64
+            // Switch back to Energy, emit 8, then break via on_block_break and verify output clears.
+            live.state.laser_amplifiers[1u64].amp.min_threshold_j = 4_000_000_000i64
+            live.state.laser_amplifiers[1u64].amp.mode = .Energy
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.redstone_get(0i32, 0i32, 64i32, 4i32) == 8u8
+
+        let bev: marrow.EventContext = marrow.event_context_empty()
+        bev.hook_id = 1u16
+        bev.dim = 0i32
+        bev.x = 0i32
+        bev.y = 64i32
+        bev.z = 4i32
+        marrow.sim_set_event_context(sim, bev)
+        on_block_break()
+        assert marrow.WorldRead.redstone_get(0i32, 0i32, 64i32, 4i32) == 0u8
+
+        on_shutdown()
+    }
+}
+
+test "laser_live_syncs_facing_on_block_place" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    llt_register_palette(sim)
+    llt_load_chunks(sim, 0i32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, LLT_STATE_LASER_NORTH)
+        let ev1: marrow.EventContext = marrow.event_context_empty()
+        ev1.hook_id = 1u16
+        ev1.block_hash = content.id_hash(MEK_NS, "laser")
+        ev1.dim = 0i32
+        ev1.x = 0i32
+        ev1.y = 64i32
+        ev1.z = 0i32
+        marrow.sim_set_event_context(sim, ev1)
+        on_block_place()
+
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, LLT_STATE_LASER_DOWN)
+        let ev2: marrow.EventContext = marrow.event_context_empty()
+        ev2.hook_id = 1u16
+        ev2.block_hash = content.id_hash(MEK_NS, "laser")
+        ev2.dim = 0i32
+        ev2.x = 2i32
+        ev2.y = 64i32
+        ev2.z = 0i32
+        marrow.sim_set_event_context(sim, ev2)
+        on_block_place()
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(i1) = mek_find_laser_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            let .Some(i2) = mek_find_laser_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            assert live.state.lasers[i1].facing == world_pool.FACE_NORTH
+            assert live.state.lasers[i2].facing == world_pool.FACE_DOWN
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}
