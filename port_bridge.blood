@@ -952,6 +952,10 @@ priv fn mpbr_probe_heat(
         } else {
             (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64)
         }
+    } else if (bk == .ResistiveHeater || bk == .FuelwoodHeater) && payload.to_u64() < st.heaters.len() {
+        let t_mk: i64 = thermo.clamp_temp_mk(st.heaters[payload.to_u64()].temp_mk)
+        let avail: i64 = mpbr_max_i64(0i64, thermo.sat_sub_i64(t_mk, thermo.TEMP_AMBIENT_MK))
+        (true, t_mk, 1_000i64, avail, MPBR_DIRECT_HEAT_RATE)
     } else if bk == .QuantumEntangloporter {
         if mmh_entangle_bound_freq(st, payload) is .Some(freq) {
             let raw_t: i64 = match EntangloporterNetwork.find(st.entangle_net, freq) {
@@ -1023,6 +1027,15 @@ priv fn mpbr_insert_heat(
         if mpbr_tx_kind(st.transmitters, payload) == .Some(.ThermodynamicConductor) {
             TransmitterGrid.insert(mut st.transmitters, payload, tx_heat_key(), want_j, false)
         } else { 0i64 }
+    } else if (bk == .ResistiveHeater || bk == .FuelwoodHeater) && payload.to_u64() < st.heaters.len() {
+        let pu: u64 = payload.to_u64()
+        let cur_t: i64 = thermo.clamp_temp_mk(st.heaters[pu].temp_mk)
+        let next_t: i64 = mpbr_min_i64(MMH_HEATER_MAX_TEMP_MK, thermo.sat_add_i64(cur_t, want_j))
+        let moved: i64 = mpbr_min_i64(want_j, mpbr_max_i64(0i64, thermo.sat_sub_i64(next_t, cur_t)))
+        if moved > 0i64 {
+            st.heaters[pu].temp_mk = next_t
+        }
+        moved
     } else if bk == .QuantumEntangloporter {
         if mmh_entangle_bound_freq(st, payload) is .Some(freq) {
             let cur_t: i64 = match EntangloporterNetwork.find(st.entangle_net, freq) {
@@ -1115,6 +1128,10 @@ priv fn mpbr_extract_heat(
     }
     if bk == .Transmitter {
         let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, tx_heat_key(), moved_j, false)
+    } else if (bk == .ResistiveHeater || bk == .FuelwoodHeater) && payload.to_u64() < st.heaters.len() {
+        let pu: u64 = payload.to_u64()
+        let cur_t: i64 = thermo.clamp_temp_mk(st.heaters[pu].temp_mk)
+        st.heaters[pu].temp_mk = mpbr_max_i64(thermo.TEMP_AMBIENT_MK, thermo.sat_sub_i64(cur_t, moved_j))
     } else if bk == .QuantumEntangloporter {
         if mmh_entangle_bound_freq(st, payload) is .Some(freq) {
             if EntangloporterNetwork.find(st.entangle_net, freq) is .Some(ci) {

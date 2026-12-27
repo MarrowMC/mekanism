@@ -1058,6 +1058,18 @@ priv fn mhk_desired_endpoint(
         return (mhk_port_mode_to_access(pm), st.energy_cubes.cubes[pu].capacity)
     }
 
+    if bk == .FuelwoodHeater && domain == marrow.PORT_DOMAIN_ITEM {
+        if pu >= st.heaters.len() || st.heaters[pu].is_resistive {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let acc: u8 = if mhk_block_has_explicit_port_cfg(st.ports, du) {
+            if (kmask & MEK_PORT_MASK_ITEM) != 0u8 { mhk_port_mode_to_access(pm) & marrow.PORT_ACCESS_INSERT } else { marrow.PORT_ACCESS_NONE }
+        } else {
+            marrow.PORT_ACCESS_INSERT
+        }
+        return (acc, 64i64)
+    }
+
     if (bk == .ElectricPump || bk == .FluidicPlenisher) && domain == marrow.PORT_DOMAIN_FLUID {
         if pu >= st.pumps.len() {
             return (marrow.PORT_ACCESS_NONE, 0i64)
@@ -3012,6 +3024,13 @@ priv fn mhk_insert_block_item(
         }
         let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, mhk_qio_rate_of(st.qio_nodes, pu)) }
         return QioManager.insert(mut st.qio, fk, rk, want, simulate)
+    }
+    if bk == .FuelwoodHeater && pu < st.heaters.len() && !st.heaters[pu].is_resistive {
+        if mek_solid_fuel_burn_ticks(rk.bits) <= 0i32 {
+            return 0i64
+        }
+        let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ITEMS) }
+        return resource.Inventory.insert(mut st.heaters[pu].fuel_inv, rk, want, simulate)
     }
     if bk == .QuantumEntangloporter {
         let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ITEMS) }
@@ -9188,6 +9207,75 @@ priv fn mhk_step_lasers_live(mut live: MekLiveState) -> bool needs { marrow.Worl
     changed
 }
 
+
+priv fn mhk_prime_fuelwood_heaters_live(mut live: MekLiveState) -> bool needs { marrow.WorldRead } {
+    let hn: u64 = live.state.heaters.len()
+    if hn == 0u64 {
+        return false
+    }
+    let need_any: bool = false
+    let i: u64 = 0u64
+    while i < hn {
+        if !live.state.heaters[i].is_resistive
+            && live.state.heaters[i].fuel_ticks_rem <= 0i32
+            && !resource.stack_is_empty(resource.Inventory.get(live.state.heaters[i].fuel_inv, 0u64))
+        {
+            need_any = true
+            break
+        }
+        i += 1u64
+    }
+    if !need_any {
+        return false
+    }
+    let dims: Vec<i32> = Vec.filled<i32>(hn, 0i32)
+    let k_fw: u16 = mek_block_kind_to_u16(.FuelwoodHeater)
+    let wn: u64 = live.state.world_pool.dense_kind.len()
+    let wi: u64 = 0u64
+    while wi < wn {
+        if live.state.world_pool.dense_kind[wi] == k_fw && wi < live.state.world_payload.len() {
+            let pu: u64 = live.state.world_payload[wi].to_u64()
+            if pu < hn {
+                dims[pu] = live.state.world_pool.dense_pos[wi].dim
+            }
+        }
+        wi += 1u64
+    }
+    let changed: bool = false
+    i = 0u64
+    while i < hn {
+        if !live.state.heaters[i].is_resistive && live.state.heaters[i].fuel_ticks_rem <= 0i32 {
+            let sk: resource.ResourceStack = resource.Inventory.get(live.state.heaters[i].fuel_inv, 0u64)
+            if !resource.stack_is_empty(sk) {
+                let (rh, mid): (u64, u32) = mhk_item_key_to_port(mut live.state, sk.key)
+                if rh != 0u64 {
+                    if marrow.WorldRead.item_fuel_info(dims[i], rh, mid) is .Some(fi) {
+                        if fi.burn_ticks > 0i32 {
+                            let has_rem: bool = fi.remainder_hash != 0u64 && fi.remainder_meta_id != marrow.META_ID_INVALID
+                            if !has_rem || sk.amount == 1i64 {
+                                let _: resource.ResourceStack = resource.Inventory.extract_at(mut live.state.heaters[i].fuel_inv, 0u64, 1i64, false)
+                                if has_rem {
+                                    if mmh_is_raw_canonical_hash(fi.remainder_hash, fi.remainder_meta_id) {
+                                        mmh_record_canonical_item_hash(mut live.state.canonical_item_hashes, fi.remainder_hash)
+                                    }
+                                    let rem_k: resource.ResourceKey = mhk_port_to_res_key(fi.remainder_hash, fi.remainder_meta_id)
+                                    if resource.key_is_valid(rem_k) {
+                                        resource.Inventory.set(mut live.state.heaters[i].fuel_inv, 0u64, resource.stack_new(rem_k, 1i64))
+                                    }
+                                }
+                                live.state.heaters[i].fuel_ticks_rem = fi.burn_ticks
+                                live.state.heaters[i].fuel_ticks_max = fi.burn_ticks
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    changed
+}
 /// Advances all Mekanism server-side subsystems by one deterministic tick.
 pub fn MekLiveState.tick_server(mut live: MekLiveState) -> u64 {
     mek_on_server_tick(mut live.state)
@@ -15176,6 +15264,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
         }
     }
     let prev_spilled: u64 = live.state.transmitters.pending_spilled.len()
+    let heater_primed: bool = mhk_prime_fuelwood_heaters_live(mut live)
     mmh_on_server_tick_inner(mut live.state, false)
     let tick: u64 = live.state.tick
     mhk_sync_qio_adapter_redstone(mut live)
@@ -15216,6 +15305,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
         || laser_changed
         || tp_changed
         || pump_changed
+        || heater_primed
         || dropped > 0u32
         || spilled_changed
         || mcp_dropped > 0u32
