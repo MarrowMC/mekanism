@@ -288,6 +288,12 @@ priv fn mpbr_probe_fluid_out(
         } else {
             (0u64, 0i64)
         }
+    } else if bk == .ElectricPump && !alt && pu < st.pumps.len() {
+        if !st.pumps[pu].is_plenisher && st.pumps[pu].fluid_key != 0u64 && st.pumps[pu].fluid_mb > 0i64 {
+            (st.pumps[pu].fluid_key, mpbr_min_i64(st.pumps[pu].fluid_mb, MPBR_DIRECT_FLUID_MB))
+        } else {
+            (0u64, 0i64)
+        }
     } else if bk == .QuantumEntangloporter && !alt {
         let (fk, fv): (u64, i64) = mmh_entangle_probe_fluid(st, payload)
         (fk, mpbr_min_i64(fv, MMH_ENTANGLE_FLUID_RATE))
@@ -392,6 +398,16 @@ priv fn mpbr_insert_fluid_in(
             }
             mv
         } else { 0i64 }
+    } else if bk == .FluidicPlenisher && pu < st.pumps.len() {
+        if st.pumps[pu].is_plenisher && (st.pumps[pu].fluid_mb == 0i64 || st.pumps[pu].fluid_key == fk) {
+            let space: i64 = mpbr_max_i64(0i64, thermo.sat_sub_i64(st.pumps[pu].fluid_cap_mb, st.pumps[pu].fluid_mb))
+            let mv: i64 = mpbr_min_i64(avail_mb, space)
+            if mv > 0i64 {
+                st.pumps[pu].fluid_key = fk
+                st.pumps[pu].fluid_mb = st.pumps[pu].fluid_mb + mv
+            }
+            mv
+        } else { 0i64 }
     } else if bk == .QuantumEntangloporter {
         mmh_entangle_insert_fluid(mut st, payload, fk, mpbr_min_i64(avail_mb, MMH_ENTANGLE_FLUID_RATE), false)
     } else if mek_block_is_mb_port(bk) {
@@ -488,6 +504,10 @@ priv fn mpbr_extract_fluid_out(
         tk.amount_mb = tk.amount_mb - take
         if tk.amount_mb == 0i64 { tk.content_key = 0u64 }
         st.standalone_tanks[pu] = tk
+    } else if bk == .ElectricPump && pu < st.pumps.len() {
+        let take: i64 = mpbr_min_i64(moved_mb, st.pumps[pu].fluid_mb)
+        st.pumps[pu].fluid_mb = st.pumps[pu].fluid_mb - take
+        if st.pumps[pu].fluid_mb == 0i64 { st.pumps[pu].fluid_key = 0u64 }
     } else if bk == .QuantumEntangloporter {
         let _: (u64, i64) = mmh_entangle_extract_fluid(mut st, payload, moved_mb)
     } else if mek_block_is_mb_port(bk) {

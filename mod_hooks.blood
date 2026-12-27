@@ -96,6 +96,7 @@ priv const MMH_PUMP_CAP_FE: i64 = 40_000i64
 priv const MMH_PUMP_FLUID_CAP_MB: i64 = 10_000i64
 priv const MMH_PUMP_COST_FE: i64 = 100i64
 priv const MMH_PUMP_BUCKET_MB: i64 = 1_000i64
+priv const MMH_PUMP_HEAVY_WATER_MB: i64 = 10i64
 priv const MMH_PUMP_BASE_TICKS: i32 = 20i32
 priv const MMH_PERSONAL_SLOTS: u64 = 54u64
 priv const MMH_MINER_INV_SLOTS: u64 = 27u64
@@ -350,6 +351,16 @@ priv fn mmh_new_heater(is_resistive: bool) -> MekHeaterState {
         temp_mk: thermo.TEMP_AMBIENT_MK,
         last_heat_j: 0i64,
         active: false,
+    }
+}
+
+/// Applies clamped `u` to `p`, recalculating `energy_cap` and clamping stored `energy`.
+pub fn MekPumpState.set_upgrades(mut p: MekPumpState, u: UpgradeCounts) {
+    let cu: UpgradeCounts = UpgradeCounts.clamped(u)
+    p.upgrades = cu
+    p.energy_cap = upgrade_max_energy(MMH_PUMP_CAP_FE, cu)
+    if p.energy > p.energy_cap {
+        p.energy = p.energy_cap
     }
 }
 
@@ -2718,9 +2729,10 @@ priv fn mmh_apply_default_energy_sink_ports(mut st: MekModState, dense: u32, kin
     // Mechanical Pipes on Electric Pumps and Thermodynamic Conductors on Resistive
     // Heaters) keep rendering endpoint arms in `render_live.blood`.
     let mask: u8 = mrl_block_default_port_mask(kind) | MEK_PORT_MASK_ENERGY
+    let pm: world_pool.PortMode = if kind == .ElectricPump { .InputOutput } else { .Input }
     let f: u8 = 0u8
     while f < world_pool.FACE_COUNT {
-        let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, .Input)
+        let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, pm)
         f += 1u8
     }
 }
@@ -6658,18 +6670,21 @@ priv fn mmh_step_pumps(mut st: MekModState) {
         let delay: u32 = factory_ticks_for_speed(MMH_PUMP_BASE_TICKS, upg).to_u32()
         let cost: i64 = factory_energy_per_tick(MMH_PUMP_COST_FE, upg)
         if !st.pumps[i].is_plenisher {
+            let is_heavy: bool = upg.filter > 0u8 && st.pumps[i].source_fluid_key == fluid_key(FLUID_WATER).bits
+            let out_key: u64 = if is_heavy { fluid_key(FLUID_HEAVY_WATER).bits } else { st.pumps[i].source_fluid_key }
+            let out_mb: i64 = if is_heavy { MMH_PUMP_HEAVY_WATER_MB } else { MMH_PUMP_BUCKET_MB }
             let can_pump: bool = st.pumps[i].has_source_fluid
-                && st.pumps[i].source_fluid_key != 0u64
-                && (st.pumps[i].fluid_key == 0u64 || st.pumps[i].fluid_key == st.pumps[i].source_fluid_key)
-                && st.pumps[i].fluid_cap_mb - st.pumps[i].fluid_mb >= MMH_PUMP_BUCKET_MB
+                && out_key != 0u64
+                && (st.pumps[i].fluid_key == 0u64 || st.pumps[i].fluid_key == out_key)
+                && st.pumps[i].fluid_cap_mb - st.pumps[i].fluid_mb >= out_mb
                 && st.pumps[i].energy >= cost
             if can_pump {
                 st.pumps[i].tick_acc = st.pumps[i].tick_acc + 1u32
                 st.pumps[i].active = true
                 if st.pumps[i].tick_acc >= delay {
                     st.pumps[i].energy = st.pumps[i].energy - cost
-                    st.pumps[i].fluid_key = st.pumps[i].source_fluid_key
-                    st.pumps[i].fluid_mb = st.pumps[i].fluid_mb + MMH_PUMP_BUCKET_MB
+                    st.pumps[i].fluid_key = out_key
+                    st.pumps[i].fluid_mb = st.pumps[i].fluid_mb + out_mb
                     st.pumps[i].ops_done = st.pumps[i].ops_done + 1u64
                     st.pumps[i].tick_acc = 0u32
                 }
@@ -7112,7 +7127,9 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool) {
     mmh_step_advanced_solars(mut st)
     mmh_step_heaters(mut st)
     mmh_step_lasers(mut st)
-    mmh_step_pumps(mut st)
+    if step_miners {
+        mmh_step_pumps(mut st)
+    }
     mmh_step_aux_machines(mut st)
     mmh_step_utilities(mut st)
 

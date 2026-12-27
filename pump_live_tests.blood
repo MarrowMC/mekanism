@@ -1,0 +1,261 @@
+namespace mekanism
+
+// Live SimHost integration tests for ElectricPump and FluidicPlenisher (#35).
+
+priv const PLT_STATE_STONE: u32 = 201u32
+priv const PLT_STATE_WATER_SRC: u32 = 202u32
+priv const PLT_STATE_WATER_FLOW: u32 = 203u32
+priv const PLT_STATE_LAVA_SRC: u32 = 204u32
+
+priv fn plt_register_palette(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let no_box: [f32; 0] = []
+    marrow.sim_register_block_state(sim, PLT_STATE_STONE, "minecraft:stone", true, marrow.BLOCK_KNOWN | marrow.BLOCK_SOLID_RENDER, 1.5f32, full_box)
+    marrow.sim_register_block_state(sim, PLT_STATE_WATER_SRC, "minecraft:water[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE, 100.0f32, no_box)
+    marrow.sim_register_block_state(sim, PLT_STATE_WATER_FLOW, "minecraft:water[level=2]", false, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER, 100.0f32, no_box)
+    marrow.sim_register_block_state(sim, PLT_STATE_LAVA_SRC, "minecraft:lava[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_FLUID_SOURCE, 100.0f32, no_box)
+    marrow.sim_set_fluid_block(sim, prim.id_hash_full("minecraft:water"), PLT_STATE_WATER_SRC, prim.id_hash_full("minecraft:water_bucket"))
+    marrow.sim_set_fluid_block(sim, prim.id_hash_full("minecraft:lava"), PLT_STATE_LAVA_SRC, prim.id_hash_full("minecraft:lava_bucket"))
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+}
+
+test "pump_live_water_single_infinite_heavy_water_and_full_tank" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    plt_register_palette(sim)
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        // 1. Single water source at (2, 63, 2) -> drained to air.
+        marrow.WorldWrite.set_block(0i32, 2i32, 63i32, 2i32, PLT_STATE_WATER_SRC)
+        // 2. Infinite 1x3 water source centered at (6, 63, 2) -> preserved.
+        marrow.WorldWrite.set_block(0i32, 5i32, 63i32, 2i32, PLT_STATE_WATER_SRC)
+        marrow.WorldWrite.set_block(0i32, 6i32, 63i32, 2i32, PLT_STATE_WATER_SRC)
+        marrow.WorldWrite.set_block(0i32, 7i32, 63i32, 2i32, PLT_STATE_WATER_SRC)
+        // 3. Single water source at (10, 63, 2) with Filter Upgrade -> heavy water, source preserved.
+        marrow.WorldWrite.set_block(0i32, 10i32, 63i32, 2i32, PLT_STATE_WATER_SRC)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "electric_pump", 0i32, 2i32, 64i32, 2i32)
+            assert mek_on_block_place(mut live.state, "electric_pump", 0i32, 6i32, 64i32, 2i32)
+            assert mek_on_block_place(mut live.state, "electric_pump", 0i32, 10i32, 64i32, 2i32)
+            live.state.pumps[0u64].energy = 10_000i64
+            live.state.pumps[1u64].energy = 10_000i64
+            live.state.pumps[2u64].energy = 10_000i64
+
+            // Apply Filter + Speed + Energy upgrades through mgs_write_upgrades(.Pump, ...).
+            let u: UpgradeCounts = UpgradeCounts.none()
+            u.filter = 1u8
+            u.speed = 8u8
+            u.energy = 8u8
+            assert mgs_has_upgrade_target(live.state, .Pump, 2u64)
+            mgs_write_upgrades(mut live.state, .Pump, 2u64, u)
+            assert mgs_read_upgrades(live.state, .Pump, 2u64).filter == 1u8
+            assert live.state.pumps[2u64].energy_cap > MMH_PUMP_CAP_FE
+            mhk_test_put_live(h_box, move live)
+        }
+
+        let t: u32 = 0u32
+        while t < 20u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+
+        assert marrow.WorldRead.get_block(0i32, 2i32, 63i32, 2i32) == 0u32
+        assert marrow.WorldRead.get_block(0i32, 6i32, 63i32, 2i32) == PLT_STATE_WATER_SRC
+        assert marrow.WorldRead.get_block(0i32, 10i32, 63i32, 2i32) == PLT_STATE_WATER_SRC
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.pumps[0u64].fluid_key == fluid_key(FLUID_WATER).bits
+            assert live.state.pumps[0u64].fluid_mb == 1_000i64
+            assert live.state.pumps[0u64].energy == 10_000i64 - MMH_PUMP_COST_FE
+            assert live.state.pumps[1u64].fluid_mb == 1_000i64
+            assert live.state.pumps[2u64].fluid_key == fluid_key(FLUID_HEAVY_WATER).bits
+            assert live.state.pumps[2u64].fluid_mb >= MMH_PUMP_HEAVY_WATER_MB
+            assert live.state.pumps[2u64].ops_done >= 1u64
+
+            // Fill pump 1 to capacity -> must not void or drain FE on subsequent ticks.
+            live.state.pumps[1u64].fluid_mb = MMH_PUMP_FLUID_CAP_MB
+            let e_snap: i64 = live.state.pumps[1u64].energy
+            live.state.pumps[1u64].energy = e_snap
+            mhk_test_put_live(h_box, move live)
+        }
+
+        let e_before: i64 = 10_000i64 - MMH_PUMP_COST_FE
+        t = 0u32
+        while t < 25u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.pumps[1u64].fluid_mb == MMH_PUMP_FLUID_CAP_MB
+            assert live.state.pumps[1u64].energy == e_before
+            assert !live.state.pumps[1u64].active
+            mhk_test_put_live(h_box, move live)
+        }
+        on_shutdown()
+    }
+}
+
+test "pump_live_lava_pool_bfs_pipe_and_portbus_export" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    plt_register_palette(sim)
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        // Connected 2-block lava pool under (4, 64, 4): (4, 63, 4) and (5, 63, 4).
+        marrow.WorldWrite.set_block(0i32, 4i32, 63i32, 4i32, PLT_STATE_LAVA_SRC)
+        marrow.WorldWrite.set_block(0i32, 5i32, 63i32, 4i32, PLT_STATE_LAVA_SRC)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            // EnergyCube (4,64,2) -> UniversalCable (4,64,3) -> ElectricPump (4,64,4) -> MechanicalPipe (4,65,4).
+            assert mek_on_block_place(mut live.state, "creative_energy_cube", 0i32, 4i32, 64i32, 2i32)
+            assert mek_on_block_place(mut live.state, "basic_universal_cable", 0i32, 4i32, 64i32, 3i32)
+            assert mek_on_block_place(mut live.state, "electric_pump", 0i32, 4i32, 64i32, 4i32)
+            assert mek_on_block_place(mut live.state, "basic_mechanical_pipe", 0i32, 4i32, 65i32, 4i32)
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Wait for cable power + first pump cycle (20 ticks).
+        let t: u32 = 0u32
+        while t < 25u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+
+        // Farthest lava source (5, 63, 4) drains first; (4, 63, 4) remains until next cycle.
+        assert marrow.WorldRead.get_block(0i32, 5i32, 63i32, 4i32) == 0u32
+        assert marrow.WorldRead.get_block(0i32, 4i32, 63i32, 4i32) == PLT_STATE_LAVA_SRC
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.pumps[0u64].energy > 0i64
+            let .Some(pipe_n) = TransmitterGrid.node_at(live.state.transmitters, 0i32, graph.pack_pos(4i32, 65i32, 4i32)) else {
+                mhk_test_put_live(h_box, move live)
+                assert false
+                return
+            }
+            let pipe_drop: i64 = match TransmitterGrid.cluster_of(live.state.transmitters, pipe_n) {
+                .Some(cb) => cb.stored,
+                .None => 0i64,
+            }
+            assert pipe_drop > 0i64
+            assert live.state.pumps[0u64].fluid_mb + pipe_drop / 81i64 == 1_000i64
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Also register an external PortBus fluid sink east of the pump at (5, 64, 4) and drain second lava block.
+        let ext_key: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 5i32, 64i32, 4i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+        assert marrow.sim_port_register_full(sim, ext_key, 9u16, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 810_000i64, 0u32)
+        t = 0u32
+        while t < 25u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 4i32, 63i32, 4i32) == 0u32
+        let ext_pv: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 4i32, 64i32, 4i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID)
+        assert ext_pv.amount > 0i64
+        on_shutdown()
+    }
+}
+
+test "plenisher_live_fills_pit_from_portbus_and_never_voids" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    plt_register_palette(sim)
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        // Build a sealed 1x2x1 vertical pit below (4, 64, 4): air at y=63 and y=62, stone walls & floor at y=61.
+        marrow.WorldWrite.set_block(0i32, 4i32, 61i32, 4i32, PLT_STATE_STONE)
+        let py: i32 = 62i32
+        while py <= 63i32 {
+            marrow.WorldWrite.set_block(0i32, 3i32, py, 4i32, PLT_STATE_STONE)
+            marrow.WorldWrite.set_block(0i32, 5i32, py, 4i32, PLT_STATE_STONE)
+            marrow.WorldWrite.set_block(0i32, 4i32, py, 3i32, PLT_STATE_STONE)
+            marrow.WorldWrite.set_block(0i32, 4i32, py, 5i32, PLT_STATE_STONE)
+            py += 1i32
+        }
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "fluidic_plenisher", 0i32, 4i32, 64i32, 4i32)
+            let u: UpgradeCounts = UpgradeCounts.none()
+            u.speed = 8u8
+            u.energy = 8u8
+            MekPumpState.set_upgrades(mut live.state.pumps[0u64], u)
+            live.state.pumps[0u64].energy = 10_000i64
+            let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // External mod pushes 3,000 mB (243,000 droplets) of water into the plenisher's UP fluid port.
+        let water_bits: u64 = fluid_key(FLUID_WATER).bits
+        marrow.sim_set_active_mod_slot(sim, 9u16)
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 4i32, mesh.FACE_UP, marrow.PORT_DOMAIN_FLUID, water_bits, 0u32, 243_000i64, false) == 243_000i64
+        marrow.sim_set_active_mod_slot(sim, 8u16)
+
+        // Tick 1 drains the PortBus inbox; subsequent ticks fill y=62 first, then y=63, then stop with 1,000 mB left.
+        let t: u32 = 0u32
+        while t < 3u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 4i32, 62i32, 4i32) == PLT_STATE_WATER_SRC
+
+        t = 0u32
+        while t < 15u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 4i32, 62i32, 4i32) == PLT_STATE_WATER_SRC
+        assert marrow.WorldRead.get_block(0i32, 4i32, 63i32, 4i32) == PLT_STATE_WATER_SRC
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.pumps[0u64].fluid_mb == 1_000i64
+            assert live.state.pumps[0u64].ops_done == 2u64
+            assert !live.state.pumps[0u64].active
+
+            // Unresolvable fluid (FLUID_STEAM has no registered block state in SimHost): never decrement fluid or FE!
+            assert mek_on_block_place(mut live.state, "fluidic_plenisher", 0i32, 10i32, 64i32, 4i32)
+            live.state.pumps[1u64].fluid_key = fluid_key(FLUID_STEAM).bits
+            live.state.pumps[1u64].fluid_mb = 2_000i64
+            live.state.pumps[1u64].energy = 5_000i64
+            mhk_test_put_live(h_box, move live)
+        }
+
+        t = 0u32
+        while t < 25u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, 10i32, 63i32, 4i32) == 0u32
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.pumps[1u64].fluid_mb == 2_000i64
+            assert live.state.pumps[1u64].energy == 5_000i64
+            assert live.state.pumps[1u64].ops_done == 0u64
+            mhk_test_put_live(h_box, move live)
+        }
+        on_shutdown()
+    }
+}

@@ -570,6 +570,7 @@ priv enum MgsTargetKind {
     EnergyCube,
     Miner,
     Assemblicator,
+    Pump,
     Entangloporter,
     Sorter,
 }
@@ -2276,6 +2277,7 @@ priv fn mgs_read_upgrades(st: MekModState, target: MgsTargetKind, idx: u64) -> U
         .Machine => if idx < st.machines.upgrades.len() { st.machines.upgrades[idx] } else { UpgradeCounts.none() },
         .Miner => if idx < st.miners.len() { st.miners[idx].upgrades } else { UpgradeCounts.none() },
         .Assemblicator => if idx < st.assemblicators.len() { st.assemblicators[idx].upgrades } else { UpgradeCounts.none() },
+        .Pump => if idx < st.pumps.len() { st.pumps[idx].upgrades } else { UpgradeCounts.none() },
         _ => UpgradeCounts.none(),
     }
 }
@@ -2288,6 +2290,7 @@ priv fn mgs_has_upgrade_target(st: MekModState, target: MgsTargetKind, idx: u64)
         .Machine => idx < st.machines.upgrades.len(),
         .Miner => idx < st.miners.len(),
         .Assemblicator => idx < st.assemblicators.len(),
+        .Pump => idx < st.pumps.len(),
         _ => false,
     }
 }
@@ -2310,6 +2313,11 @@ priv fn mgs_write_upgrades(mut st: MekModState, target: MgsTargetKind, idx: u64,
         .Assemblicator => {
             if idx < st.assemblicators.len() {
                 FormulaicAssemblicator.set_upgrades(mut st.assemblicators[idx], u)
+            }
+        },
+        .Pump => {
+            if idx < st.pumps.len() {
+                MekPumpState.set_upgrades(mut st.pumps[idx], u)
             }
         },
         _ => {},
