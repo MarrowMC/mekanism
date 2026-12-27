@@ -2970,6 +2970,9 @@ priv fn msn_encode_companion_pools(
             save.SaveWriter.put_i64(mut w, 7u16, st.heaters[i].temp_mk)
             save.SaveWriter.put_i64(mut w, 8u16, st.heaters[i].last_heat_j)
             save.SaveWriter.put_bool(mut w, 9u16, st.heaters[i].active)
+            if st.heaters[i].fuel_ticks_max > 0i32 {
+                save.SaveWriter.put_i64(mut w, 10u16, st.heaters[i].fuel_ticks_max.to_i64())
+            }
             save.SaveWriter.end_nested(mut w)
             i += 1u64
         }
@@ -4514,6 +4517,7 @@ priv fn msn_decode_heaters(
             let has_usage: bool = false
             let usage_in: i64 = 0i64
             let fuel_rem: i64 = 0i64
+            let fuel_max_in: i64 = 0i64
             let has_inv: bool = false
             let inv_val: resource.Inventory = resource.Inventory.new(0u64, 64i64)
             let has_temp: bool = false
@@ -4522,7 +4526,7 @@ priv fn msn_decode_heaters(
             let active: bool = false
             loop {
                 let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
-                if !msn_mark_field_tag(rf.tag, 9u16, mut seen_f) { return .Err("duplicate field tag") }
+                if !msn_mark_field_tag(rf.tag, 10u16, mut seen_f) { return .Err("duplicate field tag") }
                 if rf.tag == 1u16 {
                     let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad heater kind") }
                     is_res = v
@@ -4555,6 +4559,9 @@ priv fn msn_decode_heaters(
                 } else if rf.tag == 9u16 {
                     let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad heater active") }
                     active = v
+                } else if rf.tag == 10u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad heater fuel max") }
+                    fuel_max_in = v
                 } else {
                     save.SaveReader.skip_field(mut ir, rf)
                 }
@@ -4574,12 +4581,23 @@ priv fn msn_decode_heaters(
             } else {
                 msn_clamp_i64_to_i32(fuel_rem, 0i32, 2_147_483_647i32)
             }
+            let f_max: i32 = if is_res || f_rem <= 0i32 {
+                0i32
+            } else if fuel_max_in > 0i64 {
+                let cm: i32 = msn_clamp_i64_to_i32(fuel_max_in, 0i32, 2_147_483_647i32)
+                if cm < f_rem { f_rem } else { cm }
+            } else if f_rem > MMH_HEATER_FUEL_TICKS {
+                f_rem
+            } else {
+                MMH_HEATER_FUEL_TICKS
+            }
             out.push(MekHeaterState {
                 is_resistive: is_res,
                 energy: msn_clamp_i64(en, 0i64, cap),
                 energy_cap: cap,
                 usage_fe_per_tick: usage,
                 fuel_ticks_rem: f_rem,
+                fuel_ticks_max: f_max,
                 fuel_inv: if has_inv { move inv_val } else { resource.Inventory.new(1u64, 64i64) },
                 temp_mk: msn_clamp_i64(if has_temp { temp_in } else { thermo.TEMP_AMBIENT_MK }, thermo.TEMP_ZERO_MK, MMH_HEATER_MAX_TEMP_MK),
                 last_heat_j: msn_clamp_i64(last_heat, 0i64, resource.I64_MAX),

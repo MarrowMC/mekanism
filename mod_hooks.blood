@@ -203,6 +203,8 @@ pub struct MekHeaterState {
     pub usage_fe_per_tick: i64,
     /// Remaining burn ticks for `FuelwoodHeater`.
     pub fuel_ticks_rem: i32,
+    /// Total burn duration in ticks of the currently burning `FuelwoodHeater` fuel item (`0` when idle).
+    pub fuel_ticks_max: i32,
     /// Single-slot solid fuel buffer for `FuelwoodHeater`.
     pub fuel_inv: resource.Inventory,
     /// Current internal temperature in milli-Kelvin (ambient `thermo.TEMP_AMBIENT_MK`).
@@ -347,6 +349,7 @@ priv fn mmh_new_heater(is_resistive: bool) -> MekHeaterState {
         energy_cap: if is_resistive { MMH_HEATER_CAP_FE } else { 0i64 },
         usage_fe_per_tick: if is_resistive { MMH_HEATER_DEFAULT_USAGE_FE } else { 0i64 },
         fuel_ticks_rem: 0i32,
+        fuel_ticks_max: 0i32,
         fuel_inv: resource.Inventory.new(1u64, 64i64),
         temp_mk: thermo.TEMP_AMBIENT_MK,
         last_heat_j: 0i64,
@@ -2729,7 +2732,7 @@ priv fn mmh_apply_default_energy_sink_ports(mut st: MekModState, dense: u32, kin
     // Mechanical Pipes on Electric Pumps and Thermodynamic Conductors on Resistive
     // Heaters) keep rendering endpoint arms in `render_live.blood`.
     let mask: u8 = mrl_block_default_port_mask(kind) | MEK_PORT_MASK_ENERGY
-    let pm: world_pool.PortMode = if kind == .ElectricPump { .InputOutput } else { .Input }
+    let pm: world_pool.PortMode = if kind == .ElectricPump || kind == .ResistiveHeater { .InputOutput } else { .Input }
     let f: u8 = 0u8
     while f < world_pool.FACE_COUNT {
         let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, pm)
@@ -2742,6 +2745,15 @@ priv fn mmh_apply_default_energy_source_ports(mut st: MekModState, dense: u32, k
     let f: u8 = 0u8
     while f < world_pool.FACE_COUNT {
         let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, .Output)
+        f += 1u8
+    }
+}
+
+priv fn mmh_apply_default_fuelwood_heater_ports(mut st: MekModState, dense: u32) {
+    let mask: u8 = mrl_block_default_port_mask(.FuelwoodHeater) | MEK_PORT_MASK_ITEM | MEK_PORT_MASK_HEAT
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, .InputOutput)
         f += 1u8
     }
 }
@@ -2863,6 +2875,8 @@ priv fn mmh_backfill_standalone_ports(mut st: MekModState, dense: u32, bk: MekBl
             mmh_apply_default_energy_sink_ports(mut st, dense, bk)
         } else if mmh_standalone_energy_source_cap(st, bk, payload) > 0i64 {
             mmh_apply_default_energy_source_ports(mut st, dense, bk)
+        } else if bk == .FuelwoodHeater {
+            mmh_apply_default_fuelwood_heater_ports(mut st, dense)
         }
     }
 }
@@ -4220,6 +4234,8 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                 mmh_apply_default_energy_sink_ports(mut st, dense, kind)
             } else if mmh_standalone_energy_source_cap(st, kind, payload) > 0i64 {
                 mmh_apply_default_energy_source_ports(mut st, dense, kind)
+            } else if kind == .FuelwoodHeater {
+                mmh_apply_default_fuelwood_heater_ports(mut st, dense)
             }
             if kind == .TeleporterFrame || kind == .Teleporter {
                 mmh_refresh_nearby_teleporter_frames(mut st, dim, x, y, z)
@@ -6172,6 +6188,12 @@ priv fn mmh_insert_block_item_into(
     if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
         return resource.Inventory.insert(mut st.assemblicators[pu].inputs, rk, amount, false)
     }
+    if bk == .FuelwoodHeater && pu < st.heaters.len() && !st.heaters[pu].is_resistive {
+        if mek_solid_fuel_burn_ticks(key_bits) <= 0i32 {
+            return 0i64
+        }
+        return resource.Inventory.insert(mut st.heaters[pu].fuel_inv, rk, amount, false)
+    }
     if bk == .Transmitter && pu < st.transmitters.node_kind.len() {
         if st.transmitters.node_kind[pu] == tx_kind_to_u8(.LogisticalTransporter) {
             if st.transit.capacity == 0u32 {
@@ -6456,36 +6478,7 @@ priv fn mmh_step_entangloporters(mut st: MekModState) {
                                         }
                                     }
 
-                                    // Standalone heaters not routed by `port_bridge.blood` (exact conserved delta).
-                                    if (nbk == .ResistiveHeater || nbk == .FuelwoodHeater) && npu < st.heaters.len() {
-                                        let nb_heat_ok: bool = !nb_explicit || (nb_pm != .Disabled && (nb_km & MEK_PORT_MASK_HEAT) != 0u8)
-                                        let hmode: u8 = st.entangle_nodes[ei].face_modes[ENTANGLE_DOMAIN_HEAT.to_u64()][fu]
-                                        let h_in: bool = mmh_entangle_mode_can_in(ENTANGLE_DOMAIN_HEAT, hmode)
-                                        let h_out: bool = mmh_entangle_mode_can_out(hmode)
-                                        if nb_heat_ok && (h_in || h_out) {
-                                            let ht: i64 = thermo.clamp_temp_mk(st.heaters[npu].temp_mk)
-                                            let ct: i64 = match EntangloporterNetwork.find(st.entangle_net, freq) {
-                                                .Some(ci) => thermo.clamp_temp_mk(st.entangle_net.channels[ci].heat_mk),
-                                                .None => thermo.TEMP_AMBIENT_MK,
-                                            }
-                                            if ht > ct && h_in {
-                                                let delta: i64 = (ht - ct) / 2i64
-                                                if delta > 0i64 {
-                                                    let ch_idx: u64 = EntangloporterNetwork.get_or_create(mut st.entangle_net, freq)
-                                                    st.heaters[npu].temp_mk = ht - delta
-                                                    st.entangle_net.channels[ch_idx].heat_mk = ct + delta
-                                                }
-                                            } else if ct > ht && h_out {
-                                                let delta: i64 = (ct - ht) / 2i64
-                                                if delta > 0i64 {
-                                                    if EntangloporterNetwork.find(st.entangle_net, freq) is .Some(ch_idx) {
-                                                        st.heaters[npu].temp_mk = ht + delta
-                                                        st.entangle_net.channels[ch_idx].heat_mk = ct - delta
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    // Standalone heaters are routed by `port_bridge.blood` (mpbr_step_heat).
                                 }
                             }
                         }
@@ -6521,6 +6514,132 @@ priv fn mmh_step_advanced_solars(mut st: MekModState) {
     }
 }
 
+/// Returns the furnace burn duration in ticks for known vanilla and Mekanism solid fuels,
+/// or `0` when `key_bits` is not a recognized solid fuel.
+pub fn mek_solid_fuel_burn_ticks(key_bits: u64) -> i32 {
+    if key_bits == 0u64 {
+        return 0i32
+    }
+    if fac_heat_gen_solid_fuel(key_bits) is .Some((ticks, _)) {
+        return ticks
+    }
+    if fac_key_matches_exact(recipe_mc_key("lava_bucket"), key_bits, false) {
+        return 20_000i32
+    }
+    if fac_key_matches_exact(recipe_mc_key("dried_kelp_block"), key_bits, false) {
+        return 4_000i32
+    }
+    if fac_key_matches_exact(recipe_mek_key("block_bio_fuel"), key_bits, false) {
+        return 2_000i32
+    }
+    if fac_key_matches_exact(recipe_mek_key("bio_fuel"), key_bits, false) {
+        return 200i32
+    }
+    if fac_key_matches_exact(recipe_mek_key("sawdust"), key_bits, false) {
+        return 100i32
+    }
+    let wood_300: [str; 29] = [
+        "oak_planks", "spruce_planks", "birch_planks", "jungle_planks",
+        "acacia_planks", "dark_oak_planks", "mangrove_planks", "cherry_planks",
+        "pale_oak_planks", "bamboo_planks",
+        "oak_log", "spruce_log", "birch_log", "jungle_log",
+        "acacia_log", "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log",
+        "oak_wood", "spruce_wood", "birch_wood", "jungle_wood",
+        "acacia_wood", "dark_oak_wood", "mangrove_wood", "cherry_wood",
+        "crafting_table", "chest",
+    ]
+    let i: u64 = 0u64
+    while i < 29u64 {
+        if fac_key_matches_exact(recipe_mc_key(wood_300[i]), key_bits, false) {
+            return 300i32
+        }
+        i += 1u64
+    }
+    let wood_300_b: [str; 10] = [
+        "barrel", "bookshelf", "lectern", "composter", "ladder",
+        "bow", "crossbow", "fishing_rod", "bamboo_block", "trapped_chest",
+    ]
+    i = 0u64
+    while i < 10u64 {
+        if fac_key_matches_exact(recipe_mc_key(wood_300_b[i]), key_bits, false) {
+            return 300i32
+        }
+        i += 1u64
+    }
+    let tools_200: [str; 5] = [
+        "wooden_pickaxe", "wooden_axe", "wooden_shovel", "wooden_sword", "wooden_hoe",
+    ]
+    i = 0u64
+    while i < 5u64 {
+        if fac_key_matches_exact(recipe_mc_key(tools_200[i]), key_bits, false) {
+            return 200i32
+        }
+        i += 1u64
+    }
+    let slabs_150: [str; 9] = [
+        "oak_slab", "spruce_slab", "birch_slab", "jungle_slab",
+        "acacia_slab", "dark_oak_slab", "mangrove_slab", "cherry_slab", "bamboo_slab",
+    ]
+    i = 0u64
+    while i < 9u64 {
+        if fac_key_matches_exact(recipe_mc_key(slabs_150[i]), key_bits, false) {
+            return 150i32
+        }
+        i += 1u64
+    }
+    let small_100: [str; 10] = [
+        "stick", "bowl", "oak_sapling", "spruce_sapling", "birch_sapling",
+        "jungle_sapling", "acacia_sapling", "dark_oak_sapling", "cherry_sapling", "white_wool",
+    ]
+    i = 0u64
+    while i < 10u64 {
+        if fac_key_matches_exact(recipe_mc_key(small_100[i]), key_bits, false) {
+            return 100i32
+        }
+        i += 1u64
+    }
+    if fac_key_matches_exact(recipe_mc_key("bamboo"), key_bits, false)
+        || fac_key_matches_exact(recipe_mc_key("scaffolding"), key_bits, false)
+    {
+        return 50i32
+    }
+    0i32
+}
+
+priv fn mmh_step_conductor_heat(mut st: MekModState) {
+    let nn: u64 = st.transmitters.node_kind.len()
+    if nn == 0u64 {
+        return
+    }
+    let cond_u8: u8 = tx_kind_to_u8(.ThermodynamicConductor)
+    let has_hot: bool = false
+    let i: u64 = 0u64
+    while i < nn {
+        if st.transmitters.node_kind[i] == cond_u8 && graph.GridManager.is_node_alive(st.transmitters.gm, i.to_u32()) {
+            has_hot = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_hot {
+        return
+    }
+    let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    let seen: Set<u32> = Set.new<u32>()
+    i = 0u64
+    while i < nn {
+        let node: u32 = i.to_u32()
+        if st.transmitters.node_kind[i] == cond_u8 && graph.GridManager.is_node_alive(st.transmitters.gm, node) {
+            let cid: u32 = TransmitterGrid.cluster_id_of(st.transmitters, node)
+            if cid != graph.COMP_NONE && !seen.contains(cid) {
+                let _: bool = seen.insert(cid)
+                // ClusterBuffer.stored holds excess heat above ambient (0 == TEMP_AMBIENT_MK).
+                let _: i64 = tx_conductor_step_heat(mut st.transmitters, node, 0i64)
+            }
+        }
+        i += 1u64
+    }
+}
 priv fn mmh_step_heaters(mut st: MekModState) {
     let n: u64 = st.heaters.len()
     if n == 0u64 {
@@ -6542,13 +6661,23 @@ priv fn mmh_step_heaters(mut st: MekModState) {
             if st.heaters[i].fuel_ticks_rem <= 0i32 {
                 let sk: resource.ResourceStack = resource.Inventory.get(st.heaters[i].fuel_inv, 0u64)
                 if !resource.stack_is_empty(sk) {
-                    let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.heaters[i].fuel_inv, 0u64, 1i64, false)
-                    st.heaters[i].fuel_ticks_rem = MMH_HEATER_FUEL_TICKS
+                    let bt: i32 = mek_solid_fuel_burn_ticks(sk.key.bits)
+                    let is_lava_bucket: bool = fac_key_matches_exact(recipe_mc_key("lava_bucket"), sk.key.bits, false)
+                    if bt > 0i32 && (!is_lava_bucket || sk.amount == 1i64) {
+                        let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.heaters[i].fuel_inv, 0u64, 1i64, false)
+                        if is_lava_bucket {
+                            resource.Inventory.set(mut st.heaters[i].fuel_inv, 0u64, resource.stack_new(recipe_item_key(MC_NS, "bucket"), 1i64))
+                        }
+                        st.heaters[i].fuel_ticks_rem = bt
+                        st.heaters[i].fuel_ticks_max = bt
+                    }
                 }
             }
             if st.heaters[i].fuel_ticks_rem > 0i32 {
                 st.heaters[i].fuel_ticks_rem = st.heaters[i].fuel_ticks_rem - 1i32
                 heat_j = MMH_HEATER_FUEL_HEAT_J
+            } else {
+                st.heaters[i].fuel_ticks_max = 0i32
             }
         }
         st.heaters[i].last_heat_j = heat_j
@@ -7154,6 +7283,7 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool) {
     mmh_step_entangloporters(mut st)
     mmh_step_advanced_solars(mut st)
     mmh_step_heaters(mut st)
+    mmh_step_conductor_heat(mut st)
     if step_miners {
         mmh_step_lasers(mut st)
         mmh_step_pumps(mut st)

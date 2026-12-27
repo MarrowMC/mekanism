@@ -1,0 +1,195 @@
+namespace mekanism
+
+// Live SimHost integration tests for ResistiveHeater, FuelwoodHeater, and ThermodynamicConductor (#37).
+
+priv fn hlt_has_text(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, needle: str) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.glyphs.len() {
+            if st.glyphs[i].content.contains(needle) {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+test "heater_live_conducts_to_conductor_and_boiler_and_dissipates" {
+    let st: MekModState = MekModState.new()
+
+    // Build a 3x4x3 Thermoelectric Boiler at x=10..12, y=64..67, z=0..2 with valve at (11, 65, 0).
+    assert mek_on_block_place(mut st, "superheating_element", 0i32, 11i32, 65i32, 1i32)
+    assert mek_on_block_place(mut st, "pressure_disperser", 0i32, 11i32, 66i32, 1i32)
+    p0t_build_shell(mut st, 0i32, 10i32, 64i32, 0i32, 3i32, 4i32, 3i32, "boiler_casing", "boiler_valve", "boiler_valve", "", -1i32, -1i32, -1i32, false, false)
+    assert st.multiblocks.boilers.len() == 1u64
+
+    // Connect ResistiveHeater (11, 65, -2) -> Ultimate ThermodynamicConductor (11, 65, -1) -> Boiler valve (11, 65, 0).
+    assert mek_on_block_place(mut st, "ultimate_thermodynamic_conductor", 0i32, 11i32, 65i32, -1i32)
+    assert mek_on_block_place(mut st, "resistive_heater", 0i32, 11i32, 65i32, -2i32)
+    let .Some(rhi) = mek_find_heater_at(st, 0i32, 11i32, 65i32, -2i32) else { assert false; return }
+    st.heaters[rhi].usage_fe_per_tick = 10_000i64
+    assert insert_block_energy(mut st, 0i32, 11i32, 65i32, -2i32, 200_000i64) == 200_000i64
+
+    // Also connect FuelwoodHeater (0, 64, 0) -> Basic ThermodynamicConductor (1, 64, 0).
+    assert mek_on_block_place(mut st, "fuelwood_heater", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "basic_thermodynamic_conductor", 0i32, 1i32, 64i32, 0i32)
+    let .Some(fhi) = mek_find_heater_at(st, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    assert resource.Inventory.insert_at(mut st.heaters[fhi].fuel_inv, 0u64, recipe_item_key(MC_NS, "oak_planks"), 1i64, false) == 1i64
+
+    // Standalone hot Basic ThermodynamicConductor at (30, 64, 0) to verify ambient dissipation.
+    assert mek_on_block_place(mut st, "basic_thermodynamic_conductor", 0i32, 30i32, 64i32, 0i32)
+    let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    let .Some(iso_n) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(30i32, 64i32, 0i32)) else { assert false; return }
+    assert TransmitterGrid.insert(mut st.transmitters, iso_n, tx_heat_key(), 150_000i64, false) == 150_000i64
+
+    let t: u32 = 0u32
+    while t < 10u32 {
+        mek_on_server_tick(mut st)
+        t += 1u32
+    }
+
+    // ResistiveHeater heated the conductor and the connected Boiler.
+    let .Some(bc_n) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(11i32, 65i32, -1i32)) else { assert false; return }
+    let bc_heat: i64 = match TransmitterGrid.cluster_of(st.transmitters, bc_n) { .Some(cb) => cb.stored, .None => 0i64 }
+    assert bc_heat > 0i64
+    assert st.multiblocks.boilers[0u64].inner.stored_heat_j > 0i64
+    assert st.multiblocks.boilers[0u64].inner.temp_mk > thermo.TEMP_AMBIENT_MK
+
+    // FuelwoodHeater burned oak_planks (300 ticks, 10 elapsed -> 290 left) and heated its adjacent conductor.
+    assert st.heaters[fhi].fuel_ticks_max == 300i32
+    assert st.heaters[fhi].fuel_ticks_rem == 290i32
+    let .Some(fc_n) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(1i32, 64i32, 0i32)) else { assert false; return }
+    let fc_heat: i64 = match TransmitterGrid.cluster_of(st.transmitters, fc_n) { .Some(cb) => cb.stored, .None => 0i64 }
+    assert fc_heat > 0i64
+
+    // Isolated Basic conductor dissipated heat toward ambient (0 excess).
+    let iso_after: i64 = match TransmitterGrid.cluster_of(st.transmitters, iso_n) { .Some(cb) => cb.stored, .None => 0i64 }
+    assert iso_after > 0i64 && iso_after < 150_000i64
+}
+
+test "fuelwood_heater_validates_fuel_uses_host_fuel_info_and_portbus_item" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+
+    // Register a custom modded fuel (777 ticks) with a remainder item via SimHost item_fuel_info.
+    let h_custom_fuel: u64 = prim.id_hash_full("example:fuel_cell")
+    let h_empty_cell: u64 = prim.id_hash_full("example:empty_cell")
+    marrow.sim_set_item_fuel(sim, h_custom_fuel, marrow.FuelInfo {
+        burn_ticks: 777i32,
+        speed_mult: 1.0f32,
+        remainder_hash: h_empty_cell,
+        remainder_meta_id: 0u32,
+    })
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        let k_cobble: resource.ResourceKey = recipe_item_key(MC_NS, "cobblestone")
+        let k_stick: resource.ResourceKey = recipe_item_key(MC_NS, "stick")
+        let k_custom: resource.ResourceKey = mhk_port_to_res_key(h_custom_fuel, 0u32)
+        let k_empty: resource.ResourceKey = mhk_port_to_res_key(h_empty_cell, 0u32)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "fuelwood_heater", 0i32, 0i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "fuelwood_heater", 0i32, 4i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "fuelwood_heater", 0i32, 8i32, 64i32, 0i32)
+
+            // 1. Non-fuel cobblestone directly in slot 0 must NOT be consumed.
+            resource.Inventory.set(mut live.state.heaters[0u64].fuel_inv, 0u64, resource.stack_new(k_cobble, 3i64))
+            // Also rejected by mmh_insert_block_item_into.
+            assert mmh_insert_block_item_into(mut live.state, .FuelwoodHeater, 2u64, k_cobble.bits, 1i64, TRANSIT_COLOR_NONE, 0u8) == 0i64
+
+            // 2. Custom host-reported fuel cell with remainder.
+            mmh_record_canonical_item_hash(mut live.state.canonical_item_hashes, h_custom_fuel)
+            resource.Inventory.set(mut live.state.heaters[1u64].fuel_inv, 0u64, resource.stack_new(k_custom, 1i64))
+
+            let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // 3. Push stick (100 ticks) into heater 2 via external PortBus PORT_DOMAIN_ITEM.
+        marrow.sim_set_active_mod_slot(sim, 9u16)
+        assert marrow.WorldWrite.port_insert(0i32, 8i32, 64i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, k_stick.bits, 0u32, 2i64, false) == 2i64
+        marrow.sim_set_active_mod_slot(sim, 8u16)
+
+        let _: u64 = on_server_tick()
+        let _: u64 = on_server_tick()
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            // Heater 0: cobblestone untouched, ambient temp, inactive.
+            assert resource.Inventory.get(live.state.heaters[0u64].fuel_inv, 0u64).amount == 3i64
+            assert live.state.heaters[0u64].fuel_ticks_rem == 0i32
+            assert live.state.heaters[0u64].temp_mk == thermo.TEMP_AMBIENT_MK
+            assert !live.state.heaters[0u64].active
+
+            // Heater 1: burned custom fuel (777 - 2 = 775 ticks left), empty_cell remainder in slot 0.
+            assert live.state.heaters[1u64].fuel_ticks_max == 777i32
+            assert live.state.heaters[1u64].fuel_ticks_rem == 775i32
+            let rem_s: resource.ResourceStack = resource.Inventory.get(live.state.heaters[1u64].fuel_inv, 0u64)
+            assert rem_s.key.bits == k_empty.bits && rem_s.amount == 1i64
+
+            // Heater 2: drained 2 sticks from PortBus on tick 1, ignited 1 stick (100 ticks) on tick 2 -> 99 left, 1 in slot.
+            assert live.state.heaters[2u64].fuel_ticks_max == 100i32
+            assert live.state.heaters[2u64].fuel_ticks_rem == 99i32
+            assert resource.Inventory.get(live.state.heaters[2u64].fuel_inv, 0u64).amount == 1i64
+
+            // MTLV save/load preserves fuel_ticks_max.
+            let blob: Vec<u8> = mek_on_world_save(mut live.state)
+            let loaded: MekModState = MekModState.new()
+            assert mek_on_world_load(mut loaded, blob.view_of()) is .Ok(_)
+            assert loaded.heaters[1u64].fuel_ticks_max == 777i32
+            assert loaded.heaters[1u64].fuel_ticks_rem == 775i32
+            mhk_test_put_live(h_box, move live)
+        }
+        on_shutdown()
+    }
+}
+
+test "heater_gui_renders_live_temp_rate_and_burn_progress" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: MekModState = MekModState.new()
+    let sdk: MekGuiSdkState = MekGuiSdkState.new()
+    assert mek_on_block_place(mut st, "fuelwood_heater", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "resistive_heater", 0i32, 2i32, 64i32, 0i32)
+
+    st.heaters[0u64].temp_mk = 850_000i64
+    st.heaters[0u64].last_heat_j = 400i64
+    st.heaters[0u64].fuel_ticks_rem = 150i32
+    st.heaters[0u64].fuel_ticks_max = 300i32
+    st.selected_id = 0u32
+
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.FuelwoodHeater, mut st, mut sdk)
+    }
+    assert hlt_has_text(sim, "850")
+    assert !hlt_has_text(sim, "620 K")
+    assert hlt_has_text(sim, "Rate: 400 J/t")
+
+    // Idle FuelwoodHeater shows 0 J/t instead of hardcoded 400 J/t.
+    st.heaters[0u64].last_heat_j = 0i64
+    st.heaters[0u64].fuel_ticks_rem = 0i32
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.FuelwoodHeater, mut st, mut sdk)
+    }
+    assert hlt_has_text(sim, "Rate: 0 J/t")
+
+    // ResistiveHeater shows live temp_mk (1,250 K) instead of estimated 300 + 40 * target_fe.
+    st.heaters[1u64].temp_mk = 1_250_000i64
+    st.heaters[1u64].energy = 123_456i64
+    st.selected_id = 1u32
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.ResistiveHeater, mut st, mut sdk)
+    }
+    assert hlt_has_text(sim, "1250") || hlt_has_text(sim, "1,250") || hlt_has_text(sim, "1.2")
+}

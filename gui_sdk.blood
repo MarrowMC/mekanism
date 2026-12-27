@@ -3297,6 +3297,22 @@ priv fn mgs_read_mach_snap(pool: MekMachinePool, canon: Map<u32, u64>, idx: u64)
 // Core Screens: Single Machines, Chemical Chain, Heaters, Generators, Utils
 // ---------------------------------------------------------------------------
 
+priv fn mgs_find_selected_heater_idx(st: MekModState, want_resistive: bool) -> u64 {
+    if mhk_selected_block_info(st) is .Some((bk, payload)) {
+        let pu: u64 = payload.to_u64()
+        let matches: bool = if want_resistive { bk == .ResistiveHeater } else { bk == .FuelwoodHeater }
+        if matches && pu < st.heaters.len() {
+            return pu
+        }
+    }
+    let si: u64 = mgs_select_idx(st.heaters.len(), st.selected_id)
+    if si != MGS_INDEX_NONE && st.heaters[si].is_resistive == want_resistive {
+        si
+    } else {
+        MGS_INDEX_NONE
+    }
+}
+
 priv fn mgs_render_machine_core(
     th: kit_vanilla.VanillaTheme,
     sid: MekScreenId,
@@ -3354,8 +3370,14 @@ priv fn mgs_render_machine_core(
         && v != .QioImporter
         && v != .QioExporter
         && v != .QioRedstoneAdapter
+    let rh_idx: u64 = if v == .ResistiveHeater { mgs_find_selected_heater_idx(st, true) } else { MGS_INDEX_NONE }
+    let (bar_e, bar_ecap, bar_erate): (i64, i64, i64) = if rh_idx != MGS_INDEX_NONE {
+        (st.heaters[rh_idx].energy, st.heaters[rh_idx].energy_cap, st.heaters[rh_idx].usage_fe_per_tick)
+    } else {
+        (snap.energy, snap.energy_cap, snap.energy_rate)
+    }
     if show_energy {
-        mgs_energy_bar(th, "mgs.mach.energy", snap.energy, snap.energy_cap, snap.energy_rate, marrow.rect(ox + w - 16.0f32, oy + 18.0f32, 8.0f32, 54.0f32))
+        mgs_energy_bar(th, "mgs.mach.energy", bar_e, bar_ecap, bar_erate, marrow.rect(ox + w - 16.0f32, oy + 18.0f32, 8.0f32, 54.0f32))
     }
 
     match v {
@@ -3665,17 +3687,36 @@ priv fn mgs_render_machine_core(
                 a.value_i64 = sdk.heater_target_fe
                 act = mgs_pick(act, a)
             }
-            let est_mk: i64 = thermo.sat_add_i64(300_000i64, thermo.sat_mul_i64(mgs_nonneg(sdk.heater_target_fe), 40i64))
-            mgs_label(th, "mgs.heater.temp", mgs_cat2("Temp: ", mgs_fmt_temp(est_mk, st.temp_celsius)), ox + 40.0f32, oy + 50.0f32)
-            mgs_progress_bar(th, "mgs.heater.bar", mgs_ratio01(est_mk, 2_000_000i64), MGS_COL_HEAT, false, marrow.rect(ox + 40.0f32, oy + 62.0f32, 108.0f32, 8.0f32))
+            let live_mk: i64 = if rh_idx != MGS_INDEX_NONE {
+                st.heaters[rh_idx].temp_mk
+            } else {
+                thermo.TEMP_AMBIENT_MK
+            }
+            mgs_label(th, "mgs.heater.temp", mgs_cat2("Temp: ", mgs_fmt_temp(live_mk, st.temp_celsius)), ox + 40.0f32, oy + 50.0f32)
+            mgs_progress_bar(th, "mgs.heater.bar", mgs_ratio01(mgs_nonneg(live_mk - thermo.TEMP_AMBIENT_MK), 2_000_000i64), MGS_COL_HEAT, false, marrow.rect(ox + 40.0f32, oy + 62.0f32, 108.0f32, 8.0f32))
         },
         .FuelwoodHeater => {
-            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 16.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            mgs_burn_flame("mgs.fuelwood.flame", snap.progress01, ox + 42.0f32, oy + 37.0f32)
+            let fh_idx: u64 = mgs_find_selected_heater_idx(st, false)
+            let (fk, fa): (u64, i64) = if fh_idx != MGS_INDEX_NONE {
+                let fs: resource.ResourceStack = resource.Inventory.get(st.heaters[fh_idx].fuel_inv, 0u64)
+                if resource.stack_is_empty(fs) { (0u64, 0i64) } else { (mgs_display_res_key(st.canonical_item_hashes, fs.key), fs.amount) }
+            } else {
+                (snap.in_key, snap.in_amt)
+            }
+            let fw_mk: i64 = if fh_idx != MGS_INDEX_NONE { st.heaters[fh_idx].temp_mk } else { thermo.TEMP_AMBIENT_MK }
+            let fw_rate: i64 = if fh_idx != MGS_INDEX_NONE { st.heaters[fh_idx].last_heat_j } else { 0i64 }
+            let fw_burn01: f32 = if fh_idx != MGS_INDEX_NONE && st.heaters[fh_idx].fuel_ticks_rem > 0i32 {
+                let denom: i32 = if st.heaters[fh_idx].fuel_ticks_max > 0i32 { st.heaters[fh_idx].fuel_ticks_max } else { MMH_HEATER_FUEL_TICKS }
+                mgs_ratio01(st.heaters[fh_idx].fuel_ticks_rem.to_i64(), denom.to_i64())
+            } else {
+                0.0f32
+            }
+            act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", fk, fa, .Input, s_in, marrow.rect(ox + 16.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            mgs_burn_flame("mgs.fuelwood.flame", fw_burn01, ox + 42.0f32, oy + 37.0f32)
             mgs_digital_screen(marrow.rect(ox + 64.0f32, oy + 22.0f32, 100.0f32, 34.0f32))
-            mgs_label_dark("mgs.fuelwood.t", "Temp: 620 K", ox + 68.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
-            mgs_label_dark("mgs.fuelwood.r", "Rate: 400 J/t", ox + 68.0f32, oy + 40.0f32, MGS_COL_SCREEN_DIM)
-            mgs_progress_bar(th, "mgs.fuelwood.bar", 0.35f32, MGS_COL_HEAT, false, marrow.rect(ox + 64.0f32, oy + 60.0f32, 100.0f32, 8.0f32))
+            mgs_label_dark("mgs.fuelwood.t", mgs_cat2("Temp: ", mgs_fmt_temp(fw_mk, st.temp_celsius)), ox + 68.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
+            mgs_label_dark("mgs.fuelwood.r", mgs_cat2("Rate: ", mgs_cat2(mgs_fmt_i64(fw_rate), " J/t")), ox + 68.0f32, oy + 40.0f32, MGS_COL_SCREEN_DIM)
+            mgs_progress_bar(th, "mgs.fuelwood.bar", fw_burn01, MGS_COL_HEAT, false, marrow.rect(ox + 64.0f32, oy + 60.0f32, 100.0f32, 8.0f32))
         },
         .HeatGenerator => {
             mgs_tank_gauge(th, "mgs.hgen.lava", "Lava", snap.fl_in_mb, snap.fl_in_cap, mgs_fluid_color(FLUID_LAVA, MGS_COL_LAVA), true, marrow.rect(ox + 8.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
@@ -3828,9 +3869,9 @@ priv fn mgs_render_machine_core(
     let chrome_target: MgsTargetKind = if is_non_machine { .None } else { .Machine }
     let chrome_idx: u64 = if is_non_machine { MGS_INDEX_NONE } else { idx }
     let chrome: MgsChromeSpec = mgs_chrome_default(ox, oy, w, h)
-    chrome.energy = snap.energy
-    chrome.energy_cap = snap.energy_cap
-    chrome.energy_rate = snap.energy_rate
+    chrome.energy = bar_e
+    chrome.energy_cap = bar_ecap
+    chrome.energy_rate = bar_erate
     chrome.target = chrome_target
     chrome.target_idx = chrome_idx
     chrome.redstone_mode = st.ui.machine_redstone_mode
