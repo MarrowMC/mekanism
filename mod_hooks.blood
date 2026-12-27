@@ -1000,6 +1000,9 @@ pub struct MekModState {
     pub miner_filters: Vec<Vec<MinerFilter>>,
     /// Cached redstone output strength (`0..=15`) aligned with `qio_nodes` for `QioRedstoneAdapter`.
     pub qio_adapter_signals: Vec<u8>,
+    /// Transient per-tick sampled world redstone power (`0..=15`) aligned with `world_pool.dense_pos`.
+    /// Empty during offline pure-state ticks (treated as unpowered).
+    pub live_redstone_power: Vec<u8>,
     priv canonical_item_hashes: Map<u32, u64>,
     priv canonical_seeded_ids: Set<u32>,
     priv canonical_item_hashes_seeded: bool,
@@ -1911,6 +1914,7 @@ pub fn MekModState.new() -> MekModState {
         miner_drop_keys: Vec.new<u64>(),
         miner_filters: Vec.new<Vec<MinerFilter>>(),
         qio_adapter_signals: Vec.new<u8>(),
+        live_redstone_power: Vec.new<u8>(),
         canonical_item_hashes: Map.new<u32, u64>(),
         canonical_seeded_ids: Set.new<u32>(),
         canonical_item_hashes_seeded: false,
@@ -2745,7 +2749,7 @@ priv fn mmh_apply_default_energy_sink_ports(mut st: MekModState, dense: u32, kin
     // Mechanical Pipes on Electric Pumps and Thermodynamic Conductors on Resistive
     // Heaters) keep rendering endpoint arms in `render_live.blood`.
     let mask: u8 = mrl_block_default_port_mask(kind) | MEK_PORT_MASK_ENERGY
-    let pm: world_pool.PortMode = if kind == .ElectricPump || kind == .ResistiveHeater { .InputOutput } else { .Input }
+    let pm: world_pool.PortMode = if kind == .ElectricPump || kind == .ResistiveHeater || kind == .FormulaicAssemblicator { .InputOutput } else { .Input }
     let f: u8 = 0u8
     while f < world_pool.FACE_COUNT {
         let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, pm)
@@ -2767,6 +2771,18 @@ priv fn mmh_apply_default_fuelwood_heater_ports(mut st: MekModState, dense: u32)
     let f: u8 = 0u8
     while f < world_pool.FACE_COUNT {
         let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, .InputOutput)
+        f += 1u8
+    }
+}
+
+priv fn mmh_is_standalone_item_container(kind: MekBlockKind) -> bool {
+    kind == .Bin || kind == .PersonalChest || kind == .PersonalBarrel
+}
+
+priv fn mmh_apply_default_item_container_ports(mut st: MekModState, dense: u32) {
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, MEK_PORT_MASK_ITEM, .InputOutput)
         f += 1u8
     }
 }
@@ -2890,6 +2906,8 @@ priv fn mmh_backfill_standalone_ports(mut st: MekModState, dense: u32, bk: MekBl
             mmh_apply_default_energy_source_ports(mut st, dense, bk)
         } else if bk == .FuelwoodHeater {
             mmh_apply_default_fuelwood_heater_ports(mut st, dense)
+        } else if mmh_is_standalone_item_container(bk) {
+            mmh_apply_default_item_container_ports(mut st, dense)
         }
     }
 }
@@ -4366,6 +4384,8 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                 mmh_apply_default_energy_source_ports(mut st, dense, kind)
             } else if kind == .FuelwoodHeater {
                 mmh_apply_default_fuelwood_heater_ports(mut st, dense)
+            } else if mmh_is_standalone_item_container(kind) {
+                mmh_apply_default_item_container_ports(mut st, dense)
             }
             if kind == .TeleporterFrame || kind == .Teleporter {
                 mmh_refresh_nearby_teleporter_frames(mut st, dim, x, y, z)
@@ -6345,7 +6365,7 @@ priv fn mmh_insert_block_item_into(
         return acc
     }
     if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
-        return resource.Inventory.insert(mut st.assemblicators[pu].inputs, rk, amount, false)
+        return FormulaicAssemblicator.insert_input(mut st.assemblicators[pu], rk, amount, false)
     }
     if bk == .FuelwoodHeater && pu < st.heaters.len() && !st.heaters[pu].is_resistive {
         if mek_solid_fuel_burn_ticks(key_bits) <= 0i32 {
@@ -6355,15 +6375,49 @@ priv fn mmh_insert_block_item_into(
     }
     if bk == .Transmitter && pu < st.transmitters.node_kind.len() {
         if st.transmitters.node_kind[pu] == tx_kind_to_u8(.LogisticalTransporter) {
+            let node: u32 = pu.to_u32()
+            let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+            if !graph.GridManager.is_node_loaded(st.transmitters.gm, node) {
+                return 0i64
+            }
+            let origin_face: u8 = graph.dir_opposite(face)
+            let tx_fm: u8 = TransmitterGrid.face_mode(st.transmitters, node, origin_face)
+            if tx_fm == TX_FACE_PUSH || tx_fm == TX_FACE_NONE {
+                return 0i64
+            }
             if st.transit.capacity == 0u32 {
                 st.transit = TransitRing.with_capacity(MMH_DEFAULT_TRANSIT_CAP, 64u32)
                 st.transit_arrivals = Vec.with_capacity<TransitArrival>(MMH_DEFAULT_TRANSIT_CAP.to_u64())
             }
             TransitRing.reserve_graph(mut st.transit, st.transmitters.node_kind.len().to_u32())
-            let node: u32 = pu.to_u32()
-            if TransitRing.spawn_packet(mut st.transit, rk, amount, color, node, node, face, TRANSIT_Q16_ONE).is_some() {
-                return amount
+            st.eject_pairs.clear()
+            if world_pool.WorldPool.count(st.world_pool) >= 2u32 {
+                let _: u32 = world_pool.SidePortTable.auto_eject_pairs(st.ports, st.world_pool, mut st.eject_pairs)
             }
+            let src_h: world_pool.WorldHandle = if pu < st.transmitters.gm.node_dim.len() && pu < st.transmitters.gm.node_pos.len() {
+                let tpos: world_pool.DimPos = tx_unpack_dim_pos(st.transmitters.gm.node_dim[pu], st.transmitters.gm.node_pos[pu])
+                match world_pool.DimPos.offset(tpos, origin_face) {
+                    .Some(sp) => world_pool.WorldPool.get_at(st.world_pool, sp) ?? world_pool.WORLD_HANDLE_INVALID,
+                    .None => world_pool.WORLD_HANDLE_INVALID,
+                }
+            } else {
+                world_pool.WORLD_HANDLE_INVALID
+            }
+            let tier: TxTier = mpbr_tx_tier(st.transmitters, node)
+            let speed_q16: u32 = tx_transporter_speed_q16(tier)
+            let (_, sent): (bool, i64) = mpbr_try_route_item_into_transporter_colored(
+                mut st,
+                src_h,
+                .LogisticalSorter,
+                0u32,
+                node,
+                origin_face,
+                rk,
+                amount,
+                speed_q16,
+                color,
+            )
+            return sent
         }
     }
     0i64
@@ -6521,13 +6575,14 @@ priv fn mmh_step_sorters(mut st: MekModState) {
         return
     }
     let sorter_ku: u16 = mek_block_kind_to_u16(.LogisticalSorter)
-    let empty_tags: [u64; 0] = []
+    let matched_tags: Vec<u64> = Vec.new<u64>()
     let wn: u64 = st.world_pool.dense_kind.len()
     let d: u64 = 0u64
     while d < wn && d < st.world_payload.len() && d < st.world_pool.dense_pos.len() {
         if st.world_pool.dense_kind[d] == sorter_ku {
             let si: u64 = st.world_payload[d].to_u64()
-            if si < st.sorters.len() && mmh_redstone_allows_unpowered(st.sorters[si].redstone_mode) {
+            let powered: bool = d < st.live_redstone_power.len() && st.live_redstone_power[d] > 0u8
+            if si < st.sorters.len() && world_pool.redstone_allows(st.sorters[si].redstone_mode, powered) {
                 let pos: world_pool.DimPos = st.world_pool.dense_pos[d]
                 let moved_any: bool = false
                 let sf: u8 = 0u8
@@ -6537,7 +6592,18 @@ priv fn mmh_step_sorters(mut st: MekModState) {
                             let spu: u64 = spay.to_u64()
                             let (ikey, iamt, islot): (u64, i64, u64) = mmh_probe_block_item(st, sbk, spu)
                             if ikey != 0u64 && iamt > 0i64 {
-                                if LogisticalSorterState.match_item(mut st.sorters[si], ikey, empty_tags, 0u64, iamt) is .Some((_, color, send_cnt)) {
+                                matched_tags.clear()
+                                let fi: u64 = 0u64
+                                while fi < st.sorters[si].filters.len() {
+                                    if st.sorters[si].filters[fi].enabled && st.sorters[si].filters[fi].kind == .Tag {
+                                        let th: u64 = st.sorters[si].filters[fi].key_hash
+                                        if th != 0u64 && MekRecipeIndex.tag_has(st.recipe_index, .Item, th, ikey) {
+                                            matched_tags.push(th)
+                                        }
+                                    }
+                                    fi += 1u64
+                                }
+                                if LogisticalSorterState.match_item(mut st.sorters[si], ikey, matched_tags.view_of(), 0u64, iamt) is .Some((_, color, send_cnt)) {
                                     let df: u8 = 0u8
                                     while df < world_pool.FACE_COUNT {
                                         if df != sf {
@@ -7439,7 +7505,9 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool, step_ro
         mmh_step_miners(mut st)
     }
     mmh_step_qio_nodes(mut st)
-    mmh_step_sorters(mut st)
+    if step_miners {
+        mmh_step_sorters(mut st)
+    }
     mmh_step_entangloporters(mut st)
     mmh_step_advanced_solars(mut st)
     mmh_step_heaters(mut st)

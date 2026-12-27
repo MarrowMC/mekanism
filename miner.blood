@@ -689,6 +689,8 @@ pub struct LogisticalSorterState {
     pub round_robin: bool
     /// When `true`, automatically extracts unmatched items using `default_color`.
     pub auto_eject: bool
+    /// When `true`, `.ItemStack` filters ignore component/damage `meta_id` differences.
+    pub fuzzy: bool
     /// Default `TransitColor` discriminant (`0..=16`) for unmatched auto-ejected items.
     pub default_color: u8
     /// Current round-robin cursor index into `filters`.
@@ -705,6 +707,7 @@ pub fn LogisticalSorterState.new() -> LogisticalSorterState {
         single_item: false
         round_robin: false
         auto_eject: false
+        fuzzy: false
         default_color: TRANSIT_COLOR_NONE
         rr_index: 0u32
         redstone_mode: world_pool.REDSTONE_IGNORE
@@ -842,12 +845,30 @@ pub fn LogisticalSorterState.cycle_default_color(mut s: LogisticalSorterState, d
     s.default_color
 }
 
-priv fn ls_filter_matches(f: SorterFilter, item_hash: u64, tag_hashes: [u64], mod_id_hash: u64) -> bool {
+priv fn ls_item_key_matches(filter_key: u64, item_hash: u64, fuzzy: bool) -> bool {
+    if filter_key == item_hash {
+        return true
+    }
+    if !fuzzy {
+        return false
+    }
+    let rk_f: resource.ResourceKey = resource.key_from_bits(filter_key)
+    let rk_i: resource.ResourceKey = resource.key_from_bits(item_hash)
+    if resource.key_kind_raw(rk_f) == 0u8 && resource.key_kind_raw(rk_i) == 0u8 {
+        let fid: u32 = resource.key_id(rk_f)
+        if fid != 0u32 && fid == resource.key_id(rk_i) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ls_filter_matches(f: SorterFilter, item_hash: u64, tag_hashes: [u64], mod_id_hash: u64, fuzzy: bool) -> bool {
     if !f.enabled || f.key_hash == 0u64 {
         return false
     }
     match f.kind {
-        .ItemStack => f.key_hash == item_hash,
+        .ItemStack => ls_item_key_matches(f.key_hash, item_hash, fuzzy),
         .Tag => {
             let i: u64 = 0u64
             while i < tag_hashes.len() {
@@ -883,7 +904,7 @@ pub fn LogisticalSorterState.match_item(
     let step: u64 = 0u64
     while step < n {
         let idx: u64 = (start + step) % n
-        if ls_filter_matches(s.filters[idx], item_hash, tag_hashes, mod_id_hash) {
+        if ls_filter_matches(s.filters[idx], item_hash, tag_hashes, mod_id_hash, s.fuzzy) {
             let color: u8 = s.filters[idx].color
             let sm: bool = s.filters[idx].size_mode
             let lo: i64 = s.filters[idx].min_count.to_i64()
@@ -920,6 +941,9 @@ pub fn LogisticalSorterState.encode_mtlv(s: LogisticalSorterState) -> Vec<u8> {
     save.SaveWriter.put_u8(mut w, 4u16, ls_clamp_color(s.default_color))
     save.SaveWriter.put_u32(mut w, 5u16, s.rr_index)
     save.SaveWriter.put_u8(mut w, 6u16, s.redstone_mode)
+    if s.fuzzy {
+        save.SaveWriter.put_bool(mut w, 7u16, true)
+    }
     let i: u64 = 0u64
     while i < s.filters.len() {
         save.SaveWriter.begin_nested(mut w, 10u16)
@@ -953,7 +977,7 @@ pub fn LogisticalSorterState.decode_mtlv(raw: [u8]) -> Option<LogisticalSorterSt
         match save.SaveReader.next_field(mut r) {
             .None => done = true,
             .Some(field) => {
-                if field.tag >= 1u16 && field.tag <= 6u16 {
+                if field.tag >= 1u16 && field.tag <= 7u16 {
                     let bit: u32 = 1u32 << field.tag.to_u32()
                     if (seen & bit) != 0u32 {
                         return .None
@@ -981,6 +1005,9 @@ pub fn LogisticalSorterState.decode_mtlv(raw: [u8]) -> Option<LogisticalSorterSt
                         return .None
                     }
                     out.redstone_mode = v
+                } else if field.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    out.fuzzy = v
                 } else if field.tag == 10u16 {
                     if out.filters.len() >= SORTER_MAX_FILTERS {
                         return .None
@@ -1318,7 +1345,7 @@ pub fn LogisticalSorterState.match_item_ex(
         let hit: bool = if s.filters[idx].kind is .Material {
             s.filters[idx].enabled && material_hash != 0u64 && s.filters[idx].key_hash == material_hash
         } else {
-            ls_filter_matches(s.filters[idx], item_hash, tag_hashes, mod_id_hash)
+            ls_filter_matches(s.filters[idx], item_hash, tag_hashes, mod_id_hash, s.fuzzy)
         }
         if hit {
             let color: u8 = s.filters[idx].color

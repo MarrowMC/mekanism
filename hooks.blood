@@ -1142,6 +1142,30 @@ priv fn mhk_desired_endpoint(
         return (mhk_tx_face_access(st, dense, payload, face), cap)
     }
 
+    if bk == .FormulaicAssemblicator && domain == marrow.PORT_DOMAIN_ITEM {
+        if pu >= st.assemblicators.len() {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let acc: u8 = if mhk_block_has_explicit_port_cfg(st.ports, du) {
+            if (kmask & MEK_PORT_MASK_ITEM) != 0u8 { mhk_port_mode_to_access(pm) } else { marrow.PORT_ACCESS_NONE }
+        } else {
+            marrow.PORT_ACCESS_BOTH
+        }
+        return (acc, ASM_INPUT_SLOTS.to_i64() * ASM_DEFAULT_STACK_LIMIT)
+    }
+
+    if bk == .LogisticalSorter {
+        if domain != marrow.PORT_DOMAIN_ITEM || pu >= st.sorters.len() {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let acc: u8 = if mhk_block_has_explicit_port_cfg(st.ports, du) {
+            if (kmask & MEK_PORT_MASK_ITEM) != 0u8 { mhk_port_mode_to_access(pm) } else { marrow.PORT_ACCESS_NONE }
+        } else {
+            marrow.PORT_ACCESS_BOTH
+        }
+        return (acc, MHK_PORT_MAX_ITEMS)
+    }
+
     if bk == .QioImporter || bk == .QioExporter {
         if domain != marrow.PORT_DOMAIN_ITEM || pu >= st.qio_nodes.kinds.len() {
             return (marrow.PORT_ACCESS_NONE, 0i64)
@@ -3074,6 +3098,32 @@ priv fn mhk_push_nb_item(
         }
         return false
     }
+    if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
+        let slots: u64 = resource.Inventory.slot_count(st.assemblicators[pu].outputs)
+        let s: u64 = 0u64
+        while s < slots {
+            let stk: resource.ResourceStack = resource.Inventory.get(st.assemblicators[pu].outputs, s)
+            if !resource.stack_is_empty(stk) {
+                let want: i64 = mhk_min_i64(stk.amount, MHK_PORT_MAX_ITEMS)
+                let (rh, mid): (u64, u32) = mhk_item_key_to_port(mut st, stk.key)
+                let sim: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, want, true)
+                if sim > 0i64 {
+                    let ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.assemblicators[pu].outputs, s, sim, false)
+                    if ex.amount > 0i64 {
+                        let acc: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, ex.amount, false)
+                        if acc < ex.amount {
+                            let _: i64 = resource.Inventory.insert_at(mut st.assemblicators[pu].outputs, s, stk.key, ex.amount - acc, false)
+                        }
+                        if acc > 0i64 {
+                            return true
+                        }
+                    }
+                }
+            }
+            s += 1u64
+        }
+        return false
+    }
     if bk == .QioExporter && pu < st.qio_nodes.kinds.len() {
         let .Some(fk) = st.qio_nodes.freq[pu] else {
             return false
@@ -3160,6 +3210,10 @@ priv fn mhk_insert_block_item(
             return p_extra
         }
         return mmh_insert_machine_input(mut st, pu, rk, want, simulate)
+    }
+    if mpbr_is_item_container(bk) {
+        let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ITEMS) }
+        return mpbr_insert_container_item(mut st, bk, pu, rk, want, simulate)
     }
     if bk == .QioImporter && pu < st.qio_nodes.kinds.len() {
         let .Some(fk) = st.qio_nodes.freq[pu] else {
@@ -3451,6 +3505,16 @@ priv fn mhk_tx_relay_mek_sink(
             && world_pool.PortMode.can_input(pm2)
         {
             return .Some((.Machine, pay2))
+        }
+        return .None
+    }
+    if mpbr_is_item_container(bk2) {
+        let pm2: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, d2, opp2)
+        let ok: bool = !mhk_block_has_explicit_port_cfg(st.ports, d2u)
+            || ((world_pool.SidePortTable.get_kind_mask(st.ports, d2, opp2) & MEK_PORT_MASK_ITEM) != 0u8
+                && world_pool.PortMode.can_input(pm2))
+        if ok {
+            return .Some((bk2, pay2))
         }
         return .None
     }
@@ -4264,6 +4328,9 @@ pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.
                                     if brm == world_pool.REDSTONE_IGNORE { true } else { world_pool.redstone_allows(brm, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8) }
                                 } else if bk == .EnergyCube && payload.to_u64() < live.state.energy_cubes.redstone_mode.len() {
                                     let brm: u8 = live.state.energy_cubes.redstone_mode[payload.to_u64()]
+                                    if brm == world_pool.REDSTONE_IGNORE { true } else { world_pool.redstone_allows(brm, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8) }
+                                } else if bk == .LogisticalSorter && payload.to_u64() < live.state.sorters.len() {
+                                    let brm: u8 = live.state.sorters[payload.to_u64()].redstone_mode
                                     if brm == world_pool.REDSTONE_IGNORE { true } else { world_pool.redstone_allows(brm, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8) }
                                 } else if bk == .QuantumEntangloporter {
                                     mhk_entangle_rs_allows(live.state, payload, pos)
@@ -5381,6 +5448,8 @@ pub struct MekLiveState {
     priv cardboard_saved_states: Map<world_pool.DimPos, u32>,
     priv qio_emitted_redstone: Map<world_pool.DimPos, u8>,
     priv last_qio_craft_grid: [u64; 9],
+    priv item_mod_hashes: Map<u64, u64>,
+    priv item_mod_hashes_loaded: bool,
     priv prev_e_down: bool,
     priv e_tap_consumed: bool,
     priv e_tap_consumed_tick: u64,
@@ -5501,6 +5570,8 @@ pub fn MekLiveState.new() -> MekLiveState {
         cardboard_saved_states: Map.new<world_pool.DimPos, u32>(),
         qio_emitted_redstone: Map.new<world_pool.DimPos, u8>(),
         last_qio_craft_grid: [0u64; 9],
+        item_mod_hashes: Map.new<u64, u64>(),
+        item_mod_hashes_loaded: false,
         prev_e_down: false,
         e_tap_consumed: false,
         e_tap_consumed_tick: 0u64,
@@ -9452,6 +9523,541 @@ priv fn mhk_step_pumps_live(mut live: MekLiveState) -> bool needs { marrow.World
     changed
 }
 
+priv const MHK_ITEM_REGISTRY_MAX_BYTES: i64 = 4_194_304i64
+
+priv fn mhk_sync_diversion_redstone(mut st: MekModState) -> bool needs { marrow.WorldRead } {
+    let n: u64 = st.transmitters.node_flags.len()
+    let changed: bool = false
+    let nu: u64 = 0u64
+    while nu < n {
+        if (st.transmitters.node_flags[nu] & TX_FLAG_DIVERSION) != 0u8 {
+            let node: u32 = nu.to_u32()
+            if graph.GridManager.is_node_alive(st.transmitters.gm, node) {
+                if TransmitterGrid.update_diversion_from_world(mut st.transmitters, node) {
+                    changed = true
+                }
+            }
+        }
+        nu += 1u64
+    }
+    changed
+}
+
+priv fn mhk_sync_live_redstone_power(mut st: MekModState) needs { marrow.WorldRead } {
+    let wn: u64 = st.world_pool.dense_pos.len()
+    st.live_redstone_power.clear()
+    let d: u64 = 0u64
+    while d < wn {
+        let dense: u32 = d.to_u32()
+        let needs_sample: bool = false
+        let f: u8 = 0u8
+        while f < world_pool.FACE_COUNT {
+            if world_pool.SidePortTable.get_redstone_mode(st.ports, dense, f) != world_pool.REDSTONE_IGNORE {
+                needs_sample = true
+                break
+            }
+            f += 1u8
+        }
+        let pwr: u8 = if needs_sample {
+            let pos: world_pool.DimPos = st.world_pool.dense_pos[d]
+            marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z)
+        } else {
+            0u8
+        }
+        st.live_redstone_power.push(pwr)
+        d += 1u64
+    }
+}
+
+priv fn mhk_ensure_item_mod_hashes(mut live: MekLiveState) needs { marrow.Data } {
+    if live.item_mod_hashes_loaded {
+        return
+    }
+    let reg_hash: u64 = prim.id_hash_full("minecraft:item")
+    let probe: [u8; 0] = []
+    let total: i64 = marrow.Data.registry_ids(reg_hash, mut probe)
+    if total < 0i64 {
+        // Registry not yet published; retry on a later tick.
+        return
+    }
+    live.item_mod_hashes_loaded = true
+    if total == 0i64 || total > MHK_ITEM_REGISTRY_MAX_BYTES {
+        return
+    }
+    let len: u64 = total.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let zi: u64 = 0u64
+    while zi < len {
+        buf.push(0u8)
+        zi += 1u64
+    }
+    let sl: [u8] = buf.items.slice_mut(0u64, len)
+    let got: i64 = marrow.Data.registry_ids(reg_hash, mut sl)
+    if got <= 0i64 {
+        return
+    }
+    let used: u64 = if got.to_u64() < len { got.to_u64() } else { len }
+    let raw: [u8] = buf.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= used {
+        if i == used || raw[i] == 10u8 {
+            if i > start {
+                let end: u64 = if raw[i - 1u64] == 13u8 { i - 1u64 } else { i }
+                if end > start {
+                    if (try std.text.from_utf8_slice(raw[start..end])) is .Ok(id_str) {
+                        let ns: str = miner_block_namespace(id_str)
+                        if !ns.is_empty() {
+                            live.item_mod_hashes.insert(prim.id_hash_full(id_str), prim.id_hash_full(ns))
+                        }
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn mhk_resolve_item_mod_hash(
+    mut live: MekLiveState,
+    canon_hash: u64,
+) -> u64 needs { marrow.WorldRead, marrow.Data } {
+    if canon_hash == 0u64 {
+        return 0u64
+    }
+    mhk_ensure_item_mod_hashes(mut live)
+    if live.item_mod_hashes.lookup(canon_hash) is .Some(mh) {
+        return mh
+    }
+    if marrow.WorldRead.item_to_block(canon_hash) is .Some(sid) {
+        if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
+            let nbuf: [u8; 128] = [0u8; 128]
+            let nlen: i64 = marrow.WorldRead.block_state_name(sid, mut nbuf)
+            if nlen > 0i64 && nlen <= 128i64 {
+                if (try std.text.from_utf8_slice(nbuf[0u64..nlen.to_u64()])) is .Ok(name) {
+                    let ns: str = miner_block_namespace(name)
+                    if !ns.is_empty() {
+                        let mh: u64 = prim.id_hash_full(ns)
+                        live.item_mod_hashes.insert(canon_hash, mh)
+                        return mh
+                    }
+                }
+            }
+        }
+    }
+    if mek_block_id_from_hash(canon_hash) is .Some(full_id) {
+        let ns: str = miner_block_namespace(full_id)
+        if !ns.is_empty() {
+            let mh: u64 = prim.id_hash_full(ns)
+            live.item_mod_hashes.insert(canon_hash, mh)
+            return mh
+        }
+    }
+    0u64
+}
+
+priv fn mhk_sorter_match_live(
+    mut live: MekLiveState,
+    si: u64,
+    ikey: u64,
+    canon_hash: u64,
+    imeta: u32,
+    avail: i64,
+    mut matched_tags: Vec<u64>,
+) -> Option<(i32, u8, i64)> needs { marrow.WorldRead, marrow.Data } {
+    if si >= live.state.sorters.len() || ikey == 0u64 || avail <= 0i64 {
+        return .None
+    }
+    matched_tags.clear()
+    let has_mod_filter: bool = false
+    let n: u64 = live.state.sorters[si].filters.len()
+    let fi: u64 = 0u64
+    while fi < n {
+        if live.state.sorters[si].filters[fi].enabled {
+            let fk: SorterFilterKind = live.state.sorters[si].filters[fi].kind
+            let kh: u64 = live.state.sorters[si].filters[fi].key_hash
+            if fk == .Tag && kh != 0u64 {
+                let hit: bool = (canon_hash != 0u64 && marrow.Data.tag_has(kh, resource.key_from_bits(canon_hash)))
+                    || (ikey != canon_hash && marrow.Data.tag_has(kh, resource.key_from_bits(ikey)))
+                    || (canon_hash != 0u64 && MekRecipeIndex.tag_has(live.state.recipe_index, .Item, kh, canon_hash))
+                    || MekRecipeIndex.tag_has(live.state.recipe_index, .Item, kh, ikey)
+                if hit {
+                    matched_tags.push(kh)
+                }
+            } else if fk == .ModId && kh != 0u64 {
+                has_mod_filter = true
+            }
+        }
+        fi += 1u64
+    }
+    let mod_hash: u64 = if has_mod_filter {
+        mhk_resolve_item_mod_hash(mut live, if canon_hash != 0u64 { canon_hash } else { ikey })
+    } else {
+        0u64
+    }
+    // Evaluate filters in round-robin order, also allowing raw canonical 64-bit .ItemStack filters
+    // (such as from JEI ghost_set) to match packed ResourceKeys when meta_id == 0 or fuzzy is on.
+    let fuzzy: bool = live.state.sorters[si].fuzzy
+    let rr: bool = live.state.sorters[si].round_robin
+    let start: u64 = if rr && n > 0u64 { live.state.sorters[si].rr_index.to_u64() % n } else { 0u64 }
+    let matched_any_allow_default: bool = false
+    let step: u64 = 0u64
+    while step < n {
+        let idx: u64 = (start + step) % n
+        let hit: bool = ls_filter_matches(live.state.sorters[si].filters[idx], ikey, matched_tags.view_of(), mod_hash, fuzzy)
+            || (live.state.sorters[si].filters[idx].enabled
+                && live.state.sorters[si].filters[idx].kind == .ItemStack
+                && canon_hash != 0u64
+                && canon_hash != ikey
+                && (imeta == 0u32 || fuzzy)
+                && live.state.sorters[si].filters[idx].key_hash == canon_hash)
+        if hit {
+            let color: u8 = live.state.sorters[si].filters[idx].color
+            let sm: bool = live.state.sorters[si].filters[idx].size_mode
+            let lo: i64 = live.state.sorters[si].filters[idx].min_count.to_i64()
+            let hi: i64 = live.state.sorters[si].filters[idx].max_count.to_i64()
+            if live.state.sorters[si].filters[idx].allow_default {
+                matched_any_allow_default = true
+            }
+            if !sm || avail >= lo {
+                let cap: i64 = if sm { hi } else { 64i64 }
+                let clamped: i64 = if avail < cap { avail } else { cap }
+                let send_cnt: i64 = if live.state.sorters[si].single_item { 1i64 } else { clamped }
+                if rr {
+                    live.state.sorters[si].rr_index = ((idx + 1u64) % n).to_u32()
+                }
+                return .Some((idx.to_i32(), color, send_cnt))
+            }
+        }
+        step += 1u64
+    }
+    if live.state.sorters[si].auto_eject || matched_any_allow_default {
+        let send_cnt: i64 = if live.state.sorters[si].single_item { 1i64 } else if avail > 64i64 { 64i64 } else { avail }
+        let dc: u8 = live.state.sorters[si].default_color
+        let col: u8 = if dc > TRANSIT_COLOR_MAX { TRANSIT_COLOR_NONE } else { dc }
+        .Some((-1i32, col, send_cnt))
+    } else {
+        .None
+    }
+}
+
+priv fn mhk_sorter_face_allows(st: MekModState, dense: u32, face: u8, want_in: bool) -> bool {
+    if world_pool.SidePortTable.is_wrench_disabled(st.ports, dense, face) {
+        return false
+    }
+    if !mhk_block_has_explicit_port_cfg(st.ports, dense.to_u64()) {
+        return true
+    }
+    let km: u8 = world_pool.SidePortTable.get_kind_mask(st.ports, dense, face)
+    if (km & MEK_PORT_MASK_ITEM) == 0u8 {
+        return false
+    }
+    let pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, dense, face)
+    if want_in { world_pool.PortMode.can_input(pm) } else { world_pool.PortMode.can_output(pm) }
+}
+
+priv fn mhk_sorter_block_slot_count(st: MekModState, bk: MekBlockKind, pu: u64) -> u64 {
+    if bk == .Machine && pu < st.machines.output_inv.len() {
+        resource.Inventory.slot_count(st.machines.output_inv[pu])
+    } else if (bk == .PersonalChest || bk == .PersonalBarrel) && pu < st.personal_storages.len() {
+        resource.Inventory.slot_count(st.personal_storages[pu].inv)
+    } else if bk == .Bin && pu < st.bins.len() {
+        1u64
+    } else if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
+        resource.Inventory.slot_count(st.assemblicators[pu].outputs)
+    } else if bk == .DigitalMiner && pu < st.miner_out_invs.len() {
+        resource.Inventory.slot_count(st.miner_out_invs[pu])
+    } else {
+        0u64
+    }
+}
+
+priv fn mhk_sorter_probe_slot(st: MekModState, bk: MekBlockKind, pu: u64, slot: u64) -> (u64, i64) {
+    if bk == .Bin && pu < st.bins.len() {
+        let b: MekBinState = st.bins[pu]
+        if b.item_key != 0u64 && (b.count > 0i64 || b.tier >= 4u8) {
+            return (b.item_key, if b.tier >= 4u8 { 64i64 } else { b.count })
+        }
+        return (0u64, 0i64)
+    }
+    let sk: resource.ResourceStack = if bk == .Machine && pu < st.machines.output_inv.len() {
+        resource.Inventory.get(st.machines.output_inv[pu], slot)
+    } else if (bk == .PersonalChest || bk == .PersonalBarrel) && pu < st.personal_storages.len() {
+        resource.Inventory.get(st.personal_storages[pu].inv, slot)
+    } else if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
+        resource.Inventory.get(st.assemblicators[pu].outputs, slot)
+    } else if bk == .DigitalMiner && pu < st.miner_out_invs.len() {
+        resource.Inventory.get(st.miner_out_invs[pu], slot)
+    } else {
+        resource.stack_empty()
+    }
+    if resource.stack_is_empty(sk) { (0u64, 0i64) } else { (sk.key.bits, sk.amount) }
+}
+
+priv fn mhk_sorter_try_send_to_neighbors(
+    mut live: MekLiveState,
+    dense: u32,
+    pos: world_pool.DimPos,
+    src_face: u8,
+    ikey: u64,
+    wire_hash: u64,
+    wire_meta: u32,
+    send_cnt: i64,
+    color: u8,
+    can_fold_mek: bool,
+) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if send_cnt <= 0i64 {
+        return 0i64
+    }
+    let df: u8 = 0u8
+    while df < world_pool.FACE_COUNT {
+        if df != src_face && mhk_sorter_face_allows(live.state, dense, df, false) {
+            if world_pool.DimPos.offset(pos, df) is .Some(dp) {
+                if mmh_lookup_world(live.state, dp.dim, dp.x, dp.y, dp.z) is .Some((_, _, dbk, _, dpay)) {
+                    if can_fold_mek {
+                        let acc: i64 = mmh_insert_block_item_into(mut live.state, dbk, dpay.to_u64(), ikey, send_cnt, color, df)
+                        if acc > 0i64 {
+                            return acc
+                        }
+                    }
+                } else if wire_hash != 0u64 && wire_meta != MHK_DROP_META_ID_INVALID {
+                    let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, df, marrow.PORT_DOMAIN_ITEM)
+                    if mhk_nb_allows_insert(nb) {
+                        let sim: i64 = marrow.WorldWrite.port_insert(dp.dim, dp.x, dp.y, dp.z, nb.face, marrow.PORT_DOMAIN_ITEM, wire_hash, wire_meta, send_cnt, true)
+                        if sim > 0i64 {
+                            let acc: i64 = marrow.WorldWrite.port_insert(dp.dim, dp.x, dp.y, dp.z, nb.face, marrow.PORT_DOMAIN_ITEM, wire_hash, wire_meta, sim, false)
+                            if acc > 0i64 {
+                                return acc
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        df += 1u8
+    }
+    0i64
+}
+
+priv fn mhk_step_sorters_live(mut live: MekLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if live.state.sorters.len() == 0u64 {
+        return false
+    }
+    let sorter_ku: u16 = mek_block_kind_to_u16(.LogisticalSorter)
+    let matched_tags: Vec<u64> = Vec.new<u64>()
+    let changed: bool = false
+    let wn: u64 = live.state.world_pool.dense_kind.len()
+    let d: u64 = 0u64
+    while d < wn && d < live.state.world_payload.len() && d < live.state.world_pool.dense_pos.len() {
+        if live.state.world_pool.dense_kind[d] == sorter_ku {
+            let si: u64 = live.state.world_payload[d].to_u64()
+            if si < live.state.sorters.len() {
+                let pos: world_pool.DimPos = live.state.world_pool.dense_pos[d]
+                let rs_mode: u8 = live.state.sorters[si].redstone_mode
+                let rs_ok: bool = if rs_mode == world_pool.REDSTONE_IGNORE {
+                    true
+                } else {
+                    world_pool.redstone_allows(rs_mode, marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8)
+                }
+                if rs_ok {
+                    let dense: u32 = d.to_u32()
+                    let moved_any: bool = false
+                    let sf: u8 = 0u8
+                    while sf < world_pool.FACE_COUNT && !moved_any {
+                        if mhk_sorter_face_allows(live.state, dense, sf, true) {
+                            // 1. Drain any items pushed into the sorter's own PortBus inbox on face `sf`.
+                            let self_v: marrow.PortView = mhk_query_self_port(pos, sf, marrow.PORT_DOMAIN_ITEM)
+                            if self_v.present && self_v.amount > 0i64 && self_v.resource_hash != 0u64 && self_v.meta_id != MHK_DROP_META_ID_INVALID {
+                                let can_fold: bool = mmh_state_can_fold_item(mut live.state, self_v.resource_hash, self_v.meta_id)
+                                let rk: resource.ResourceKey = mhk_port_to_res_key(self_v.resource_hash, self_v.meta_id)
+                                let (wh, wm): (u64, u32) = mhk_canonical_item_hash_for(mut live.state, self_v.resource_hash, self_v.meta_id)
+                                if mhk_sorter_match_live(mut live, si, rk.bits, wh, wm, self_v.amount, mut matched_tags) is .Some((_, color, send_cnt)) {
+                                    let self_key: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, sf, marrow.PORT_DOMAIN_ITEM)
+                                    let acc: i64 = mhk_sorter_try_send_to_neighbors(mut live, dense, pos, sf, rk.bits, wh, wm, send_cnt, color, can_fold)
+                                    if acc > 0i64 {
+                                        if can_fold {
+                                            let _: bool = mmh_state_try_bind_item(mut live.state, self_v.resource_hash, self_v.meta_id)
+                                        }
+                                        let _: bool = mhk_sync_self_port_amount(self_key, self_v.resource_hash, self_v.meta_id, self_v.amount - acc)
+                                        moved_any = true
+                                        changed = true
+                                    }
+                                }
+                            }
+                            // 2. Pull from adjacent Mekanism block or external PortBus neighbor on face `sf`.
+                            if !moved_any {
+                                if world_pool.DimPos.offset(pos, sf) is .Some(sp) {
+                                    if mmh_lookup_world(live.state, sp.dim, sp.x, sp.y, sp.z) is .Some((_, _, sbk, _, spay)) {
+                                        let spu: u64 = spay.to_u64()
+                                        let scnt: u64 = mhk_sorter_block_slot_count(live.state, sbk, spu)
+                                        let islot: u64 = 0u64
+                                        while islot < scnt && !moved_any {
+                                            let (ikey, iamt): (u64, i64) = mhk_sorter_probe_slot(live.state, sbk, spu, islot)
+                                            if ikey != 0u64 && iamt > 0i64 {
+                                                let rk: resource.ResourceKey = resource.key_from_bits(ikey)
+                                                let (wh, wm): (u64, u32) = mhk_item_key_to_port(mut live.state, rk)
+                                                if mhk_sorter_match_live(mut live, si, ikey, wh, wm, iamt, mut matched_tags) is .Some((_, color, send_cnt)) {
+                                                    let acc: i64 = mhk_sorter_try_send_to_neighbors(mut live, dense, pos, sf, ikey, wh, wm, send_cnt, color, true)
+                                                    if acc > 0i64 {
+                                                        let _: i64 = mmh_extract_block_item(mut live.state, sbk, spu, islot, acc)
+                                                        moved_any = true
+                                                        changed = true
+                                                    }
+                                                }
+                                            }
+                                            islot += 1u64
+                                        }
+                                    } else {
+                                        let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, sf, marrow.PORT_DOMAIN_ITEM)
+                                        if mhk_nb_allows_extract(nb) && nb.meta_id != MHK_DROP_META_ID_INVALID {
+                                            let can_fold: bool = mmh_state_can_fold_item(mut live.state, nb.resource_hash, nb.meta_id)
+                                            let rk: resource.ResourceKey = mhk_port_to_res_key(nb.resource_hash, nb.meta_id)
+                                            let (wh, wm): (u64, u32) = mhk_canonical_item_hash_for(mut live.state, nb.resource_hash, nb.meta_id)
+                                            if mhk_sorter_match_live(mut live, si, rk.bits, wh, wm, nb.amount, mut matched_tags) is .Some((_, color, send_cnt)) {
+                                                let got: i64 = marrow.WorldWrite.port_extract(sp.dim, sp.x, sp.y, sp.z, nb.face, marrow.PORT_DOMAIN_ITEM, nb.resource_hash, nb.meta_id, send_cnt, false)
+                                                if got > 0i64 {
+                                                    let acc: i64 = mhk_sorter_try_send_to_neighbors(mut live, dense, pos, sf, rk.bits, wh, wm, got, color, can_fold)
+                                                    if acc > 0i64 && can_fold {
+                                                        let _: bool = mmh_state_try_bind_item(mut live.state, nb.resource_hash, nb.meta_id)
+                                                    }
+                                                    if acc < got {
+                                                        let rem: i64 = got - acc
+                                                        let ret: i64 = marrow.WorldWrite.port_insert(sp.dim, sp.x, sp.y, sp.z, nb.face, marrow.PORT_DOMAIN_ITEM, nb.resource_hash, nb.meta_id, rem, false)
+                                                        if ret < rem {
+                                                            let skey: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, sf, marrow.PORT_DOMAIN_ITEM)
+                                                            mhk_buf_list_push(mut live.port_saved_bufs, skey, nb.resource_hash, nb.meta_id, rem - ret)
+                                                        }
+                                                    }
+                                                    if acc > 0i64 {
+                                                        moved_any = true
+                                                        changed = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        sf += 1u8
+                    }
+                }
+            }
+        }
+        d += 1u64
+    }
+    changed
+}
+
+priv fn mhk_assemblicator_fill(mut live: MekLiveState) -> bool {
+    let .Some(aidx) = mhk_select_idx(live.state.assemblicators.len(), live.state.selected_id) else {
+        return false
+    }
+    let changed: bool = false
+    if live.state.assemblicators[aidx].has_formula {
+        // Stage 1 matching item from the 18-slot input buffer into each formula-aligned slot `0..9`
+        // while keeping every item inside `inputs` (slots 1..=9 of the ContainerSession are
+        // .GhostFilter template slots, so moving real items out of `inputs` would void them on close).
+        let g: u64 = 0u64
+        while g < ASM_GRID_SLOTS {
+            let want: u64 = live.state.assemblicators[aidx].formula_grid[g]
+            if want != 0u64 {
+                let cur: resource.ResourceStack = resource.Inventory.get(live.state.assemblicators[aidx].inputs, g)
+                let already_ok: bool = !resource.stack_is_empty(cur) && cur.key.bits == want
+                if !already_ok {
+                    // Find a donor slot with `want` (preferring overflow slots 9..18 or surplus > 1 in 0..9).
+                    let donor: u64 = ASM_INPUT_SLOTS
+                    let s: u64 = ASM_GRID_SLOTS
+                    while s < ASM_INPUT_SLOTS {
+                        let sk: resource.ResourceStack = resource.Inventory.get(live.state.assemblicators[aidx].inputs, s)
+                        if !resource.stack_is_empty(sk) && sk.key.bits == want {
+                            donor = s
+                            break
+                        }
+                        s += 1u64
+                    }
+                    if donor == ASM_INPUT_SLOTS {
+                        s = 0u64
+                        while s < ASM_GRID_SLOTS {
+                            if s != g {
+                                let sk: resource.ResourceStack = resource.Inventory.get(live.state.assemblicators[aidx].inputs, s)
+                                let min_keep: i64 = if live.state.assemblicators[aidx].formula_grid[s] == want { 1i64 } else { 0i64 }
+                                if !resource.stack_is_empty(sk) && sk.key.bits == want && sk.amount > min_keep {
+                                    donor = s
+                                    break
+                                }
+                            }
+                            s += 1u64
+                        }
+                    }
+                    if donor < ASM_INPUT_SLOTS {
+                        let slot_free: bool = resource.stack_is_empty(cur)
+                        if !slot_free {
+                            // Relocate mismatched item in slot `g` to an empty slot in 9..18 if available.
+                            let es: u64 = ASM_GRID_SLOTS
+                            while es < ASM_INPUT_SLOTS {
+                                if es != donor && resource.stack_is_empty(resource.Inventory.get(live.state.assemblicators[aidx].inputs, es)) {
+                                    let ex_c: resource.ResourceStack = resource.Inventory.extract_at(mut live.state.assemblicators[aidx].inputs, g, cur.amount, false)
+                                    let put_c: i64 = resource.Inventory.insert_at(mut live.state.assemblicators[aidx].inputs, es, ex_c.key, ex_c.amount, false)
+                                    if put_c < ex_c.amount {
+                                        let _: i64 = resource.Inventory.insert_at(mut live.state.assemblicators[aidx].inputs, g, ex_c.key, ex_c.amount - put_c, false)
+                                    } else {
+                                        slot_free = true
+                                    }
+                                    break
+                                }
+                                es += 1u64
+                            }
+                        }
+                        if slot_free {
+                            let ex: resource.ResourceStack = resource.Inventory.extract_at(mut live.state.assemblicators[aidx].inputs, donor, 1i64, false)
+                            if ex.amount == 1i64 {
+                                let put: i64 = resource.Inventory.insert_at(mut live.state.assemblicators[aidx].inputs, g, ex.key, 1i64, false)
+                                if put == 1i64 {
+                                    changed = true
+                                } else {
+                                    let _: i64 = resource.Inventory.insert_at(mut live.state.assemblicators[aidx].inputs, donor, ex.key, 1i64, false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            g += 1u64
+        }
+    } else if !asm_grid_has_non_empty(live.state.assemblicators[aidx].formula_grid) {
+        // No encoded formula yet: populate the draft 3x3 ghost grid from input buffer slots 0..9 without consuming stock.
+        let g: u64 = 0u64
+        while g < ASM_GRID_SLOTS {
+            let sk: resource.ResourceStack = resource.Inventory.get(live.state.assemblicators[aidx].inputs, g)
+            if !resource.stack_is_empty(sk) {
+                live.state.assemblicators[aidx].formula_grid[g] = sk.key.bits
+                changed = true
+            }
+            g += 1u64
+        }
+    }
+    if live.state.ui.has_active_session && live.state.active_screen == .Assemblicator {
+        let g: u64 = 0u64
+        while g < ASM_GRID_SLOTS {
+            let want: u64 = live.state.assemblicators[aidx].formula_grid[g]
+            let prev: storage.SlotStack = storage.ContainerSession.get_slot(live.state.ui.active_session, MSE_ASM_SLOT_GRID_START + g.to_u16())
+            let next: storage.SlotStack = if want == 0u64 {
+                storage.SlotStack.empty()
+            } else {
+                storage.SlotStack.new(want, 1i32, 1i32, 0u32)
+            }
+            if prev.item_hash != next.item_hash || prev.count != next.count {
+                let _: bool = storage.ContainerSession.set_slot(mut live.state.ui.active_session, MSE_ASM_SLOT_GRID_START + g.to_u16(), next)
+                changed = true
+            }
+            g += 1u64
+        }
+        mmh_refresh_open_session_machine_slots(mut live.state)
+    }
+    changed
+}
 priv fn mhk_clear_qio_redstone_at(
     mut live: MekLiveState,
     pos: world_pool.DimPos,
@@ -15450,6 +16056,8 @@ priv fn mhk_sync_gui_variant(mut live: MekLiveState) -> Option<MekGuiSdkVariant>
                 live.gui_sdk.heater_target_text = "${fe}"
             } else if bk == .QioRedstoneAdapter && pu < live.state.qio_nodes.rate_or_threshold.len() {
                 live.gui_sdk.qio_adapter_threshold = live.state.qio_nodes.rate_or_threshold[pu]
+            } else if bk == .LogisticalSorter && pu < live.state.sorters.len() {
+                live.gui_sdk.sorter_fuzzy = live.state.sorters[pu].fuzzy
             }
         }
     }
@@ -16399,10 +17007,14 @@ pub fn mek_apply_gui_sdk_action(
             changed = true
         },
         .AssemblicatorAction => {
-            if act.index == 2u8 || act.index == 3u8 {
-                let _: u32 = mek_ensure_recipes(mut live.state)
+            if act.index == 1u8 {
+                changed = mhk_assemblicator_fill(mut live)
+            } else {
+                if act.index == 2u8 || act.index == 3u8 {
+                    let _: u32 = mek_ensure_recipes(mut live.state)
+                }
+                changed = true
             }
-            changed = true
         },
         .OredictionificatorAction => {
             changed = mhk_apply_oredict_action(mut live, act)
@@ -16479,7 +17091,12 @@ pub fn mek_apply_gui_sdk_action(
             }
         },
         .SorterAction => {
-            if act.index == 3u8 {
+            if act.index == 2u8 {
+                live.gui_sdk.sorter_fuzzy = act.flag
+                if mhk_select_idx(live.state.sorters.len(), live.state.selected_id) is .Some(sidx) {
+                    live.state.sorters[sidx].fuzzy = act.flag
+                }
+            } else if act.index == 3u8 {
                 if mhk_select_idx(live.state.sorters.len(), live.state.selected_id) is .Some(sidx) {
                     let si: i32 = live.state.ui.sorter_selected_idx
                     if si >= 0i32 && si.to_u64() < live.state.sorters[sidx].filters.len() {
@@ -17224,6 +17841,8 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     }
     let prev_spilled: u64 = live.state.transmitters.pending_spilled.len()
     let heater_primed: bool = mhk_prime_fuelwood_heaters_live(mut live)
+    let div_changed: bool = mhk_sync_diversion_redstone(mut live.state)
+    mhk_sync_live_redstone_power(mut live.state)
     mmh_on_server_tick_inner(mut live.state, false, false)
     let tick: u64 = live.state.tick
     mhk_sync_qio_adapter_redstone(mut live)
@@ -17236,6 +17855,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
         mhk_refresh_qio_craft_output(mut live, craft_dim)
     }
     let cube_changed: bool = mhk_step_energy_cubes_live(mut live)
+    let sorter_changed: bool = mhk_step_sorters_live(mut live)
     let miner_changed: bool = mhk_step_miners_live(mut live)
     let laser_changed: bool = mhk_step_lasers_live(mut live)
     let util_changed: bool = mhk_step_utilities_live(mut live)
@@ -17267,6 +17887,8 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     }
     if moved > 0u32
         || cube_changed
+        || div_changed
+        || sorter_changed
         || miner_changed
         || laser_changed
         || util_changed

@@ -5758,8 +5758,11 @@ priv fn mgs_render_sorter(
         if has { st.sorters[sidx].single_item = n_s }
         let a: MekGuiSdkAction = mgs_act(.SorterAction); a.index = 1u8; a.flag = n_s; act = mgs_pick(act, a)
     }
-    let n_fz: bool = kit_vanilla.mc_toggle_sdk(th, "mgs.sort.fuzzy", "Fuz", sdk.sorter_fuzzy, marrow.rect(ox + 8.0f32, oy + 64.0f32, 46.0f32, 12.0f32))
-    if n_fz != sdk.sorter_fuzzy {
+    let fz_on: bool = if has { st.sorters[sidx].fuzzy } else { sdk.sorter_fuzzy }
+    sdk.sorter_fuzzy = fz_on
+    let n_fz: bool = kit_vanilla.mc_toggle_sdk(th, "mgs.sort.fuzzy", "Fuz", fz_on, marrow.rect(ox + 8.0f32, oy + 64.0f32, 46.0f32, 12.0f32))
+    if n_fz != fz_on {
+        if has { st.sorters[sidx].fuzzy = n_fz }
         sdk.sorter_fuzzy = n_fz
         let a: MekGuiSdkAction = mgs_act(.SorterAction); a.index = 2u8; a.flag = n_fz; act = mgs_pick(act, a)
     }
