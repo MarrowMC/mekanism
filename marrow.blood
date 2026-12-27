@@ -31,5 +31,6 @@ Mod {
         .ItemAction,
         .LivingDeath,
     ]
+    namespaces: ["mekanism", "mekanism_dir6", "mekanismgenerators"]
     deps: []
 }
