@@ -972,8 +972,10 @@ pub struct MekModState {
     pub utilities: Vec<MekUtilityBlockState>,
     /// 27-slot output inventories aligned with `miners` for `step_mine`.
     pub miner_out_invs: Vec<resource.Inventory>,
-    /// Optional override mined-item `ResourceKey.bits` aligned with `miners` (`0` = cobblestone).
+    /// Optional override mined-item `ResourceKey.bits` aligned with `miners` (`0` = rolled block loot / cobblestone offline).
     pub miner_drop_keys: Vec<u64>,
+    /// Rich per-miner `MinerFilter` lists (`Tag`, `ItemStack`, `ModId`, `Material`, `BlockState`) aligned with `miners`.
+    pub miner_filters: Vec<Vec<MinerFilter>>,
     /// Cached redstone output strength (`0..=15`) aligned with `qio_nodes` for `QioRedstoneAdapter`.
     pub qio_adapter_signals: Vec<u8>,
     priv canonical_item_hashes: Map<u32, u64>,
@@ -1881,6 +1883,7 @@ pub fn MekModState.new() -> MekModState {
         utilities: Vec.new<MekUtilityBlockState>(),
         miner_out_invs: Vec.new<resource.Inventory>(),
         miner_drop_keys: Vec.new<u64>(),
+        miner_filters: Vec.new<Vec<MinerFilter>>(),
         qio_adapter_signals: Vec.new<u8>(),
         canonical_item_hashes: Map.new<u32, u64>(),
         canonical_seeded_ids: Set.new<u32>(),
@@ -2011,6 +2014,7 @@ pub fn MekModState.with_demo() -> MekModState {
     miner.found_queue.push(pack_block_pos(2i32, 12i32, 1i32))
     st.miners.push(move miner)
     mmh_ensure_miner_buffers(mut st)
+    let _: bool = miner_add_rich_filter(mut st.miner_filters[0u64], MinerFilter.new(.Tag, prim.id_hash_full("c:ores")), MINER_MAX_FILTERS)
     st.ui.miner_filter_labels.push("Tag: ores")
 
     // QIO Manager with public "Main" and private "Ore" frequencies.
@@ -4025,6 +4029,7 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                 st.miners.push(MinerState.new(MinerConfig.default()))
                 st.miner_out_invs.push(resource.Inventory.new(MMH_MINER_INV_SLOTS, 64i64))
                 st.miner_drop_keys.push(0u64)
+                st.miner_filters.push(Vec.new<MinerFilter>())
                 idx
             } else if kind == .FormulaicAssemblicator {
                 let idx: u32 = st.assemblicators.len().to_u32()
@@ -4156,6 +4161,7 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                     let _: Option<MinerState> = try { .Some(st.miners.pop()?) } catch { std.NotFound { .. } => .None }
                     let _: Option<resource.Inventory> = try { .Some(st.miner_out_invs.pop()?) } catch { std.NotFound { .. } => .None }
                     let _: Option<u64> = try { .Some(st.miner_drop_keys.pop()?) } catch { std.NotFound { .. } => .None }
+                    let _: Option<Vec<MinerFilter>> = try { .Some(st.miner_filters.pop()?) } catch { std.NotFound { .. } => .None }
                 } else if kind == .FormulaicAssemblicator {
                     let _: Option<FormulaicAssemblicator> = try { .Some(st.assemblicators.pop()?) } catch { std.NotFound { .. } => .None }
                 } else if kind == .RadioactiveWasteBarrel {
@@ -4871,6 +4877,9 @@ pub fn mek_on_block_break(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32)
                 }
                 if pu < st.miner_drop_keys.len() {
                     let _: Option<u64> = try { .Some(st.miner_drop_keys.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
+                }
+                if pu < st.miner_filters.len() {
+                    let _: Option<Vec<MinerFilter>> = try { .Some(st.miner_filters.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
                 }
                 let last: u64 = st.miners.len() - 1u64
                 let _: Option<MinerState> = try { .Some(st.miners.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
@@ -6025,6 +6034,9 @@ priv fn mmh_ensure_miner_buffers(mut st: MekModState) {
     while st.miner_drop_keys.len() < n {
         st.miner_drop_keys.push(0u64)
     }
+    while st.miner_filters.len() < n {
+        st.miner_filters.push(Vec.new<MinerFilter>())
+    }
 }
 
 priv fn mmh_step_miners(mut st: MekModState) {
@@ -6081,6 +6093,16 @@ priv fn mmh_probe_block_item(st: MekModState, bk: MekBlockKind, pu: u64) -> (u64
             }
             s += 1u64
         }
+    } else if bk == .DigitalMiner && pu < st.miner_out_invs.len() {
+        let slots: u64 = resource.Inventory.slot_count(st.miner_out_invs[pu])
+        let s: u64 = 0u64
+        while s < slots {
+            let sk: resource.ResourceStack = resource.Inventory.get(st.miner_out_invs[pu], s)
+            if !resource.stack_is_empty(sk) {
+                return (sk.key.bits, sk.amount, s)
+            }
+            s += 1u64
+        }
     }
     (0u64, 0i64, 0u64)
 }
@@ -6103,6 +6125,9 @@ priv fn mmh_extract_block_item(mut st: MekModState, bk: MekBlockKind, pu: u64, s
     }
     if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
         return resource.Inventory.extract_at(mut st.assemblicators[pu].outputs, slot, amount, false).amount
+    }
+    if bk == .DigitalMiner && pu < st.miner_out_invs.len() {
+        return resource.Inventory.extract_at(mut st.miner_out_invs[pu], slot, amount, false).amount
     }
     0i64
 }
@@ -6978,6 +7003,10 @@ priv fn mmh_step_utilities(mut st: MekModState) {
 
 /// Advances all unified Mekanism server-side subsystems by one deterministic tick.
 pub fn mek_on_server_tick(mut st: MekModState) {
+    mmh_on_server_tick_inner(mut st, true)
+}
+
+priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool) {
     st.tick = prim.sat_add_u64(st.tick, 1u64)
     st.env.world_tick = st.tick
 
@@ -7074,7 +7103,9 @@ pub fn mek_on_server_tick(mut st: MekModState) {
         thermo.RadiationField.decay_entities(mut st.radiation, MMH_RAD_KEEP_PPM, 1u32)
     }
 
-    mmh_step_miners(mut st)
+    if step_miners {
+        mmh_step_miners(mut st)
+    }
     mmh_step_qio_nodes(mut st)
     mmh_step_sorters(mut st)
     mmh_step_entangloporters(mut st)
@@ -7485,17 +7516,18 @@ pub fn mek_on_hud_2d(mut st: MekModState, mut ctx: ui.UiContext) needs { marrow.
                 }
                 let next_min: i16 = mmh_clamp_i32_to_i16(act.min_y)
                 let next_max: i16 = mmh_clamp_i32_to_i16(act.max_y)
-                let bounds_changed: bool = st.miners[idx].config.radius != act.radius
+                let scan_changed: bool = st.miners[idx].config.radius != act.radius
                     || st.miners[idx].config.min_y != next_min
                     || st.miners[idx].config.max_y != next_max
+                    || st.miners[idx].config.inverse_mode != act.inverse_mode
                 st.miners[idx].config.radius = act.radius
                 st.miners[idx].config.min_y = next_min
                 st.miners[idx].config.max_y = next_max
-                if bounds_changed {
-                    st.miners[idx].total_sections = MinerConfig.total_sections(st.miners[idx].config)
-                }
                 st.miners[idx].config.silk_touch = act.silk_touch
                 st.miners[idx].config.inverse_mode = act.inverse_mode
+                if scan_changed {
+                    MinerState.reset_scan(mut st.miners[idx], false)
+                }
                 st.miners[idx].config.auto_pull = act.auto_pull
                 st.miners[idx].config.auto_eject = act.auto_eject
             }
@@ -7827,6 +7859,8 @@ priv fn mmh_screen_has_backing(st: MekModState, scr: MekScreenRef) -> bool {
                 mmh_find_machine_idx(st.machines, st.selected_id, true) != MMH_INDEX_NONE
             } else if sid == .EnergyCube {
                 mmh_select_idx(st.energy_cubes.cubes.len(), st.selected_id) != MMH_INDEX_NONE
+            } else if sid == .DigitalMiner {
+                mmh_select_idx(st.miners.len(), st.selected_id) != MMH_INDEX_NONE
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 mmh_find_machine_idx(st.machines, st.selected_id, false) != MMH_INDEX_NONE
             } else {
@@ -7856,6 +7890,8 @@ priv fn mmh_is_session_slot_backed(st: MekModState, slot_id: u16) -> bool {
             } else if sid == .EnergyCube {
                 let sem: MekSemanticSlots = mek_screen_semantic_slots(.EnergyCube)
                 sem.input == .Some(slot_id) || sem.output == .Some(slot_id)
+            } else if sid == .DigitalMiner {
+                slot_id < MMH_MINER_INV_SLOTS.to_u16()
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
                 sem.input == .Some(slot_id)
@@ -8182,6 +8218,20 @@ priv fn mmh_pull_active_machine_slots(mut st: MekModState, scr: MekScreenRef, in
                         mmh_sync_slot_if_changed(mut st.ui.active_session, ds, s)
                     }
                 }
+            } else if sid == .DigitalMiner {
+                mmh_ensure_miner_buffers(mut st)
+                let idx: u64 = mmh_select_idx(st.miners.len(), st.selected_id)
+                if idx != MMH_INDEX_NONE && idx < st.miner_out_invs.len() {
+                    st.ui.active_session_has_backing = true
+                    let mi: u64 = 0u64
+                    while mi < MMH_MINER_INV_SLOTS {
+                        let rs: resource.ResourceStack = resource.Inventory.get(st.miner_out_invs[idx], mi)
+                        let ms: u16 = mi.to_u16()
+                        let ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.item_max_stacks, st.ui.active_session, ms, rs)
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, ms, ss)
+                        mi += 1u64
+                    }
+                }
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
                 if idx != MMH_INDEX_NONE {
@@ -8329,6 +8379,19 @@ priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                         let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, ds)
                         let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
                         resource.Inventory.set(mut st.energy_cubes.charge_inv[idx], 1u64, rs)
+                    }
+                }
+            } else if sid == .DigitalMiner {
+                mmh_ensure_miner_buffers(mut st)
+                let idx: u64 = mmh_select_idx(st.miners.len(), st.selected_id)
+                if idx != MMH_INDEX_NONE && idx < st.miner_out_invs.len() {
+                    st.ui.active_session_has_backing = true
+                    let mi: u64 = 0u64
+                    while mi < MMH_MINER_INV_SLOTS {
+                        let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, mi.to_u16())
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.miner_out_invs[idx], mi, rs)
+                        mi += 1u64
                     }
                 }
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
@@ -8652,6 +8715,8 @@ priv fn mmh_is_session_slot_folded_backed(st: MekModState, scr: MekScreenRef, sl
             } else if sid == .EnergyCube {
                 let sem: MekSemanticSlots = mek_screen_semantic_slots(.EnergyCube)
                 sem.input == .Some(slot_id) || sem.output == .Some(slot_id)
+            } else if sid == .DigitalMiner {
+                slot_id < MMH_MINER_INV_SLOTS.to_u16()
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
                 sem.input == .Some(slot_id)
@@ -9842,6 +9907,9 @@ priv fn mmh_resync_companion_pools_after_load(mut st: MekModState, from_mtlv: bo
     }
     if !from_mtlv || st.miner_drop_keys.len() == 0u64 {
         st.miner_drop_keys.clear()
+    }
+    if !from_mtlv || st.miner_filters.len() == 0u64 {
+        st.miner_filters.clear()
     }
     mmh_ensure_miner_buffers(mut st)
     st.qio_adapter_signals.clear()

@@ -1388,3 +1388,362 @@ pub fn LogisticalSorterState.step_transfer(
     }
     (0i64, TRANSIT_COLOR_NONE)
 }
+
+/// Maximum number of rich `MinerFilter` entries stored on one Digital Miner (`64`).
+pub const MINER_MAX_FILTERS: u64 = SORTER_MAX_FILTERS
+
+/// Encoded byte width of one `MinerFilter` record inside `miner_encode_filter_list`.
+pub const MINER_FILTER_WIRE_BYTES: u64 = 16u64
+
+/// Exact chunk-section scan grid for a placed Digital Miner anchored at `(mx, mz)`.
+@derive(Copy, Eq)
+pub struct MinerScanGrid {
+    /// Inclusive minimum world X coordinate.
+    pub min_x: i32,
+    /// Inclusive maximum world X coordinate.
+    pub max_x: i32,
+    /// Inclusive minimum world Y coordinate.
+    pub min_y: i32,
+    /// Inclusive maximum world Y coordinate.
+    pub max_y: i32,
+    /// Inclusive minimum world Z coordinate.
+    pub min_z: i32,
+    /// Inclusive maximum world Z coordinate.
+    pub max_z: i32,
+    /// Starting chunk X coordinate (`floor_div(min_x, 16)`).
+    pub cx0: i32,
+    /// Starting chunk Z coordinate (`floor_div(min_z, 16)`).
+    pub cz0: i32,
+    /// Starting section Y coordinate (`floor_div(min_y, 16)`).
+    pub sy0: i32,
+    /// Number of chunks along X (`>= 1`).
+    pub nx: u32,
+    /// Number of chunks along Z (`>= 1`).
+    pub nz: u32,
+    /// Number of `16`-block sections along Y (`>= 1`).
+    pub ny: u32,
+    /// Total `16x16x16` chunk sections in the grid (`nx * nz * ny`).
+    pub total: u32,
+}
+
+/// Clears the miner's scan cursor, queued positions, and tick accumulator, and
+/// recomputes `total_sections` from `st.config`. Stops the miner when `stop` is `true`.
+pub fn MinerState.reset_scan(mut st: MinerState, stop: bool) {
+    if stop {
+        st.running = false
+    }
+    st.scanned_sections = 0u32
+    st.found_queue.clear()
+    st.tick_acc = 0u32
+    st.sections_scanned_this_tick = 0u8
+    st.total_sections = MinerConfig.total_sections(st.config)
+}
+
+/// Computes the exact chunk-section grid covering `cfg` centered on `(mx, mz)`,
+/// clamped to `prim.BLOCK_POS_*` and `[world_min_y, world_max_y]`.
+pub fn miner_block_bounds_grid(
+    cfg: MinerConfig,
+    mx: i32,
+    mz: i32,
+    world_min_y: i32,
+    world_max_y: i32,
+) -> Option<MinerScanGrid> {
+    let r: i64 = MinerConfig.clamped_radius(cfg).to_i64()
+    let xz_min: i64 = prim.BLOCK_POS_XZ_MIN.to_i64()
+    let xz_max: i64 = prim.BLOCK_POS_XZ_MAX.to_i64()
+    let raw_x0: i64 = mx.to_i64() - r
+    let raw_x1: i64 = mx.to_i64() + r
+    let raw_z0: i64 = mz.to_i64() - r
+    let raw_z1: i64 = mz.to_i64() + r
+    let x0: i64 = if raw_x0 < xz_min { xz_min } else { raw_x0 }
+    let x1: i64 = if raw_x1 > xz_max { xz_max } else { raw_x1 }
+    let z0: i64 = if raw_z0 < xz_min { xz_min } else { raw_z0 }
+    let z1: i64 = if raw_z1 > xz_max { xz_max } else { raw_z1 }
+    if x0 > x1 || z0 > z1 {
+        return .None
+    }
+    let cfg_lo: i32 = cfg.min_y.to_i32()
+    let cfg_hi: i32 = cfg.max_y.to_i32()
+    if cfg_lo > cfg_hi {
+        return .None
+    }
+    let w_lo: i32 = if world_min_y < prim.BLOCK_POS_Y_MIN { prim.BLOCK_POS_Y_MIN } else { world_min_y }
+    let w_hi: i32 = if world_max_y > prim.BLOCK_POS_Y_MAX { prim.BLOCK_POS_Y_MAX } else { world_max_y }
+    let y0: i32 = if cfg_lo < w_lo { w_lo } else { cfg_lo }
+    let y1: i32 = if cfg_hi > w_hi { w_hi } else { cfg_hi }
+    if y0 > y1 {
+        return .None
+    }
+    let min_x: i32 = x0.to_i32()
+    let max_x: i32 = x1.to_i32()
+    let min_z: i32 = z0.to_i32()
+    let max_z: i32 = z1.to_i32()
+    let cx0: i32 = prim.floor_div_i32(min_x, 16i32)
+    let cx1: i32 = prim.floor_div_i32(max_x, 16i32)
+    let cz0: i32 = prim.floor_div_i32(min_z, 16i32)
+    let cz1: i32 = prim.floor_div_i32(max_z, 16i32)
+    let sy0: i32 = prim.floor_div_i32(y0, 16i32)
+    let sy1: i32 = prim.floor_div_i32(y1, 16i32)
+    let nx: u32 = (cx1 - cx0).to_u32() + 1u32
+    let nz: u32 = (cz1 - cz0).to_u32() + 1u32
+    let ny: u32 = (sy1 - sy0).to_u32() + 1u32
+    let total_u64: u64 = nx.to_u64() * nz.to_u64() * ny.to_u64()
+    let total: u32 = if total_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { total_u64.to_u32() }
+    .Some(MinerScanGrid {
+        min_x: min_x,
+        max_x: max_x,
+        min_y: y0,
+        max_y: y1,
+        min_z: min_z,
+        max_z: max_z,
+        cx0: cx0,
+        cz0: cz0,
+        sy0: sy0,
+        nx: nx,
+        nz: nz,
+        ny: ny,
+        total: total,
+    })
+}
+
+/// Strips any trailing `[k=v,...]` block-state property suffix from `name`.
+pub fn miner_strip_block_state_props(name: str) -> str {
+    let idx_opt: Option<u64> = try { .Some(name.find("[")?) } catch { std.NotFound { .. } => .None }
+    match idx_opt {
+        .Some(i) => name[0u64..i].clone(),
+        .None => name.clone(),
+    }
+}
+
+/// Returns the namespace portion of a `ns:path` block ID, or `"minecraft"` when omitted.
+pub fn miner_block_namespace(base_name: str) -> str {
+    let idx_opt: Option<u64> = try { .Some(base_name.find(":")?) } catch { std.NotFound { .. } => .None }
+    match idx_opt {
+        .Some(i) => base_name[0u64..i].clone(),
+        .None => "minecraft",
+    }
+}
+
+/// Returns `true` for air, fluid, portal, and unbreakable vanilla block IDs that a Digital Miner must skip.
+pub fn miner_is_unmineable_name(base_name: str) -> bool {
+    base_name == "minecraft:air"
+        || base_name == "minecraft:cave_air"
+        || base_name == "minecraft:void_air"
+        || base_name == "minecraft:bedrock"
+        || base_name == "minecraft:barrier"
+        || base_name == "minecraft:end_portal"
+        || base_name == "minecraft:end_portal_frame"
+        || base_name == "minecraft:end_gateway"
+        || base_name == "minecraft:nether_portal"
+        || base_name == "minecraft:command_block"
+        || base_name == "minecraft:chain_command_block"
+        || base_name == "minecraft:repeating_command_block"
+        || base_name == "minecraft:structure_block"
+        || base_name == "minecraft:structure_void"
+        || base_name == "minecraft:jigsaw"
+        || base_name == "minecraft:light"
+        || base_name == "minecraft:moving_piston"
+        || base_name == "minecraft:water"
+        || base_name == "minecraft:lava"
+        || base_name == "minecraft:bubble_column"
+        || base_name == "minecraft:reinforced_deepslate"
+        || base_name == "minecraft:test_block"
+        || base_name == "minecraft:test_instance_block"
+}
+
+/// Returns a coarse material category name (`"ore"`, `"stone"`, `"dirt"`, `"wood"`, `"sand"`,
+/// `"metal"`, `"glass"`, `"nether"`, `"end"`, or `""`) derived from a `ns:path` block ID.
+pub fn miner_material_name(base_name: str) -> str {
+    let idx_opt: Option<u64> = try { .Some(base_name.find(":")?) } catch { std.NotFound { .. } => .None }
+    let path: str = match idx_opt {
+        .Some(i) => base_name[(i + 1u64)..base_name.len()].clone(),
+        .None => base_name.clone(),
+    }
+    if path.ends_with("_ore") || path == "ancient_debris" {
+        return "ore"
+    }
+    if path.ends_with("_log") || path.ends_with("_wood") || path.ends_with("_planks")
+        || path.ends_with("_stem") || path.ends_with("_hyphae")
+    {
+        return "wood"
+    }
+    if path.contains("dirt") || path == "grass_block" || path == "podzol"
+        || path == "mycelium" || path == "mud" || path == "clay" || path == "farmland"
+    {
+        return "dirt"
+    }
+    if (path.contains("sand") && !path.contains("sandstone")) || path == "gravel" {
+        return "sand"
+    }
+    if path.contains("glass") {
+        return "glass"
+    }
+    if path == "iron_block" || path == "gold_block" || path == "copper_block"
+        || path == "netherite_block" || path == "block_osmium" || path == "block_steel"
+        || path == "block_tin" || path == "block_lead" || path == "block_uranium"
+        || path == "block_bronze"
+    {
+        return "metal"
+    }
+    if path == "netherrack" || path.contains("basalt") || path.contains("blackstone")
+        || path == "soul_soil" || path.starts_with("nether_")
+    {
+        return "nether"
+    }
+    if path.contains("end_stone") || path.contains("purpur") {
+        return "end"
+    }
+    if path.contains("stone") || path.contains("deepslate") || path.contains("granite")
+        || path.contains("diorite") || path.contains("andesite") || path.contains("tuff")
+        || path == "calcite" || path.contains("obsidian") || path.contains("terracotta")
+    {
+        return "stone"
+    }
+    ""
+}
+
+/// Normalizes a GUI filter button kind (`0` Tag, `1` Item, `2` Mod, `3` Material) and user text
+/// into `(MinerFilterKind, normalized_label, canonical_hash)`.
+pub fn miner_normalize_filter_spec(gui_kind: u8, raw: str) -> (MinerFilterKind, str, u64) {
+    let trimmed: str = raw.trim()
+    let k: u8 = gui_kind % 4u8
+    if k == 0u8 {
+        let stripped: str = if trimmed.starts_with("#") {
+            trimmed[1u64..trimmed.len()].clone()
+        } else {
+            trimmed
+        }
+        let norm: str = if stripped.is_empty() {
+            "c:ores"
+        } else if stripped.contains(":") {
+            stripped
+        } else {
+            "c:${stripped}"
+        }
+        let h: u64 = prim.id_hash_full(norm)
+        return (.Tag, norm, h)
+    }
+    if k == 1u8 {
+        let norm: str = if trimmed.is_empty() {
+            "minecraft:iron_ore"
+        } else if trimmed.contains(":") {
+            trimmed
+        } else {
+            "minecraft:${trimmed}"
+        }
+        let h: u64 = prim.id_hash_full(norm)
+        return (.ItemStack, norm, h)
+    }
+    if k == 2u8 {
+        let norm: str = if trimmed.is_empty() {
+            "mekanism"
+        } else {
+            let c_opt: Option<u64> = try { .Some(trimmed.find(":")?) } catch { std.NotFound { .. } => .None }
+            match c_opt {
+                .Some(i) => if i > 0u64 { trimmed[0u64..i].clone() } else { "mekanism" },
+                .None => trimmed,
+            }
+        }
+        let h: u64 = prim.id_hash_full(norm)
+        return (.ModId, norm, h)
+    }
+    let mat_norm: str = if trimmed.is_empty() {
+        "stone"
+    } else if trimmed.contains(":") {
+        let m: str = miner_material_name(miner_strip_block_state_props(trimmed))
+        if m.is_empty() { trimmed } else { m }
+    } else {
+        trimmed
+    }
+    let mh: u64 = prim.id_hash_full(mat_norm)
+    (.Material, mat_norm, mh)
+}
+
+/// Appends `f` to `list` if no existing entry shares `(f.kind, f.hash_or_state)` and `list.len() < max_len`.
+pub fn miner_add_rich_filter(mut list: Vec<MinerFilter>, f: MinerFilter, max_len: u64) -> bool {
+    if f.hash_or_state == 0u64 || list.len() >= max_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].kind == f.kind && list[i].hash_or_state == f.hash_or_state {
+            return false
+        }
+        i += 1u64
+    }
+    list.push(f)
+    true
+}
+
+/// Removes the entry at `idx` from `list` while preserving the order of remaining filters.
+pub fn miner_remove_rich_filter_at(mut list: Vec<MinerFilter>, idx: u64) -> bool {
+    let n: u64 = list.len()
+    if idx >= n {
+        return false
+    }
+    let i: u64 = idx
+    while i + 1u64 < n {
+        list[i] = list[i + 1u64]
+        i += 1u64
+    }
+    let _: Option<MinerFilter> = try { .Some(list.pop()?) } catch { std.NotFound { .. } => .None }
+    true
+}
+
+/// Encodes a slice of `MinerFilter` records into packed 16-byte little-endian entries.
+pub fn miner_encode_filter_list(list: [MinerFilter]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(list.len() * MINER_FILTER_WIRE_BYTES)
+    let i: u64 = 0u64
+    while i < list.len() {
+        let f: MinerFilter = list[i]
+        let flags: u8 = (if f.requires_replacement { 1u8 } else { 0u8 })
+            | (if f.enabled { 2u8 } else { 0u8 })
+        out.push_byte(MinerFilterKind.to_u8(f.kind))
+        out.push_byte(flags)
+        out.push_u16_le(0u16)
+        out.push_u32_le(f.replace_state)
+        out.push_u64_le(f.hash_or_state)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and validates packed 16-byte `MinerFilter` entries written by `miner_encode_filter_list`.
+pub fn miner_decode_filter_list(raw: [u8], max_len: u64) -> Option<Vec<MinerFilter>> {
+    if (raw.len() % MINER_FILTER_WIRE_BYTES) != 0u64 {
+        return .None
+    }
+    let count: u64 = raw.len() / MINER_FILTER_WIRE_BYTES
+    if count > max_len {
+        return .None
+    }
+    let out: Vec<MinerFilter> = Vec.with_capacity<MinerFilter>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = i * MINER_FILTER_WIRE_BYTES
+        let .Some(kind) = MinerFilterKind.from_u8(raw[off]) else {
+            return .None
+        }
+        let flags: u8 = raw[off + 1u64]
+        if (flags & 0xFCu8) != 0u8 {
+            return .None
+        }
+        if wire.get_u16_le(raw, off + 2u64) != 0u16 {
+            return .None
+        }
+        let rep: u32 = wire.get_u32_le(raw, off + 4u64)
+        let h: u64 = wire.get_u64_le(raw, off + 8u64)
+        if h == 0u64 {
+            return .None
+        }
+        out.push(MinerFilter {
+            kind: kind,
+            hash_or_state: h,
+            requires_replacement: (flags & 1u8) != 0u8,
+            replace_state: rep,
+            enabled: (flags & 2u8) != 0u8,
+        })
+        i += 1u64
+    }
+    .Some(out)
+}

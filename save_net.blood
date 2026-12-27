@@ -930,7 +930,7 @@ priv fn msn_is_known_top_tag(tag: u16) -> bool {
         || (tag >= 10u16 && tag <= 22u16)
         || (tag >= 30u16 && tag <= 36u16)
         || (tag >= 40u16 && tag <= 54u16)
-        || (tag >= 60u16 && tag <= 75u16)
+        || (tag >= 60u16 && tag <= 76u16)
 }
 
 priv fn msn_all_le_6(a: [u8; 6], max_v: u8) -> bool {
@@ -2422,20 +2422,22 @@ pub fn apply_mek_c2s(mut st: MekModState, pkt: MekC2sPacket, expected_rev: u32) 
                 return false
             }
             let clamped_r: u8 = msn_clamp_u8(radius, MINER_MIN_RADIUS, MINER_MAX_RADIUS)
-            let bounds_changed: bool = st.miners[idx].config.radius != clamped_r
+            let scan_changed: bool = st.miners[idx].config.radius != clamped_r
                 || st.miners[idx].config.min_y != min_y
                 || st.miners[idx].config.max_y != max_y
+                || st.miners[idx].config.inverse_mode != inverse_mode
+                || st.miners[idx].config.replace_state != replace_state
             st.miners[idx].config.radius = clamped_r
             st.miners[idx].config.min_y = min_y
             st.miners[idx].config.max_y = max_y
-            if bounds_changed {
-                st.miners[idx].total_sections = MinerConfig.total_sections(st.miners[idx].config)
-            }
             st.miners[idx].config.silk_touch = silk_touch
             st.miners[idx].config.inverse_mode = inverse_mode
             st.miners[idx].config.auto_pull = auto_pull
             st.miners[idx].config.auto_eject = auto_eject
             st.miners[idx].config.replace_state = replace_state
+            if scan_changed {
+                MinerState.reset_scan(mut st.miners[idx], false)
+            }
             st.miners[idx].running = running
             true
         },
@@ -2737,6 +2739,7 @@ priv const MSN_TLV_PENDING_SPILLED: u16 = 72u16
 priv const MSN_TLV_MACHINE_EXTRA: u16 = 73u16
 priv const MSN_TLV_MACHINE_POWER: u16 = 74u16
 priv const MSN_TLV_CANON_ITEMS: u16 = 75u16
+priv const MSN_TLV_MINER_FILTERS: u16 = 76u16
 
 priv const MSN_SLOT_STACK_BYTES: u64 = 20u64
 priv const MSN_ROBIT_AUX_SLOT_COUNT: u64 = 16u64
@@ -3221,7 +3224,8 @@ priv fn msn_lists_within_limit(st: MekModState, max_list: u64) -> bool {
         && st.miner_out_invs.len() <= max_list
         && st.miner_drop_keys.len() <= max_list
         && st.miner_out_invs.len() <= st.miners.len()
-        && st.miner_drop_keys.len() <= st.miners.len())
+        && st.miner_drop_keys.len() <= st.miners.len()
+        && st.miner_filters.len() <= st.miners.len())
     {
         return false
     }
@@ -3231,6 +3235,7 @@ priv fn msn_lists_within_limit(st: MekModState, max_list: u64) -> bool {
     while mi < st.miners.len() {
         if st.miners[mi].config.filter_states.len() > max_miner_filters
             || st.miners[mi].found_queue.len() > max_miner_queue
+            || (mi < st.miner_filters.len() && st.miner_filters[mi].len() > MINER_MAX_FILTERS)
         {
             return false
         }
@@ -3782,6 +3787,26 @@ priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
                 }
             }
             cki += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    let has_any_miner_filter: bool = false
+    let mfi: u64 = 0u64
+    while mfi < st.miner_filters.len() {
+        if !st.miner_filters[mfi].is_empty() {
+            has_any_miner_filter = true
+            break
+        }
+        mfi += 1u64
+    }
+    if has_any_miner_filter {
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_MINER_FILTERS)
+        mfi = 0u64
+        while mfi < st.miner_filters.len() {
+            let fb: Vec<u8> = miner_encode_filter_list(st.miner_filters[mfi].view_of())
+            save.SaveWriter.put_bytes(mut w, 1u16, fb.view_of())
+            mfi += 1u64
         }
         save.SaveWriter.end_nested(mut w)
     }
@@ -6579,6 +6604,19 @@ priv fn msn_decode_mek_mtlv(
                     save.SaveReader.skip_field(mut cr, cf)
                 }
             }
+        } else if f.tag == MSN_TLV_MINER_FILTERS {
+            let .Some(mfr) = save.SaveReader.read_nested(r, f) else { return .Err("bad miner filters") }
+            loop {
+                let .Some(mff) = save.SaveReader.next_field(mut mfr) else { break }
+                if mff.tag == 1u16 {
+                    if tmp.miner_filters.len() >= max_list { return .Err("too many miner filter lists") }
+                    let .Some(fb) = save.SaveReader.read_bytes(mfr, mff) else { return .Err("bad miner filter bytes") }
+                    let .Some(fl) = miner_decode_filter_list(fb, MINER_MAX_FILTERS) else { return .Err("bad miner filter entry") }
+                    tmp.miner_filters.push(move fl)
+                } else {
+                    save.SaveReader.skip_field(mut mfr, mff)
+                }
+            }
         } else {
             save.SaveReader.skip_field(mut r, f)
         }
@@ -6603,6 +6641,9 @@ priv fn msn_decode_mek_mtlv(
     }
     if tmp.miner_drop_keys.len() > tmp.miners.len() {
         return .Err("too many miner drop keys")
+    }
+    if tmp.miner_filters.len() > tmp.miners.len() {
+        return .Err("too many miner filter lists")
     }
     let sp_i: u64 = 0u64
     while sp_i < decoded_spilled.len() {
