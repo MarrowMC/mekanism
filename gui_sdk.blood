@@ -497,6 +497,12 @@ pub struct MekGuiSdkState {
     pub qio_craft_grid: [u64; 9],
     /// Draft crafting output key for the QIO Dashboard crafting panel.
     pub qio_craft_out: u64,
+    /// Draft crafting output stack count for the QIO Dashboard crafting panel.
+    pub qio_craft_out_count: i64,
+    /// Draft crafting output component `meta_id` for the QIO Dashboard crafting panel.
+    pub qio_craft_out_meta: u32,
+    /// `true` when `qio_craft_grid` changed and awaits server-side `WorldRead.match_crafting` evaluation.
+    pub qio_craft_dirty: bool,
     /// Explicit machine variant override (defaults to `.Auto`).
     pub variant_override: MekGuiSdkVariant,
     /// `true` when rendering the portable Module Tweaker opened via the keybind.
@@ -540,6 +546,9 @@ pub fn MekGuiSdkState.new() -> MekGuiSdkState {
         qio_adapter_threshold: 64i64,
         qio_craft_grid: [0u64; 9],
         qio_craft_out: 0u64,
+        qio_craft_out_count: 0i64,
+        qio_craft_out_meta: 0u32,
+        qio_craft_dirty: false,
         variant_override: .Auto,
         module_tweaker_mode: false,
         text_input_focused: false,
@@ -4854,7 +4863,8 @@ priv fn mgs_render_qio_dashboard(
         ci += 1u64
     }
     act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", if sdk.qio_craft_out != 0u64 { 1.0f32 } else { 0.0f32 }, MEK_RECIPE_MACHINE_CRAFTING, ox + 88.0f32, oy + 142.0f32))
-    act = mgs_pick(act, mgs_slot(th, "mgs.qio.craft.out", mgs_display_item_key(st.canonical_item_hashes, sdk.qio_craft_out), if sdk.qio_craft_out != 0u64 { 1i64 } else { 0i64 }, .Output, 210u16, marrow.rect(ox + 116.0f32, oy + 141.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    let out_cnt: i64 = if sdk.qio_craft_out != 0u64 { if sdk.qio_craft_out_count > 0i64 { sdk.qio_craft_out_count } else { 1i64 } } else { 0i64 }
+    act = mgs_pick(act, mgs_slot(th, "mgs.qio.craft.out", mgs_display_item_key(st.canonical_item_hashes, sdk.qio_craft_out), out_cnt, .Output, 210u16, marrow.rect(ox + 116.0f32, oy + 141.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     mgs_label(th, "mgs.qio.counts", mgs_cat3(text.format_compact_count(icnt), "/", text.format_compact_count(icap)), ox + 138.0f32, oy + 136.0f32)
     mgs_label(th, "mgs.qio.tcounts", mgs_cat3(text.format_compact_count(tcnt), "t/", text.format_compact_count(tcap)), ox + 138.0f32, oy + 148.0f32)
 

@@ -1,0 +1,393 @@
+namespace mekanism
+
+// Live SimHost integration tests for QIO Redstone Adapter world emission and
+// QIO Dashboard 3x3 crafting grid resolution and atomic consumption (#41).
+
+priv fn qlt_stack(item_hash: u64, amount: i64, meta_id: u32) -> marrow.StackHandle {
+    marrow.StackHandle {
+        key: resource.key_from_bits(item_hash),
+        amount: amount,
+        aux_val: meta_id.to_u64(),
+    }
+}
+
+priv fn qlt_send_ghost(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    rev: u32,
+    slot_id: u16,
+    item_hash: u64,
+) needs { marrow.Core, marrow.Net, marrow.Save } {
+    let pkt: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: 1u64,
+        screen_id: 0u32,
+        screen_rev: rev,
+        slot_id: slot_id,
+        item_hash: item_hash,
+        count: if item_hash == 0u64 { 0i32 } else { 1i32 },
+        meta_id: 0u32,
+    }
+    let w: net.BitWriter = net.BitWriter.with_capacity(64u64)
+    assert (try net.encode_ghost_set_c2s(pkt, mut w)).is_ok()
+    marrow.sim_push_packet(sim, marrow.channel_hash(MEK_JEI_GHOST_SET_CHANNEL), 1u32, net.BitWriter.flush_view(mut w))
+    assert on_net_c2s()
+}
+
+priv fn qlt_slot_click_act(slot_index: u16, code: u8) -> MekGuiSdkAction {
+    let a: MekGuiSdkAction = MekGuiSdkAction.none()
+    a.kind = .SlotClick
+    a.slot_index = slot_index
+    a.slot_action = code
+    a
+}
+
+priv fn qlt_break_creative_ev(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 21u16
+    ev.player_id = 1u32
+    ev.dim = dim
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.flags = MHK_EV_FLAG_CREATIVE
+    marrow.sim_set_event_context(sim, ev)
+    on_block_break()
+}
+
+test "qio_redstone_adapter_emits_updates_and_clears_on_break" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+
+    let h_iron: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let rk_iron: resource.ResourceKey = mhk_port_to_res_key(h_iron, 0u32)
+    let freq: QioFreqKey = QioFreqKey.public(qio_hash_name("rs-main"))
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        mhvt_place_ev(sim, MEK_NS, "qio_redstone_adapter", 0i32, 10i32, 64i32, 0i32, 0u32)
+        mhvt_place_ev(sim, MEK_NS, "qio_redstone_adapter", 0i32, 12i32, 64i32, 0i32, 0u32)
+        mhvt_place_ev(sim, MEK_NS, "qio_redstone_adapter", 0i32, 14i32, 64i32, 0i32, 0u32)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert QioManager.mount_drive(mut live.state.qio, freq, qio_new_drive(.Base, 1u64, 2u64)) != QIO_MOUNT_SEQ_INVALID
+            assert QioManager.insert(mut live.state.qio, freq, rk_iron, 5i64, false) == 5i64
+
+            let .Some(q0) = find_qio_node_at(live.state, 0i32, 10i32, 64i32, 0i32) else { assert false; return }
+            let .Some(q1) = find_qio_node_at(live.state, 0i32, 12i32, 64i32, 0i32) else { assert false; return }
+            let .Some(q2) = find_qio_node_at(live.state, 0i32, 14i32, 64i32, 0i32) else { assert false; return }
+            // q0 uses folded ResourceKey; q1 uses raw canonical 64-bit hash (as sent by JEI ghost_set).
+            live.state.qio_nodes.freq[q0] = .Some(freq)
+            live.state.qio_nodes.target_key[q0] = rk_iron.bits
+            live.state.qio_nodes.rate_or_threshold[q0] = 10i64
+
+            live.state.qio_nodes.freq[q1] = .Some(freq)
+            live.state.qio_nodes.target_key[q1] = h_iron
+            live.state.qio_nodes.rate_or_threshold[q1] = 10i64
+
+            live.state.qio_nodes.freq[q2] = .Some(freq)
+            live.state.qio_nodes.target_key[q2] = rk_iron.bits
+            live.state.qio_nodes.rate_or_threshold[q2] = 10i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Below threshold (5 < 10): no redstone emitted.
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.redstone_get(0i32, 10i32, 64i32, 0i32) == 0u8
+        assert marrow.WorldRead.redstone_get(0i32, 12i32, 64i32, 0i32) == 0u8
+
+        // Meet threshold (10 >= 10): emits 15 on all three adapters.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert QioManager.insert(mut live.state.qio, freq, rk_iron, 5i64, false) == 5i64
+            mhk_test_put_live(h_box, move live)
+        }
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.redstone_get(0i32, 10i32, 64i32, 0i32) == 15u8
+        assert marrow.WorldRead.redstone_get(0i32, 12i32, 64i32, 0i32) == 15u8
+        assert marrow.WorldRead.redstone_get(0i32, 14i32, 64i32, 0i32) == 15u8
+
+        // Raise threshold on q0 via GUI action -> drops to 0.
+        mhvt_interact_ev(sim, 0i32, 10i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let a: MekGuiSdkAction = MekGuiSdkAction.none()
+            a.kind = .QioSetThreshold
+            a.value_i64 = 20i64
+            assert mek_apply_gui_sdk_action(mut live, a, 1u32)
+            mhk_test_put_live(h_box, move live)
+        }
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.redstone_get(0i32, 10i32, 64i32, 0i32) == 0u8
+        assert marrow.WorldRead.redstone_get(0i32, 12i32, 64i32, 0i32) == 15u8
+
+        // Lower threshold back to 10 -> 15; then drop QIO count to 9 -> 0; then restore to 12 -> 15.
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let a: MekGuiSdkAction = MekGuiSdkAction.none()
+            a.kind = .QioSetThreshold
+            a.value_i64 = 10i64
+            assert mek_apply_gui_sdk_action(mut live, a, 1u32)
+            mhk_test_put_live(h_box, move live)
+        }
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.redstone_get(0i32, 10i32, 64i32, 0i32) == 15u8
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert QioManager.extract(mut live.state.qio, freq, rk_iron, 1i64, false) == 1i64
+            mhk_test_put_live(h_box, move live)
+        }
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.redstone_get(0i32, 10i32, 64i32, 0i32) == 0u8
+        assert marrow.WorldRead.redstone_get(0i32, 12i32, 64i32, 0i32) == 0u8
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert QioManager.insert(mut live.state.qio, freq, rk_iron, 3i64, false) == 3i64
+            mhk_test_put_live(h_box, move live)
+        }
+        let _: u64 = on_server_tick()
+        assert marrow.WorldRead.redstone_get(0i32, 10i32, 64i32, 0i32) == 15u8
+        assert marrow.WorldRead.redstone_get(0i32, 12i32, 64i32, 0i32) == 15u8
+        assert marrow.WorldRead.redstone_get(0i32, 14i32, 64i32, 0i32) == 15u8
+
+        // Survival break clears q0 immediately; creative break clears q1 immediately.
+        mhvt_break_ev(sim, 0i32, 10i32, 64i32, 0i32)
+        assert marrow.WorldRead.redstone_get(0i32, 10i32, 64i32, 0i32) == 0u8
+        qlt_break_creative_ev(sim, 0i32, 12i32, 64i32, 0i32)
+        assert marrow.WorldRead.redstone_get(0i32, 12i32, 64i32, 0i32) == 0u8
+        assert marrow.WorldRead.redstone_get(0i32, 14i32, 64i32, 0i32) == 15u8
+
+        // World reload (absent save) clears remaining emitted signal on q2.
+        let _: bool = on_world_load()
+        assert marrow.WorldRead.redstone_get(0i32, 14i32, 64i32, 0i32) == 0u8
+    }
+}
+
+test "qio_dashboard_craft_live_match_atomic_consume_and_remainders" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 1.5f64 })
+
+    let h_plank: u64 = prim.id_hash_full("minecraft:oak_planks")
+    let h_stick: u64 = prim.id_hash_full("minecraft:stick")
+    let h_milk: u64 = prim.id_hash_full("minecraft:milk_bucket")
+    let h_bucket: u64 = prim.id_hash_full("minecraft:bucket")
+    let h_wheat: u64 = prim.id_hash_full("minecraft:wheat")
+    let h_cake: u64 = prim.id_hash_full("minecraft:cake")
+    let h_dirt: u64 = prim.id_hash_full("minecraft:dirt")
+
+    let rk_plank: resource.ResourceKey = mhk_port_to_res_key(h_plank, 0u32)
+    let rk_milk: resource.ResourceKey = mhk_port_to_res_key(h_milk, 0u32)
+    let rk_bucket: resource.ResourceKey = mhk_port_to_res_key(h_bucket, 0u32)
+    let rk_wheat: resource.ResourceKey = mhk_port_to_res_key(h_wheat, 0u32)
+
+    // Recipe 1: 2 oak planks (slots 0 and 3) -> 4 sticks.
+    let g_stick: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    g_stick[0u64] = qlt_stack(h_plank, 1i64, 0u32)
+    g_stick[3u64] = qlt_stack(h_plank, 1i64, 0u32)
+    let no_rem: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    marrow.sim_add_crafting_recipe(sim, 3u8, 3u8, g_stick, qlt_stack(h_stick, 4i64, 0u32), no_rem)
+
+    // Recipe 2: milk bucket + wheat -> 1 cake, leaving 1 empty bucket remainder.
+    let g_cake: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    g_cake[0u64] = qlt_stack(h_milk, 1i64, 0u32)
+    g_cake[1u64] = qlt_stack(h_wheat, 1i64, 0u32)
+    let r_cake: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    r_cake[0u64] = qlt_stack(h_bucket, 1i64, 0u32)
+    marrow.sim_add_crafting_recipe(sim, 3u8, 3u8, g_cake, qlt_stack(h_cake, 1i64, 0u32), r_cake)
+
+    let freq: QioFreqKey = QioFreqKey.public(qio_hash_name("craft-main"))
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        mhvt_place_ev(sim, MEK_NS, "qio_dashboard", 0i32, 4i32, 64i32, 0i32, 0u32)
+        mhvt_interact_ev(sim, 0i32, 4i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
+
+        let rev: u32 = 0u32
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert QioManager.mount_drive(mut live.state.qio, freq, qio_new_drive(.Base, 3u64, 4u64)) != QIO_MOUNT_SEQ_INVALID
+            // Only 1 plank (recipe requires 2 across duplicate cells).
+            assert QioManager.insert(mut live.state.qio, freq, rk_plank, 1i64, false) == 1i64
+            rev = live.net_screen_rev
+            mhk_test_put_live(h_box, move live)
+        }
+
+        qlt_send_ghost(sim, rev, 200u16, h_plank)
+        qlt_send_ghost(sim, rev, 203u16, h_plank)
+        let _: u64 = on_server_tick()
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.gui_sdk.qio_craft_out == h_stick
+            assert live.gui_sdk.qio_craft_out_count == 4i64
+
+            // Insufficient duplicate ingredient: fails atomically with zero consumption.
+            assert !mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 1u8), 1u32)
+            assert QioManager.count_of(live.state.qio, freq, rk_plank) == 1i64
+            assert storage.SlotStack.is_empty(live.state.ui.active_session.carried)
+
+            // Add 4 planks (total 5). Rejected host set_carried (unknown player 999) rolls back QIO cleanly.
+            assert QioManager.insert(mut live.state.qio, freq, rk_plank, 4i64, false) == 4i64
+            assert !mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 1u8), 999u32)
+            assert QioManager.count_of(live.state.qio, freq, rk_plank) == 5i64
+            assert storage.SlotStack.is_empty(live.state.ui.active_session.carried)
+
+            // Two left-clicks craft 4 + 4 = 8 sticks, leaving 1 plank.
+            assert mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 1u8), 1u32)
+            assert QioManager.count_of(live.state.qio, freq, rk_plank) == 3i64
+            assert live.state.ui.active_session.carried.item_hash == h_stick
+            assert live.state.ui.active_session.carried.count == 4i32
+
+            assert mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 1u8), 1u32)
+            assert QioManager.count_of(live.state.qio, freq, rk_plank) == 1i64
+            assert live.state.ui.active_session.carried.count == 8i32
+
+            // Third click lacks 2 planks -> no change.
+            assert !mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 1u8), 1u32)
+            assert QioManager.count_of(live.state.qio, freq, rk_plank) == 1i64
+            assert live.state.ui.active_session.carried.count == 8i32
+
+            // Mismatched cursor item blocks crafting without consuming ingredients.
+            assert QioManager.insert(mut live.state.qio, freq, rk_plank, 6i64, false) == 6i64 // total 7
+            live.state.ui.active_session.carried = storage.SlotStack.new(h_dirt, 1i32, 64i32, 0u32)
+            assert !mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 1u8), 1u32)
+            assert QioManager.count_of(live.state.qio, freq, rk_plank) == 7i64
+
+            // Shift-click (QuickMove, code 5) crafts 3 batches (12 sticks) into player inventory, leaving 1 plank.
+            live.state.ui.active_session.carried = storage.SlotStack.empty()
+            assert mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 5u8), 1u32)
+            assert QioManager.count_of(live.state.qio, freq, rk_plank) == 1i64
+            let total_sticks: i64 = 0i64
+            let si: u64 = 0u64
+            while si < MHK_PLAYER_INV_SLOTS {
+                if live.state.ui.player_inv_keys[si] == h_stick {
+                    total_sticks += live.state.ui.player_inv_amounts[si]
+                }
+                si += 1u64
+            }
+            assert total_sticks == 12i64
+
+            // Clicking grid slot 200 with empty cursor clears it and clears output preview.
+            assert mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(200u16, 1u8), 1u32)
+            assert live.gui_sdk.qio_craft_grid[0u64] == 0u64
+            assert live.gui_sdk.qio_craft_out == 0u64
+            assert live.gui_sdk.qio_craft_out_count == 0i64
+
+            // Set up cake recipe via cursor ghost-clicks and verify remainder returns to QIO.
+            assert mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(203u16, 1u8), 1u32)
+            live.state.ui.active_session.carried = storage.SlotStack.new(h_milk, 1i32, 1i32, 0u32)
+            assert mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(200u16, 1u8), 1u32)
+            // Cursor item is NOT consumed when setting a ghost pattern cell.
+            assert live.state.ui.active_session.carried.count == 1i32
+            live.state.ui.active_session.carried = storage.SlotStack.new(h_wheat, 1i32, 64i32, 0u32)
+            assert mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(201u16, 1u8), 1u32)
+            assert live.gui_sdk.qio_craft_out == h_cake
+            assert live.gui_sdk.qio_craft_out_count == 1i64
+
+            live.state.ui.active_session.carried = storage.SlotStack.empty()
+            assert QioManager.insert(mut live.state.qio, freq, rk_milk, 1i64, false) == 1i64
+            assert QioManager.insert(mut live.state.qio, freq, rk_wheat, 1i64, false) == 1i64
+            assert mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 1u8), 1u32)
+            assert live.state.ui.active_session.carried.item_hash == h_cake
+            assert live.state.ui.active_session.carried.count == 1i32
+            assert QioManager.count_of(live.state.qio, freq, rk_milk) == 0i64
+            assert QioManager.count_of(live.state.qio, freq, rk_wheat) == 0i64
+            assert QioManager.count_of(live.state.qio, freq, rk_bucket) == 1i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "qio_dashboard_craft_local_recipe_index_and_reusable_catalyst" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 6.5f64, y: 64.0f64, z: 1.5f64 })
+
+    let k_cat: u64 = prim.id_hash_full("mekanism:test_catalyst")
+    let k_ing: u64 = prim.id_hash_full("mekanism:test_ing")
+    let k_out: u64 = prim.id_hash_full("mekanism:test_out")
+    let rk_cat: resource.ResourceKey = mhk_port_to_res_key(k_cat, 0u32)
+    let rk_ing: resource.ResourceKey = mhk_port_to_res_key(k_ing, 0u32)
+    let freq: QioFreqKey = QioFreqKey.public(qio_hash_name("craft-local"))
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        mhvt_place_ev(sim, MEK_NS, "qio_dashboard", 0i32, 6i32, 64i32, 0i32, 0u32)
+        mhvt_interact_ev(sim, 0i32, 6i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
+
+        let rev: u32 = 0u32
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let _: u32 = mek_ensure_recipes(mut live.state)
+            let idx: craft.RecipeIndex = craft.RecipeIndex.new()
+            let _: u32 = craft.RecipeIndex.add_simple(
+                mut idx,
+                9001u32,
+                .Shapeless,
+                [craft.Ingredient.catalyst(k_cat, 1i64), craft.Ingredient.item(k_ing, 1i64)],
+                [craft.Output.guaranteed(k_out, 2i64)],
+                "qlt_cat_recipe",
+            )
+            craft.RecipeIndex.build(mut idx)
+            live.state.recipes = move idx
+            assert QioManager.mount_drive(mut live.state.qio, freq, qio_new_drive(.Base, 5u64, 6u64)) != QIO_MOUNT_SEQ_INVALID
+            assert QioManager.insert(mut live.state.qio, freq, rk_ing, 2i64, false) == 2i64
+            rev = live.net_screen_rev
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Ghost drop immediately populates qio_craft_out from the local recipe index.
+        qlt_send_ghost(sim, rev, 200u16, k_cat)
+        qlt_send_ghost(sim, rev, 201u16, k_ing)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.gui_sdk.qio_craft_out == k_out
+            assert live.gui_sdk.qio_craft_out_count == 2i64
+
+            // Missing reusable catalyst blocks craft and leaves ingredient untouched.
+            assert !mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 1u8), 1u32)
+            assert QioManager.count_of(live.state.qio, freq, rk_ing) == 2i64
+
+            // With catalyst present, craft consumes only k_ing and retains k_cat.
+            assert QioManager.insert(mut live.state.qio, freq, rk_cat, 1i64, false) == 1i64
+            assert mek_apply_gui_sdk_action(mut live, qlt_slot_click_act(210u16, 1u8), 1u32)
+            assert QioManager.count_of(live.state.qio, freq, rk_cat) == 1i64
+            assert QioManager.count_of(live.state.qio, freq, rk_ing) == 1i64
+            assert live.state.ui.active_session.carried.item_hash == k_out
+            assert live.state.ui.active_session.carried.count == 2i32
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+    }
+}
