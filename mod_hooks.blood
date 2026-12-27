@@ -6309,9 +6309,20 @@ priv fn mmh_step_qio_nodes(mut st: MekModState) {
             },
             .RedstoneAdapter => {
                 if st.qio_nodes.freq[qi] is .Some(freq) {
+                    let raw_tk: u64 = st.qio_nodes.target_key[qi]
+                    let tk: resource.ResourceKey = resource.key_from_bits(raw_tk)
+                    if raw_tk != 0u64
+                        && mmh_is_raw_canonical_hash(raw_tk, 0u32)
+                        && QioManager.count_of(st.qio, freq, tk) == 0i64
+                    {
+                        let folded: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(raw_tk), 0u32)
+                        if QioManager.count_of(st.qio, freq, folded) > 0i64 {
+                            tk = folded
+                        }
+                    }
                     let adapter: QioRedstoneAdapter = QioRedstoneAdapter.new(
                         freq,
-                        resource.key_from_bits(st.qio_nodes.target_key[qi]),
+                        tk,
                         st.qio_nodes.rate_or_threshold[qi],
                     )
                     st.qio_adapter_signals[qi] = QioRedstoneAdapter.signal_strength(adapter, st.qio)
