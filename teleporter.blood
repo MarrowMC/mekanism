@@ -836,25 +836,60 @@ priv fn tp_check_oriented_frame(st: MekModState, dim: i32, ox: i32, oy: i32, oz:
     frame_valid(cells)
 }
 
+/// Minimum server-tick cooldown after a live teleport before a player can trigger another
+/// placed Teleporter portal (paired with an exit-portal guard so standing still never ping-pongs).
+pub const TELEPORTER_COOLDOWN_TICKS: u64 = 20u64
+
+priv fn tp_find_oriented_frame(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> Option<(i32, i32, bool)> {
+    if tp_sample_world_cell(st, dim, x, y, z) != TP_CELL_CORE {
+        return .None
+    }
+    if prim.checked_sub_i32(x, 1i32) is .Some(ox1) && tp_check_oriented_frame(st, dim, ox1, y, z, true) {
+        return .Some((ox1, z, true))
+    }
+    if prim.checked_sub_i32(x, 2i32) is .Some(ox2) && tp_check_oriented_frame(st, dim, ox2, y, z, true) {
+        return .Some((ox2, z, true))
+    }
+    if prim.checked_sub_i32(z, 1i32) is .Some(oz1) && tp_check_oriented_frame(st, dim, x, y, oz1, false) {
+        return .Some((x, oz1, false))
+    }
+    if prim.checked_sub_i32(z, 2i32) is .Some(oz2) && tp_check_oriented_frame(st, dim, x, y, oz2, false) {
+        return .Some((x, oz2, false))
+    }
+    .None
+}
+
 /// Scans `st.world_pool` around a Teleporter block at `(dim, x, y, z)` for a valid 4x4 frame
 /// along either the X or Z axis with the core sitting at bottom-center `(1, 0)` or `(2, 0)`.
 pub fn scan_teleporter_frame_world(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> bool {
-    if tp_sample_world_cell(st, dim, x, y, z) != TP_CELL_CORE {
+    tp_find_oriented_frame(st, dim, x, y, z).is_some()
+}
+
+/// Returns `true` when block coordinate `(bx, by, bz)` lies inside the 2x2 interior portal opening
+/// of a formed 4x4 Teleporter frame anchored at `(dim, x, y, z)` in `st.world_pool`.
+pub fn teleporter_portal_contains_block(
+    st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> bool {
+    let .Some(y1) = prim.checked_add_i32(y, 1i32) else { return false }
+    let .Some(y2) = prim.checked_add_i32(y, 2i32) else { return false }
+    if by != y1 && by != y2 {
         return false
     }
-    if prim.checked_sub_i32(x, 1i32) is .Some(ox1) && tp_check_oriented_frame(st, dim, ox1, y, z, true) {
-        return true
+    let .Some((ox, oz, along_x)) = tp_find_oriented_frame(st, dim, x, y, z) else {
+        return false
     }
-    if prim.checked_sub_i32(x, 2i32) is .Some(ox2) && tp_check_oriented_frame(st, dim, ox2, y, z, true) {
-        return true
+    if along_x {
+        bz == oz && (bx == ox + 1i32 || bx == ox + 2i32)
+    } else {
+        bx == ox && (bz == oz + 1i32 || bz == oz + 2i32)
     }
-    if prim.checked_sub_i32(z, 1i32) is .Some(oz1) && tp_check_oriented_frame(st, dim, x, y, oz1, false) {
-        return true
-    }
-    if prim.checked_sub_i32(z, 2i32) is .Some(oz2) && tp_check_oriented_frame(st, dim, x, y, oz2, false) {
-        return true
-    }
-    false
 }
 
 /// Named frequency entry shared by Teleporter, Portable Teleporter, and Quantum Entangloporter UIs.
@@ -1638,7 +1673,7 @@ priv fn tp_sanitize_angles(yaw: f32, pitch: f32) -> (f32, f32) {
     (syaw, spitch)
 }
 
-/// Teleports `player_id` live using `PortableTeleporter.teleport` and `marrow.World.player_teleport`.
+/// Teleports `player_id` live using `PortableTeleporter.teleport` and `marrow.WorldWrite.player_teleport`.
 /// Refunds `pt.energy` atomically if the host rejects `player_teleport`.
 pub fn PortableTeleporter.teleport_player(
     mut pt: PortableTeleporter,
@@ -1669,7 +1704,7 @@ pub fn PortableTeleporter.teleport_player(
     .Some(dst)
 }
 
-/// Triggers a fixed Teleporter and moves `player_id` live via `marrow.World.player_teleport`.
+/// Triggers a fixed Teleporter and moves `player_id` live via `marrow.WorldWrite.player_teleport`.
 /// Refunds `energy` if the host rejects the teleport.
 pub fn trigger_teleporter_player(
     reg: TeleporterRegistry,

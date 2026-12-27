@@ -4209,7 +4209,7 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
             } else if mmh_standalone_energy_source_cap(st, kind, payload) > 0i64 {
                 mmh_apply_default_energy_source_ports(mut st, dense, kind)
             }
-            if kind == .TeleporterFrame {
+            if kind == .TeleporterFrame || kind == .Teleporter {
                 mmh_refresh_nearby_teleporter_frames(mut st, dim, x, y, z)
             }
             if mmh_is_aux_machine_kind(kind) {
@@ -5149,7 +5149,7 @@ pub fn mek_on_block_break(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32)
             }
             mmh_push_drop(mut drops, mek_block_drop_key(bk, flags), 1i64)
             mmh_remove_world_block(mut st, h)
-            if bk == .TeleporterFrame {
+            if bk == .TeleporterFrame || bk == .Teleporter {
                 mmh_refresh_nearby_teleporter_frames(mut st, dim, x, y, z)
             }
         },
