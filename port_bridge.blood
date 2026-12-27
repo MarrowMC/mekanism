@@ -294,6 +294,9 @@ priv fn mpbr_probe_fluid_out(
         } else {
             (0u64, 0i64)
         }
+    } else if mmh_aux_can_fluid_out(bk) && !alt {
+        let (afk, afm): (u64, i64) = mmh_aux_probe_fluid_out(st, pu)
+        (afk, mpbr_min_i64(afm, MPBR_DIRECT_FLUID_MB))
     } else if bk == .QuantumEntangloporter && !alt {
         let (fk, fv): (u64, i64) = mmh_entangle_probe_fluid(st, payload)
         (fk, mpbr_min_i64(fv, MMH_ENTANGLE_FLUID_RATE))
@@ -513,6 +516,8 @@ priv fn mpbr_extract_fluid_out(
         let take: i64 = mpbr_min_i64(moved_mb, st.pumps[pu].fluid_mb)
         st.pumps[pu].fluid_mb = st.pumps[pu].fluid_mb - take
         if st.pumps[pu].fluid_mb == 0i64 { st.pumps[pu].fluid_key = 0u64 }
+    } else if mmh_aux_can_fluid_out(bk) {
+        let _: i64 = mmh_aux_extract_fluid_out(mut st, pu, moved_mb)
     } else if bk == .QuantumEntangloporter {
         let _: (u64, i64) = mmh_entangle_extract_fluid(mut st, payload, moved_mb)
     } else if mek_block_is_mb_port(bk) {
@@ -632,6 +637,9 @@ priv fn mpbr_probe_chem_out(
         if br.chem_id != CHEM_EMPTY && br.chem_id != CHEM_SPENT_NUCLEAR_WASTE && br.amount >= MPBR_DROPLETS_PER_MB {
             (chemical_key(br.chem_id).bits, mpbr_min_i64(br.amount / MPBR_DROPLETS_PER_MB, MPBR_DIRECT_CHEM_MB))
         } else { (0u64, 0i64) }
+    } else if mmh_aux_can_chem_out(bk) && !alt {
+        let (ack, acm): (u64, i64) = mmh_aux_probe_chem_out(st, pu)
+        (ack, mpbr_min_i64(acm, MPBR_DIRECT_CHEM_MB))
     } else if bk == .QuantumEntangloporter && !alt {
         let (ck, cv): (u64, i64) = mmh_entangle_probe_chem(st, payload)
         (ck, mpbr_min_i64(cv, MMH_ENTANGLE_CHEM_RATE))
@@ -718,6 +726,8 @@ priv fn mpbr_insert_chem_in(
             }
             acc_drop / MPBR_DROPLETS_PER_MB
         } else { 0i64 }
+    } else if mmh_aux_can_chem_in(bk) {
+        mmh_aux_insert_chem(mut st, pu, ck, mpbr_min_i64(avail_mb, MPBR_DIRECT_CHEM_MB), false)
     } else if bk == .QuantumEntangloporter {
         mmh_entangle_insert_chem(mut st, payload, ck, mpbr_min_i64(avail_mb, MMH_ENTANGLE_CHEM_RATE), false)
     } else if bk == .ChemicalTank && pu < st.standalone_tanks.len() {
@@ -851,6 +861,8 @@ priv fn mpbr_extract_chem_out(
         let br: WasteBarrel = st.multiblocks.barrels[pu]
         let _: i64 = WasteBarrel.extract(mut br, drop)
         st.multiblocks.barrels[pu] = br
+    } else if mmh_aux_can_chem_out(bk) {
+        let _: i64 = mmh_aux_extract_chem_out(mut st, pu, moved_mb)
     } else if bk == .QuantumEntangloporter {
         let _: (u64, i64) = mmh_entangle_extract_chem(mut st, payload, moved_mb)
     } else if mek_block_is_mb_port(bk) {
@@ -1270,7 +1282,7 @@ priv fn mpbr_tx_diversion_blocked(grid: TransmitterGrid, node: u32, face: u8) ->
 
 @budget(max_heap_allocs: 0)
 priv fn mpbr_is_item_container(bk: MekBlockKind) -> bool {
-    bk == .Bin || bk == .PersonalChest || bk == .PersonalBarrel || bk == .FormulaicAssemblicator
+    bk == .Bin || bk == .PersonalChest || bk == .PersonalBarrel || bk == .FormulaicAssemblicator || mmh_aux_can_item_in(bk) || mmh_aux_can_item_out(bk)
 }
 
 priv fn mpbr_insert_container_item(
@@ -1298,6 +1310,9 @@ priv fn mpbr_insert_container_item(
     if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
         return FormulaicAssemblicator.insert_input(mut st.assemblicators[pu], rk, amount, simulate)
     }
+    if mmh_aux_can_item_in(bk) {
+        return mmh_aux_insert_item(mut st, pu, rk, amount, simulate)
+    }
     0i64
 }
 
@@ -1310,6 +1325,9 @@ priv fn mpbr_return_container_item(
 ) -> i64 {
     if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
         return resource.Inventory.insert(mut st.assemblicators[pu].outputs, rk, amount, false)
+    }
+    if mmh_aux_can_item_out(bk) && pu < st.aux_machines.len() {
+        return resource.Inventory.insert(mut st.aux_machines[pu].output_inv, rk, amount, false)
     }
     mpbr_insert_container_item(mut st, bk, pu, rk, amount, false)
 }
@@ -1898,6 +1916,54 @@ priv fn mpbr_step_container_item_into_transporter(
             }
             s += 1u64
         }
+        return
+    }
+    if mmh_aux_can_item_out(src_bk) && pu < st.aux_machines.len() {
+        let slots: u64 = resource.Inventory.slot_count(st.aux_machines[pu].output_inv)
+        let s: u64 = 0u64
+        while s < slots {
+            let stk: resource.ResourceStack = resource.Inventory.get(st.aux_machines[pu].output_inv, s)
+            if !resource.stack_is_empty(stk) {
+                let want: i64 = mpbr_min_i64(stk.amount, pull_max)
+                let (matched, sent): (bool, i64) = mpbr_try_route_item_into_transporter(
+                    mut st, src_h, src_bk, src_p, src_node, origin_face, stk.key, want, speed_q16,
+                )
+                if sent > 0i64 {
+                    let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.aux_machines[pu].output_inv, s, sent, false)
+                }
+                if matched {
+                    return
+                }
+            }
+            s += 1u64
+        }
+    }
+}
+
+priv fn mpbr_step_direct_item_aux(
+    mut st: MekModState,
+    src_bk: MekBlockKind,
+    src_p: u32,
+    dst_bk: MekBlockKind,
+    dst_p: u32,
+) {
+    let spu: u64 = src_p.to_u64()
+    let dpu: u64 = dst_p.to_u64()
+    let (kb, avail, slot): (u64, i64, u64) = mmh_probe_block_item(st, src_bk, spu)
+    if kb == 0u64 || avail <= 0i64 {
+        return
+    }
+    let want: i64 = mpbr_min_i64(avail, MPBR_DIRECT_ITEMS)
+    let rk: resource.ResourceKey = resource.key_from_bits(kb)
+    let put: i64 = if dst_bk == .Machine && dpu < st.machines.input_inv.len() {
+        mmh_insert_machine_input(mut st, dpu, rk, want, false)
+    } else if mmh_aux_can_item_in(dst_bk) {
+        mmh_aux_insert_item(mut st, dpu, rk, want, false)
+    } else {
+        0i64
+    }
+    if put > 0i64 {
+        let _: i64 = mmh_extract_block_item(mut st, src_bk, spu, slot, put)
     }
 }
 /// Bridges `world_pool.SidePortTable.auto_eject_pairs` between placed machines, Energy Cubes,
@@ -2019,7 +2085,7 @@ pub fn mek_step_port_transfers(mut st: MekModState) {
                                 } else if mpbr_is_item_container(src_bk) && dst_bk == .Transmitter {
                                     if mpbr_tx_kind(st.transmitters, dst_p) == .Some(.LogisticalTransporter) {
                                         let tx_fm: u8 = TransmitterGrid.face_mode(st.transmitters, dst_p, opp)
-                                        let allow_pull: bool = if src_bk == .FormulaicAssemblicator {
+                                        let allow_pull: bool = if src_bk == .FormulaicAssemblicator || mmh_aux_can_item_out(src_bk) {
                                             tx_fm != TX_FACE_PUSH && tx_fm != TX_FACE_NONE
                                         } else {
                                             tx_fm == TX_FACE_PULL
@@ -2028,6 +2094,11 @@ pub fn mek_step_port_transfers(mut st: MekModState) {
                                             mpbr_step_container_item_into_transporter(mut st, src_h, src_bk, src_p, dst_p, opp)
                                         }
                                     }
+                                } else if (src_bk == .Machine && mmh_aux_can_item_in(dst_bk))
+                                    || (mmh_aux_can_item_out(src_bk) && dst_bk == .Machine)
+                                    || (mmh_aux_can_item_out(src_bk) && mmh_aux_can_item_in(dst_bk))
+                                {
+                                    mpbr_step_direct_item_aux(mut st, src_bk, src_p, dst_bk, dst_p)
                                 } else if src_bk == .Transmitter && (dst_bk == .Machine || mpbr_is_item_container(dst_bk)) {
                                     if mpbr_tx_kind(st.transmitters, src_p) == .Some(.LogisticalTransporter)
                                         && TransmitterGrid.face_mode(st.transmitters, src_p, face) == TX_FACE_PULL

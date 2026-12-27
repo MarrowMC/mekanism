@@ -1088,6 +1088,48 @@ priv fn mhk_desired_endpoint(
         return (acc, 64i64)
     }
 
+    if mmh_is_aux_machine_kind(bk) && domain != marrow.PORT_DOMAIN_ENERGY {
+        if pu >= st.aux_machines.len() {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let (dom_mask, role_acc, cap): (u8, u8, i64) = if domain == marrow.PORT_DOMAIN_FLUID {
+            if mmh_aux_can_fluid_out(bk) {
+                (MEK_PORT_MASK_FLUID, marrow.PORT_ACCESS_EXTRACT, mhk_mb_to_units_sat(st.aux_machines[pu].fluid_cap))
+            } else {
+                (0u8, marrow.PORT_ACCESS_NONE, 0i64)
+            }
+        } else if domain == marrow.PORT_DOMAIN_CHEMICAL {
+            let r_in: u8 = if mmh_aux_can_chem_in(bk) { marrow.PORT_ACCESS_INSERT } else { marrow.PORT_ACCESS_NONE }
+            let r_out: u8 = if mmh_aux_can_chem_out(bk) { marrow.PORT_ACCESS_EXTRACT } else { marrow.PORT_ACCESS_NONE }
+            let ra: u8 = r_in | r_out
+            if ra != marrow.PORT_ACCESS_NONE {
+                (MEK_PORT_MASK_CHEMICAL, ra, st.aux_machines[pu].chem_cap)
+            } else {
+                (0u8, marrow.PORT_ACCESS_NONE, 0i64)
+            }
+        } else if domain == marrow.PORT_DOMAIN_ITEM {
+            let r_in: u8 = if mmh_aux_can_item_in(bk) { marrow.PORT_ACCESS_INSERT } else { marrow.PORT_ACCESS_NONE }
+            let r_out: u8 = if mmh_aux_can_item_out(bk) { marrow.PORT_ACCESS_EXTRACT } else { marrow.PORT_ACCESS_NONE }
+            let ra: u8 = r_in | r_out
+            if ra != marrow.PORT_ACCESS_NONE {
+                (MEK_PORT_MASK_ITEM, ra, 64i64)
+            } else {
+                (0u8, marrow.PORT_ACCESS_NONE, 0i64)
+            }
+        } else {
+            (0u8, marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        if role_acc == marrow.PORT_ACCESS_NONE {
+            return (marrow.PORT_ACCESS_NONE, 0i64)
+        }
+        let acc: u8 = if mhk_block_has_explicit_port_cfg(st.ports, du) {
+            if (kmask & dom_mask) != 0u8 { mhk_port_mode_to_access(pm) & role_acc } else { marrow.PORT_ACCESS_NONE }
+        } else {
+            role_acc
+        }
+        return (acc, cap)
+    }
+
     if (bk == .ElectricPump || bk == .FluidicPlenisher) && domain == marrow.PORT_DOMAIN_FLUID {
         if pu >= st.pumps.len() {
             return (marrow.PORT_ACCESS_NONE, 0i64)
@@ -2034,6 +2076,9 @@ priv fn mhk_push_nb_fluid(
         if !live.state.pumps[pu].is_plenisher && live.state.pumps[pu].fluid_key != 0u64 && live.state.pumps[pu].fluid_mb > 0i64 {
             (live.state.pumps[pu].fluid_key, mhk_mb_to_units_sat(mhk_min_i64(live.state.pumps[pu].fluid_mb, MHK_PORT_MAX_FLUID_MB)), true)
         } else { (0u64, 0i64, true) }
+    } else if mmh_aux_can_fluid_out(bk) && pu < live.state.aux_machines.len() {
+        let (afk, afm): (u64, i64) = mmh_aux_probe_fluid_out(live.state, pu)
+        (afk, mhk_mb_to_units_sat(mhk_min_i64(afm, MHK_PORT_MAX_FLUID_MB)), true)
     } else if bk == .QuantumEntangloporter {
         let (efk, efv): (u64, i64) = mmh_entangle_probe_fluid(live.state, payload)
         (efk, mhk_mb_to_units_sat(mhk_min_i64(efv, MHK_PORT_MAX_FLUID_MB)), true)
@@ -2124,6 +2169,10 @@ priv fn mhk_push_nb_fluid(
             live.state.standalone_tanks[pu] = t
             take
         }
+        mhk_mb_to_units_sat(took_mb)
+    } else if mmh_aux_can_fluid_out(bk) && pu < live.state.aux_machines.len() {
+        let req_mb: i64 = mhk_units_to_mb(req_u)
+        let took_mb: i64 = if req_mb <= 0i64 { 0i64 } else { mmh_aux_extract_fluid_out(mut live.state, pu, req_mb) }
         mhk_mb_to_units_sat(took_mb)
     } else if bk == .ElectricPump && pu < live.state.pumps.len() {
         let req_mb: i64 = mhk_units_to_mb(req_u)
@@ -2221,6 +2270,16 @@ priv fn mhk_push_nb_fluid(
                 t.content_key = fk
                 t.amount_mb = mhk_min_i64(resource.sat_add_i64(t.amount_mb, ret_mb), t.capacity_mb)
                 live.state.standalone_tanks[pu] = t
+            }
+            let rem_u: i64 = ret_u - mhk_mb_to_units_sat(ret_mb)
+            if rem_u > 0i64 {
+                let skey: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_FLUID)
+                mhk_buf_list_push(mut live.port_saved_bufs, skey, rh, mid, rem_u)
+            }
+        } else if mmh_aux_can_fluid_out(bk) && pu < live.state.aux_machines.len() {
+            let ret_mb: i64 = mhk_units_to_mb(ret_u)
+            if ret_mb > 0i64 {
+                mmh_aux_refund_fluid_out(mut live.state, pu, fk, ret_mb)
             }
             let rem_u: i64 = ret_u - mhk_mb_to_units_sat(ret_mb)
             if rem_u > 0i64 {
@@ -2620,6 +2679,22 @@ priv fn mhk_push_nb_chem(
         }
         return acc > 0i64
     }
+    if mmh_aux_can_chem_out(bk) && pu < st.aux_machines.len() {
+        let (ck, cv): (u64, i64) = mmh_aux_probe_chem_out(st, pu)
+        let (rh, mid, sim): (u64, u32, i64) = mhk_sim_push_chem_key(nb_pos, nb, ck, mhk_min_i64(cv, MHK_PORT_MAX_CHEM_MB))
+        if sim <= 0i64 {
+            return false
+        }
+        let took: i64 = mmh_aux_extract_chem_out(mut st, pu, sim)
+        if took <= 0i64 {
+            return false
+        }
+        let acc: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_CHEMICAL, rh, mid, took, false)
+        if acc < took {
+            mmh_aux_refund_chem_out(mut st, pu, ck, took - acc)
+        }
+        return acc > 0i64
+    }
     if bk == .QuantumEntangloporter {
         let (ck, cv): (u64, i64) = mmh_entangle_probe_chem(st, payload)
         let (rh, mid, sim): (u64, u32, i64) = mhk_sim_push_chem_key(nb_pos, nb, ck, mhk_min_i64(cv, MHK_PORT_MAX_CHEM_MB))
@@ -2865,6 +2940,10 @@ priv fn mhk_insert_block_chem(
             st.standalone_tanks[pu] = t
         }
         return take
+    }
+    if mmh_aux_can_chem_in(bk) && pu < st.aux_machines.len() {
+        let cap_mb: i64 = if uncapped { amount_mb } else { mhk_min_i64(amount_mb, MHK_PORT_MAX_CHEM_MB) }
+        return mmh_aux_insert_chem(mut st, pu, rk.bits, cap_mb, simulate)
     }
     if bk == .QuantumEntangloporter {
         let cap_mb: i64 = if uncapped { amount_mb } else { mhk_min_i64(amount_mb, MHK_PORT_MAX_CHEM_MB) }
@@ -3156,6 +3235,34 @@ priv fn mhk_push_nb_item(
         }
         return acc > 0i64
     }
+    if mmh_aux_can_item_out(bk) && pu < st.aux_machines.len() {
+        let slots: u64 = resource.Inventory.slot_count(st.aux_machines[pu].output_inv)
+        let s: u64 = 0u64
+        while s < slots {
+            let stk: resource.ResourceStack = resource.Inventory.get(st.aux_machines[pu].output_inv, s)
+            if !resource.stack_is_empty(stk) {
+                let want: i64 = mhk_min_i64(stk.amount, MHK_PORT_MAX_ITEMS)
+                let (rh, mid): (u64, u32) = mhk_item_key_to_port(mut st, stk.key)
+                if rh != 0u64 {
+                    let sim: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, want, true)
+                    if sim > 0i64 {
+                        let ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.aux_machines[pu].output_inv, s, sim, false)
+                        if ex.amount > 0i64 {
+                            let acc: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, ex.amount, false)
+                            if acc < ex.amount {
+                                let _: i64 = resource.Inventory.insert_at(mut st.aux_machines[pu].output_inv, s, stk.key, ex.amount - acc, false)
+                            }
+                            if acc > 0i64 {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            s += 1u64
+        }
+        return false
+    }
     if bk == .QuantumEntangloporter {
         let stk: resource.ResourceStack = mmh_entangle_probe_item(st, payload)
         if resource.stack_is_empty(stk) {
@@ -3233,6 +3340,10 @@ priv fn mhk_insert_block_item(
         let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ITEMS) }
         return resource.Inventory.insert(mut st.heaters[pu].fuel_inv, rk, want, simulate)
     }
+    if mmh_aux_can_item_in(bk) && pu < st.aux_machines.len() {
+        let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ITEMS) }
+        return mmh_aux_insert_item(mut st, pu, rk, want, simulate)
+    }
     if bk == .QuantumEntangloporter {
         let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ITEMS) }
         return mmh_entangle_insert_item(mut st, payload, rk, want, simulate)
@@ -3249,7 +3360,7 @@ priv fn mhk_pull_nb_item(
     face: u8,
     src_pos: world_pool.DimPos,
     src: marrow.PortView,
-) -> bool needs { marrow.WorldWrite } {
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     if !mhk_nb_allows_extract(src) || src.meta_id == MHK_DROP_META_ID_INVALID {
         return false
     }
@@ -3257,6 +3368,9 @@ priv fn mhk_pull_nb_item(
         return false
     }
     let rk: resource.ResourceKey = mhk_port_to_res_key(src.resource_hash, src.meta_id)
+    if bk == .NutritionalLiquifier && payload.to_u64() < live.state.aux_machines.len() {
+        mhk_prime_aux_food_for_key(mut live.state, payload.to_u64(), rk, src.resource_hash, src.meta_id)
+    }
     let can_fit: i64 = mhk_insert_block_item(mut live.state, bk, payload, pm, rk, src.amount, true, false)
     if can_fit <= 0i64 {
         return false
@@ -3499,12 +3613,12 @@ priv fn mhk_tx_relay_mek_sink(
         return .None
     }
     let pay2: u32 = st.world_payload[d2u]
-    if bk2 == .Machine {
+    if bk2 == .Machine || mmh_aux_can_item_in(bk2) {
         let pm2: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, d2, opp2)
         if (world_pool.SidePortTable.get_kind_mask(st.ports, d2, opp2) & MEK_PORT_MASK_ITEM) != 0u8
             && world_pool.PortMode.can_input(pm2)
         {
-            return .Some((.Machine, pay2))
+            return .Some((bk2, pay2))
         }
         return .None
     }
@@ -3848,7 +3962,8 @@ priv fn mhk_relay_machine_out_via_transporter(
         return false
     }
     let is_qe: bool = src_bk == .QuantumEntangloporter
-    if src_bk != .Machine && !is_qe {
+    let is_aux: bool = mmh_aux_can_item_out(src_bk)
+    if src_bk != .Machine && !is_qe && !is_aux {
         return false
     }
     let m_pay: u32 = st.world_payload[mdu]
@@ -3865,6 +3980,19 @@ priv fn mhk_relay_machine_out_via_transporter(
         let qm: u8 = st.entangle_nodes[m_idx].face_modes[ENTANGLE_DOMAIN_ITEM.to_u64()][opp.to_u64()]
         let qe_ae: bool = st.entangle_nodes[m_idx].auto_eject[ENTANGLE_DOMAIN_ITEM.to_u64()]
         if !mmh_entangle_mode_can_out(qm) || !world_pool.PortMode.can_input(t_pm) || (!qe_ae && fmode != TX_FACE_PULL) {
+            return false
+        }
+    } else if is_aux {
+        if m_idx >= st.aux_machines.len() || !mhk_inv_has_any_item(st.aux_machines[m_idx].output_inv) {
+            return false
+        }
+        if (world_pool.SidePortTable.get_kind_mask(st.ports, m_d, opp) & MEK_PORT_MASK_ITEM) == 0u8 {
+            return false
+        }
+        let m_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, m_d, opp)
+        let can_pull: bool = (fmode == TX_FACE_PULL && m_pm != .Disabled)
+            || (world_pool.PortMode.can_output(m_pm) && world_pool.PortMode.can_input(t_pm))
+        if !can_pull {
             return false
         }
     } else {
@@ -3897,7 +4025,7 @@ priv fn mhk_relay_machine_out_via_transporter(
         if !mhk_entangle_rs_allows(st, m_pay, nb_pos) {
             return false
         }
-    } else if m_idx < st.machines.redstone_mode.len() {
+    } else if !is_aux && m_idx < st.machines.redstone_mode.len() {
         let brm: u8 = st.machines.redstone_mode[m_idx]
         if brm != world_pool.REDSTONE_IGNORE
             && !world_pool.redstone_allows(brm, marrow.WorldRead.redstone_get(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z) > 0u8)
@@ -3909,11 +4037,19 @@ priv fn mhk_relay_machine_out_via_transporter(
     if rate <= 0i64 {
         return false
     }
-    let slots: u64 = if is_qe { 1u64 } else { resource.Inventory.slot_count(st.machines.output_inv[m_idx]) }
+    let slots: u64 = if is_qe {
+        1u64
+    } else if is_aux {
+        resource.Inventory.slot_count(st.aux_machines[m_idx].output_inv)
+    } else {
+        resource.Inventory.slot_count(st.machines.output_inv[m_idx])
+    }
     let s: u64 = 0u64
     while s < slots {
         let stk: resource.ResourceStack = if is_qe {
             mmh_entangle_probe_item(st, m_pay)
+        } else if is_aux {
+            resource.Inventory.get(st.aux_machines[m_idx].output_inv, s)
         } else {
             resource.Inventory.get(st.machines.output_inv[m_idx], s)
         }
@@ -3945,6 +4081,8 @@ priv fn mhk_relay_machine_out_via_transporter(
                                             if sim > 0i64 {
                                                 let ex: resource.ResourceStack = if is_qe {
                                                     mmh_entangle_extract_item(mut st, m_pay, sim)
+                                                } else if is_aux {
+                                                    resource.Inventory.extract_at(mut st.aux_machines[m_idx].output_inv, s, sim, false)
                                                 } else {
                                                     resource.Inventory.extract_at(mut st.machines.output_inv[m_idx], s, sim, false)
                                                 }
@@ -3953,6 +4091,8 @@ priv fn mhk_relay_machine_out_via_transporter(
                                                     if acc < ex.amount {
                                                         if is_qe {
                                                             let _: i64 = mmh_entangle_insert_item(mut st, m_pay, stk.key, ex.amount - acc, false)
+                                                        } else if is_aux {
+                                                            let _: i64 = resource.Inventory.insert_at(mut st.aux_machines[m_idx].output_inv, s, stk.key, ex.amount - acc, false)
                                                         } else {
                                                             let _: i64 = resource.Inventory.insert_at(mut st.machines.output_inv[m_idx], s, stk.key, ex.amount - acc, false)
                                                         }
@@ -3970,6 +4110,8 @@ priv fn mhk_relay_machine_out_via_transporter(
                                             if can_put > 0i64 {
                                                 let ex: resource.ResourceStack = if is_qe {
                                                     mmh_entangle_extract_item(mut st, m_pay, can_put)
+                                                } else if is_aux {
+                                                    resource.Inventory.extract_at(mut st.aux_machines[m_idx].output_inv, s, can_put, false)
                                                 } else {
                                                     resource.Inventory.extract_at(mut st.machines.output_inv[m_idx], s, can_put, false)
                                                 }
@@ -3979,6 +4121,8 @@ priv fn mhk_relay_machine_out_via_transporter(
                                                     if put < ex.amount {
                                                         if is_qe {
                                                             let _: i64 = mmh_entangle_insert_item(mut st, m_pay, stk.key, ex.amount - put, false)
+                                                        } else if is_aux {
+                                                            let _: i64 = resource.Inventory.insert_at(mut st.aux_machines[m_idx].output_inv, s, stk.key, ex.amount - put, false)
                                                         } else {
                                                             let _: i64 = resource.Inventory.insert_at(mut st.machines.output_inv[m_idx], s, stk.key, ex.amount - put, false)
                                                         }
@@ -7706,6 +7850,13 @@ priv fn mhk_has_any_anchor_upgrade(st: MekModState) -> bool {
         }
         pi += 1u64
     }
+    let xi: u64 = 0u64
+    while xi < st.aux_machines.len() {
+        if st.aux_machines[xi].upgrades.anchor > 0u8 {
+            return true
+        }
+        xi += 1u64
+    }
     false
 }
 
@@ -7754,6 +7905,8 @@ priv fn mhk_sync_anchor_chunk_tickets(mut live: MekLiveState) needs { marrow.Wor
                     .DigitalMiner => pu < live.state.miners.len() && live.state.miners[pu].upgrades.anchor > 0u8,
                     .FormulaicAssemblicator => pu < live.state.assemblicators.len() && live.state.assemblicators[pu].upgrades.anchor > 0u8,
                     .ElectricPump | .FluidicPlenisher => pu < live.state.pumps.len() && live.state.pumps[pu].upgrades.anchor > 0u8,
+                    .PigmentExtractor | .PigmentMixer | .PaintingMachine | .NutritionalLiquifier | .AntiprotonicNucleosynthesizer =>
+                        pu < live.state.aux_machines.len() && live.state.aux_machines[pu].upgrades.anchor > 0u8,
                     _ => false,
                 }
                 if anchored {
@@ -11419,6 +11572,56 @@ priv fn mhk_step_lasers_live(mut live: MekLiveState) -> bool needs { marrow.Worl
 }
 
 
+priv fn mhk_prime_aux_food_for_key(
+    mut st: MekModState,
+    pu: u64,
+    rk: resource.ResourceKey,
+    item_hash: u64,
+    meta_id: u32,
+) needs { marrow.WorldRead } {
+    if pu >= st.aux_machines.len() || rk.bits == 0u64 || item_hash == 0u64 || meta_id == MMH_META_ID_INVALID {
+        return
+    }
+    if st.aux_machines[pu].cached_food_key == rk.bits {
+        return
+    }
+    let (rh, mid): (u64, u32) = mhk_canonical_item_hash_for(mut st, item_hash, meta_id)
+    if rh == 0u64 {
+        return
+    }
+    st.aux_machines[pu].cached_food_key = rk.bits
+    if marrow.WorldRead.item_food(rh, mid) is .Some(fi) {
+        if (fi.flags & marrow.FOOD_FLAG_HAS_FOOD) != 0u32 && fi.nutrition > 0i32 {
+            let raw_mb: i64 = fi.nutrition.to_i64() * MEKASUIT_NUTRITION_PASTE_PER_SHANK
+            let cap: i64 = mmh_nonneg_i64(st.aux_machines[pu].fluid_cap)
+            st.aux_machines[pu].cached_food_paste_mb = if cap > 0i64 && raw_mb > cap { cap } else { raw_mb }
+        } else {
+            // Consumable without FOOD component (for example a potion) or zero nutrition.
+            st.aux_machines[pu].cached_food_paste_mb = -1i64
+        }
+    } else {
+        // Unseeded or non-food: defer to verified vanilla food lookup (0 = rejected).
+        st.aux_machines[pu].cached_food_paste_mb = 0i64
+    }
+}
+
+priv fn mhk_prime_nutritional_liquifiers_live(mut live: MekLiveState) needs { marrow.WorldRead } {
+    let n: u64 = live.state.aux_machines.len()
+    let i: u64 = 0u64
+    while i < n {
+        if live.state.aux_machines[i].kind == .NutritionalLiquifier {
+            let sk: resource.ResourceStack = resource.Inventory.get(live.state.aux_machines[i].input_inv, 0u64)
+            if !resource.stack_is_empty(sk) && live.state.aux_machines[i].cached_food_key != sk.key.bits {
+                let (rh, mid): (u64, u32) = mhk_item_key_to_port(mut live.state, sk.key)
+                if rh != 0u64 {
+                    mhk_prime_aux_food_for_key(mut live.state, i, sk.key, rh, mid)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
 priv fn mhk_prime_fuelwood_heaters_live(mut live: MekLiveState) -> bool needs { marrow.WorldRead } {
     let hn: u64 = live.state.heaters.len()
     if hn == 0u64 {
@@ -13337,9 +13540,6 @@ priv fn mhk_fallback_screen_ref(bk: MekBlockKind) -> Option<MekScreenRef> {
         | .LaserAmplifier
         | .LaserTractorBeam
         | .SeismicVibrator
-        | .PigmentExtractor
-        | .PigmentMixer
-        | .NutritionalLiquifier
         | .DimensionalStabilizer => .Some(.Core(.ElectricMachine)),
         .QioImporter | .QioExporter | .QioRedstoneAdapter => .Some(.Core(.QioDashboard)),
         _ => .None,
@@ -13491,7 +13691,10 @@ priv fn mhk_is_lazy_hydratable_block(spec: MekBlockSpec) -> bool {
             | .Chargepad
             | .ModificationStation
             | .Oredictionificator
+            | .PigmentExtractor
+            | .PigmentMixer
             | .PaintingMachine
+            | .NutritionalLiquifier
             | .AntiprotonicNucleosynthesizer
             | .SecurityDesk
             | .PersonalChest
@@ -16397,6 +16600,8 @@ priv fn mhk_selected_upgrade_target(st: MekModState) -> (MgsTargetKind, u64) {
             .DigitalMiner => return if pu < st.miners.len() { (.Miner, pu) } else { (.None, MGS_INDEX_NONE) },
             .FormulaicAssemblicator => return if pu < st.assemblicators.len() { (.Assemblicator, pu) } else { (.None, MGS_INDEX_NONE) },
             .ElectricPump | .FluidicPlenisher => return if pu < st.pumps.len() { (.Pump, pu) } else { (.None, MGS_INDEX_NONE) },
+            .PigmentExtractor | .PigmentMixer | .PaintingMachine | .NutritionalLiquifier | .AntiprotonicNucleosynthesizer =>
+                return if pu < st.aux_machines.len() { (.AuxMachine, pu) } else { (.None, MGS_INDEX_NONE) },
             _ => return (.None, MGS_INDEX_NONE),
         }
     }
@@ -16679,6 +16884,22 @@ priv fn mhk_apply_dump_tank_action(mut st: MekModState, act: MekGuiSdkAction) ->
             let (nk, nm): (u64, i64) = mmh_apply_tank_dump_value(tk.content_key, tk.amount_mb, tk.capacity_mb, mode)
             st.standalone_tanks[tidx].content_key = nk
             st.standalone_tanks[tidx].amount_mb = nm
+        }
+        return true
+    }
+    if mmh_selected_aux_idx(st) is .Some(aidx) {
+        if mode == MEK_GUI_VENT_DUMPING {
+            let ak: MekBlockKind = st.aux_machines[aidx].kind
+            if ak == .NutritionalLiquifier {
+                st.aux_machines[aidx].fluid_out_mb = 0i64
+                st.aux_machines[aidx].fluid_out_key = 0u64
+            } else if ak == .PigmentExtractor || ak == .PigmentMixer {
+                st.aux_machines[aidx].chem_out_mb = 0i64
+                st.aux_machines[aidx].chem_out_key = 0u64
+            } else {
+                st.aux_machines[aidx].chem_in_mb = 0i64
+                st.aux_machines[aidx].chem_in_key = 0u64
+            }
         }
         return true
     }
@@ -18002,6 +18223,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     let prev_spilled: u64 = live.state.transmitters.pending_spilled.len()
     mhk_sync_live_env(mut live)
     let heater_primed: bool = mhk_prime_fuelwood_heaters_live(mut live)
+    mhk_prime_nutritional_liquifiers_live(mut live)
     let div_changed: bool = mhk_sync_diversion_redstone(mut live.state)
     mhk_sync_live_redstone_power(mut live.state)
     mmh_on_server_tick_inner(mut live.state, false, false)

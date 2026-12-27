@@ -314,6 +314,12 @@ pub struct MekAuxMachineState {
     pub fluid_cap: i64,
     /// `true` while processing on the most recent server tick.
     pub active: bool,
+    /// Installed machine upgrade counts (Speed, Energy, Muffling, Anchor, etc.).
+    pub upgrades: UpgradeCounts,
+    /// Transient `ResourceKey.bits` last queried via `WorldRead.item_food` (not persisted).
+    pub cached_food_key: u64,
+    /// Transient paste output in mB for `cached_food_key` (`0` = uncached, `-1` = non-food).
+    pub cached_food_paste_mb: i64,
 }
 
 /// Runtime state for utility blocks (`ModificationStation`, `Oredictionificator`,
@@ -395,14 +401,30 @@ priv fn mmh_new_bin(tier_raw: u8) -> MekBinState {
     }
 }
 
-priv fn mmh_new_aux_machine(kind: MekBlockKind) -> MekAuxMachineState {
-    let (mtype, cap, rate, dur): (u32, i64, i64, i32) = match kind {
+priv fn mmh_aux_base_stats(kind: MekBlockKind) -> (u32, i64, i64, i32) {
+    match kind {
         .PigmentExtractor => (MEK_RECIPE_MACHINE_PIGMENT_EXTRACTOR, MMH_AUX_MACHINE_CAP_FE, 40i64, 100i32),
         .PigmentMixer => (MEK_RECIPE_MACHINE_PIGMENT_MIXER, MMH_AUX_MACHINE_CAP_FE, 40i64, 1i32),
         .PaintingMachine => (MEK_RECIPE_MACHINE_PAINTING, MMH_AUX_MACHINE_CAP_FE, 40i64, 100i32),
         .NutritionalLiquifier => (MMH_RECIPE_MACHINE_NUTRITIONAL, MMH_AUX_MACHINE_CAP_FE, 40i64, 100i32),
         _ => (MEK_RECIPE_MACHINE_NUCLEOSYNTHESIZER, MMH_NUCLEO_CAP_FE, 1_000i64, 500i32),
     }
+}
+
+/// Applies `u` (clamped) to `a`, recomputing `energy_cap` and `energy_per_tick` and clamping stored `energy`.
+pub fn MekAuxMachineState.set_upgrades(mut a: MekAuxMachineState, u: UpgradeCounts) {
+    let cu: UpgradeCounts = UpgradeCounts.clamped(u)
+    let (_, base_cap, base_rate, _): (u32, i64, i64, i32) = mmh_aux_base_stats(a.kind)
+    a.upgrades = cu
+    a.energy_cap = upgrade_max_energy(base_cap, cu)
+    if a.energy > a.energy_cap {
+        a.energy = a.energy_cap
+    }
+    a.energy_per_tick = factory_energy_per_tick(base_rate, cu)
+}
+
+priv fn mmh_new_aux_machine(kind: MekBlockKind) -> MekAuxMachineState {
+    let (mtype, cap, rate, dur): (u32, i64, i64, i32) = mmh_aux_base_stats(kind)
     MekAuxMachineState {
         kind: kind,
         recipe_machine_type: mtype,
@@ -424,7 +446,272 @@ priv fn mmh_new_aux_machine(kind: MekBlockKind) -> MekAuxMachineState {
         fluid_out_mb: 0i64,
         fluid_cap: MMH_AUX_MACHINE_TANK_CAP,
         active: false,
+        upgrades: UpgradeCounts.none(),
+        cached_food_key: 0u64,
+        cached_food_paste_mb: 0i64,
     }
+}
+
+priv fn mmh_is_mc_item_key(base_bits: u64, raw_bits: u64, name: str) -> bool {
+    base_bits == recipe_mc_key(name) || raw_bits == content.id_hash(MC_NS, name)
+}
+
+/// Returns the vanilla Minecraft `FoodProperties.nutrition` value (`> 0`) for `key_bits`
+/// (either folded `ResourceKey.bits` or canonical 64-bit item hash), or `0` for non-food items.
+/// Live server ticks additionally consult `marrow.WorldRead.item_food` for modded and
+/// component-patched items.
+pub fn mek_food_nutrition(key_bits: u64) -> i32 {
+    if key_bits == 0u64 {
+        return 0i32
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+    let base: u64 = resource.key_with_meta(rk, 0u32).bits
+    if mmh_is_mc_item_key(base, key_bits, "apple") { return 4i32 }
+    if mmh_is_mc_item_key(base, key_bits, "baked_potato") { return 5i32 }
+    if mmh_is_mc_item_key(base, key_bits, "beef") { return 3i32 }
+    if mmh_is_mc_item_key(base, key_bits, "beetroot") { return 1i32 }
+    if mmh_is_mc_item_key(base, key_bits, "beetroot_soup") { return 6i32 }
+    if mmh_is_mc_item_key(base, key_bits, "bread") { return 5i32 }
+    if mmh_is_mc_item_key(base, key_bits, "carrot") { return 3i32 }
+    if mmh_is_mc_item_key(base, key_bits, "chicken") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "chorus_fruit") { return 4i32 }
+    if mmh_is_mc_item_key(base, key_bits, "cod") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "cooked_beef") { return 8i32 }
+    if mmh_is_mc_item_key(base, key_bits, "cooked_chicken") { return 6i32 }
+    if mmh_is_mc_item_key(base, key_bits, "cooked_cod") { return 5i32 }
+    if mmh_is_mc_item_key(base, key_bits, "cooked_mutton") { return 6i32 }
+    if mmh_is_mc_item_key(base, key_bits, "cooked_porkchop") { return 8i32 }
+    if mmh_is_mc_item_key(base, key_bits, "cooked_rabbit") { return 5i32 }
+    if mmh_is_mc_item_key(base, key_bits, "cooked_salmon") { return 6i32 }
+    if mmh_is_mc_item_key(base, key_bits, "cookie") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "dried_kelp") { return 1i32 }
+    if mmh_is_mc_item_key(base, key_bits, "enchanted_golden_apple") { return 4i32 }
+    if mmh_is_mc_item_key(base, key_bits, "glow_berries") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "golden_apple") { return 4i32 }
+    if mmh_is_mc_item_key(base, key_bits, "golden_carrot") { return 6i32 }
+    if mmh_is_mc_item_key(base, key_bits, "honey_bottle") { return 6i32 }
+    if mmh_is_mc_item_key(base, key_bits, "melon_slice") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "mushroom_stew") { return 6i32 }
+    if mmh_is_mc_item_key(base, key_bits, "mutton") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "poisonous_potato") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "porkchop") { return 3i32 }
+    if mmh_is_mc_item_key(base, key_bits, "potato") { return 1i32 }
+    if mmh_is_mc_item_key(base, key_bits, "pufferfish") { return 1i32 }
+    if mmh_is_mc_item_key(base, key_bits, "pumpkin_pie") { return 8i32 }
+    if mmh_is_mc_item_key(base, key_bits, "rabbit") { return 3i32 }
+    if mmh_is_mc_item_key(base, key_bits, "rabbit_stew") { return 10i32 }
+    if mmh_is_mc_item_key(base, key_bits, "rotten_flesh") { return 4i32 }
+    if mmh_is_mc_item_key(base, key_bits, "salmon") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "spider_eye") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "suspicious_stew") { return 6i32 }
+    if mmh_is_mc_item_key(base, key_bits, "sweet_berries") { return 2i32 }
+    if mmh_is_mc_item_key(base, key_bits, "tropical_fish") { return 1i32 }
+    0i32
+}
+
+priv fn mmh_aux_food_paste_mb(a: MekAuxMachineState, key: resource.ResourceKey) -> i64 {
+    if key.bits == 0u64 {
+        return 0i64
+    }
+    if a.cached_food_key == key.bits && a.cached_food_paste_mb != 0i64 {
+        return if a.cached_food_paste_mb > 0i64 { a.cached_food_paste_mb } else { 0i64 }
+    }
+    let nut: i32 = mek_food_nutrition(key.bits)
+    if nut > 0i32 {
+        nut.to_i64() * MEKASUIT_NUTRITION_PASTE_PER_SHANK
+    } else {
+        0i64
+    }
+}
+
+priv fn mmh_aux_can_item_in(bk: MekBlockKind) -> bool {
+    bk == .PigmentExtractor
+        || bk == .PaintingMachine
+        || bk == .NutritionalLiquifier
+        || bk == .AntiprotonicNucleosynthesizer
+}
+
+priv fn mmh_aux_can_item_out(bk: MekBlockKind) -> bool {
+    bk == .PaintingMachine || bk == .AntiprotonicNucleosynthesizer
+}
+
+priv fn mmh_aux_can_fluid_out(bk: MekBlockKind) -> bool {
+    bk == .NutritionalLiquifier
+}
+
+priv fn mmh_aux_can_chem_in(bk: MekBlockKind) -> bool {
+    bk == .PigmentMixer || bk == .PaintingMachine || bk == .AntiprotonicNucleosynthesizer
+}
+
+priv fn mmh_aux_can_chem_out(bk: MekBlockKind) -> bool {
+    bk == .PigmentExtractor || bk == .PigmentMixer
+}
+
+priv fn mmh_selected_aux_idx(st: MekModState) -> Option<u64> {
+    if mhk_selected_block_info(st) is .Some((bk, payload)) {
+        let pu: u64 = payload.to_u64()
+        if mmh_is_aux_machine_kind(bk) && pu < st.aux_machines.len() {
+            return .Some(pu)
+        }
+    }
+    .None
+}
+
+priv fn mmh_aux_insert_item(
+    mut st: MekModState,
+    pu: u64,
+    rk: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if pu >= st.aux_machines.len() || amount <= 0i64 || rk.bits == 0u64 {
+        return 0i64
+    }
+    let bk: MekBlockKind = st.aux_machines[pu].kind
+    if !mmh_aux_can_item_in(bk) {
+        return 0i64
+    }
+    if bk == .NutritionalLiquifier && mmh_aux_food_paste_mb(st.aux_machines[pu], rk) <= 0i64 {
+        return 0i64
+    }
+    resource.Inventory.insert_at(mut st.aux_machines[pu].input_inv, 0u64, rk, amount, simulate)
+}
+
+priv fn mmh_aux_insert_chem(
+    mut st: MekModState,
+    pu: u64,
+    ck: u64,
+    amount_mb: i64,
+    simulate: bool,
+) -> i64 {
+    if pu >= st.aux_machines.len() || amount_mb <= 0i64 || ck == 0u64 {
+        return 0i64
+    }
+    let bk: MekBlockKind = st.aux_machines[pu].kind
+    if !mmh_aux_can_chem_in(bk) {
+        return 0i64
+    }
+    let cap: i64 = mmh_nonneg_i64(st.aux_machines[pu].chem_cap)
+    if cap <= 0i64 {
+        return 0i64
+    }
+    let c1k: u64 = st.aux_machines[pu].chem_in_key
+    let c1m: i64 = mmh_nonneg_i64(st.aux_machines[pu].chem_in_mb)
+    if bk == .PigmentMixer {
+        let c2k: u64 = st.aux_machines[pu].chem_in2_key
+        let c2m: i64 = mmh_nonneg_i64(st.aux_machines[pu].chem_in2_mb)
+        // Route matching pigment into its existing tank so two distinct pigments never collide.
+        let use_slot: u8 = if c1m > 0i64 && c1k == ck {
+            1u8
+        } else if c2m > 0i64 && c2k == ck {
+            2u8
+        } else if c1m == 0i64 {
+            1u8
+        } else if c2m == 0i64 {
+            2u8
+        } else {
+            0u8
+        }
+        if use_slot == 1u8 {
+            let sp: i64 = if cap > c1m { cap - c1m } else { 0i64 }
+            let take: i64 = if amount_mb < sp { amount_mb } else { sp }
+            if !simulate && take > 0i64 {
+                st.aux_machines[pu].chem_in_key = ck
+                st.aux_machines[pu].chem_in_mb = c1m + take
+            }
+            return take
+        }
+        if use_slot == 2u8 {
+            let sp: i64 = if cap > c2m { cap - c2m } else { 0i64 }
+            let take: i64 = if amount_mb < sp { amount_mb } else { sp }
+            if !simulate && take > 0i64 {
+                st.aux_machines[pu].chem_in2_key = ck
+                st.aux_machines[pu].chem_in2_mb = c2m + take
+            }
+            return take
+        }
+        return 0i64
+    }
+    if c1m > 0i64 && c1k != ck {
+        return 0i64
+    }
+    let sp: i64 = if cap > c1m { cap - c1m } else { 0i64 }
+    let take: i64 = if amount_mb < sp { amount_mb } else { sp }
+    if !simulate && take > 0i64 {
+        st.aux_machines[pu].chem_in_key = ck
+        st.aux_machines[pu].chem_in_mb = c1m + take
+    }
+    take
+}
+
+priv fn mmh_aux_probe_chem_out(st: MekModState, pu: u64) -> (u64, i64) {
+    if pu >= st.aux_machines.len() || !mmh_aux_can_chem_out(st.aux_machines[pu].kind) {
+        return (0u64, 0i64)
+    }
+    let ck: u64 = st.aux_machines[pu].chem_out_key
+    let cm: i64 = st.aux_machines[pu].chem_out_mb
+    if ck != 0u64 && cm > 0i64 { (ck, cm) } else { (0u64, 0i64) }
+}
+
+priv fn mmh_aux_extract_chem_out(mut st: MekModState, pu: u64, amount_mb: i64) -> i64 {
+    if pu >= st.aux_machines.len() || amount_mb <= 0i64 || !mmh_aux_can_chem_out(st.aux_machines[pu].kind) {
+        return 0i64
+    }
+    let cur: i64 = mmh_nonneg_i64(st.aux_machines[pu].chem_out_mb)
+    let take: i64 = if amount_mb < cur { amount_mb } else { cur }
+    if take > 0i64 {
+        st.aux_machines[pu].chem_out_mb = cur - take
+        if st.aux_machines[pu].chem_out_mb <= 0i64 {
+            st.aux_machines[pu].chem_out_mb = 0i64
+            st.aux_machines[pu].chem_out_key = 0u64
+        }
+    }
+    take
+}
+
+priv fn mmh_aux_refund_chem_out(mut st: MekModState, pu: u64, ck: u64, amount_mb: i64) {
+    if pu >= st.aux_machines.len() || amount_mb <= 0i64 || ck == 0u64 {
+        return
+    }
+    let cap: i64 = mmh_nonneg_i64(st.aux_machines[pu].chem_cap)
+    let next: i64 = resource.sat_add_i64(mmh_nonneg_i64(st.aux_machines[pu].chem_out_mb), amount_mb)
+    st.aux_machines[pu].chem_out_key = ck
+    st.aux_machines[pu].chem_out_mb = if next > cap { cap } else { next }
+}
+
+priv fn mmh_aux_probe_fluid_out(st: MekModState, pu: u64) -> (u64, i64) {
+    if pu >= st.aux_machines.len() || !mmh_aux_can_fluid_out(st.aux_machines[pu].kind) {
+        return (0u64, 0i64)
+    }
+    let fk: u64 = st.aux_machines[pu].fluid_out_key
+    let fm: i64 = st.aux_machines[pu].fluid_out_mb
+    if fk != 0u64 && fm > 0i64 { (fk, fm) } else { (0u64, 0i64) }
+}
+
+priv fn mmh_aux_extract_fluid_out(mut st: MekModState, pu: u64, amount_mb: i64) -> i64 {
+    if pu >= st.aux_machines.len() || amount_mb <= 0i64 || !mmh_aux_can_fluid_out(st.aux_machines[pu].kind) {
+        return 0i64
+    }
+    let cur: i64 = mmh_nonneg_i64(st.aux_machines[pu].fluid_out_mb)
+    let take: i64 = if amount_mb < cur { amount_mb } else { cur }
+    if take > 0i64 {
+        st.aux_machines[pu].fluid_out_mb = cur - take
+        if st.aux_machines[pu].fluid_out_mb <= 0i64 {
+            st.aux_machines[pu].fluid_out_mb = 0i64
+            st.aux_machines[pu].fluid_out_key = 0u64
+        }
+    }
+    take
+}
+
+priv fn mmh_aux_refund_fluid_out(mut st: MekModState, pu: u64, fk: u64, amount_mb: i64) {
+    if pu >= st.aux_machines.len() || amount_mb <= 0i64 || fk == 0u64 {
+        return
+    }
+    let cap: i64 = mmh_nonneg_i64(st.aux_machines[pu].fluid_cap)
+    let next: i64 = resource.sat_add_i64(mmh_nonneg_i64(st.aux_machines[pu].fluid_out_mb), amount_mb)
+    st.aux_machines[pu].fluid_out_key = fk
+    st.aux_machines[pu].fluid_out_mb = if next > cap { cap } else { next }
 }
 
 priv fn mmh_new_utility(kind: MekBlockKind) -> MekUtilityBlockState {
@@ -2755,7 +3042,7 @@ priv fn mmh_apply_default_energy_sink_ports(mut st: MekModState, dense: u32, kin
     // Mechanical Pipes on Electric Pumps and Thermodynamic Conductors on Resistive
     // Heaters) keep rendering endpoint arms in `render_live.blood`.
     let mask: u8 = mrl_block_default_port_mask(kind) | MEK_PORT_MASK_ENERGY
-    let pm: world_pool.PortMode = if kind == .ElectricPump || kind == .ResistiveHeater || kind == .FormulaicAssemblicator { .InputOutput } else { .Input }
+    let pm: world_pool.PortMode = if kind == .ElectricPump || kind == .ResistiveHeater || kind == .FormulaicAssemblicator || mmh_is_aux_machine_kind(kind) { .InputOutput } else { .Input }
     let f: u8 = 0u8
     while f < world_pool.FACE_COUNT {
         let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, pm)
@@ -4702,14 +4989,28 @@ priv fn mmh_interact_block_core(
             if mmh_open_ref_internal(mut st, player_id, scr, payload, h, dim, x, y, z, anchor) { .Some(scr) } else { .None }
         },
         .AntiprotonicNucleosynthesizer => {
+            if pu >= st.aux_machines.len() { return .None }
             let scr: MekScreenRef = .Core(.AntiprotonicNucleosynthesizer)
             let anchor: MekSessionAnchor = mmh_block_anchor(player_id, mek_screen_ref_kind_id(scr), dim, x, y, z)
-            if mmh_open_ref_internal(mut st, player_id, scr, 0u32, h, dim, x, y, z, anchor) { .Some(scr) } else { .None }
+            if mmh_open_ref_internal(mut st, player_id, scr, payload, h, dim, x, y, z, anchor) { .Some(scr) } else { .None }
         },
         .PaintingMachine => {
+            if pu >= st.aux_machines.len() { return .None }
             let scr: MekScreenRef = .Core(.PaintingMachine)
             let anchor: MekSessionAnchor = mmh_block_anchor(player_id, mek_screen_ref_kind_id(scr), dim, x, y, z)
-            if mmh_open_ref_internal(mut st, player_id, scr, 0u32, h, dim, x, y, z, anchor) { .Some(scr) } else { .None }
+            if mmh_open_ref_internal(mut st, player_id, scr, payload, h, dim, x, y, z, anchor) { .Some(scr) } else { .None }
+        },
+        .PigmentMixer => {
+            if pu >= st.aux_machines.len() { return .None }
+            let scr: MekScreenRef = .Core(.ChemicalInfuser)
+            let anchor: MekSessionAnchor = mmh_block_anchor(player_id, mek_screen_ref_kind_id(scr), dim, x, y, z)
+            if mmh_open_ref_internal_ex(mut st, player_id, scr, payload, h, dim, x, y, z, anchor, .Some(.ChemicalInfuser)) { .Some(scr) } else { .None }
+        },
+        .PigmentExtractor | .NutritionalLiquifier => {
+            if pu >= st.aux_machines.len() { return .None }
+            let scr: MekScreenRef = .Core(.ElectricMachine)
+            let anchor: MekSessionAnchor = mmh_block_anchor(player_id, mek_screen_ref_kind_id(scr), dim, x, y, z)
+            if mmh_open_ref_internal_ex(mut st, player_id, scr, payload, h, dim, x, y, z, anchor, .Some(.ElectricMachine)) { .Some(scr) } else { .None }
         },
         .EnergyCube => {
             if pu >= st.energy_cubes.cubes.len() {
@@ -5317,6 +5618,7 @@ pub fn mek_on_block_break(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32)
             if pu < st.aux_machines.len() {
                 mmh_push_inventory_drops(mut drops, st.aux_machines[pu].input_inv)
                 mmh_push_inventory_drops(mut drops, st.aux_machines[pu].output_inv)
+                mmh_push_upgrade_drops(mut drops, st.aux_machines[pu].upgrades)
                 let last: u64 = st.aux_machines.len() - 1u64
                 let moved_bk: MekBlockKind = st.aux_machines[last].kind
                 let _: Option<MekAuxMachineState> = try { .Some(st.aux_machines.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
@@ -6316,6 +6618,16 @@ priv fn mmh_probe_block_item(st: MekModState, bk: MekBlockKind, pu: u64) -> (u64
             }
             s += 1u64
         }
+    } else if mmh_aux_can_item_out(bk) && pu < st.aux_machines.len() {
+        let slots: u64 = resource.Inventory.slot_count(st.aux_machines[pu].output_inv)
+        let s: u64 = 0u64
+        while s < slots {
+            let sk: resource.ResourceStack = resource.Inventory.get(st.aux_machines[pu].output_inv, s)
+            if !resource.stack_is_empty(sk) {
+                return (sk.key.bits, sk.amount, s)
+            }
+            s += 1u64
+        }
     }
     (0u64, 0i64, 0u64)
 }
@@ -6341,6 +6653,9 @@ priv fn mmh_extract_block_item(mut st: MekModState, bk: MekBlockKind, pu: u64, s
     }
     if bk == .DigitalMiner && pu < st.miner_out_invs.len() {
         return resource.Inventory.extract_at(mut st.miner_out_invs[pu], slot, amount, false).amount
+    }
+    if mmh_aux_can_item_out(bk) && pu < st.aux_machines.len() {
+        return resource.Inventory.extract_at(mut st.aux_machines[pu].output_inv, slot, amount, false).amount
     }
     0i64
 }
@@ -6378,6 +6693,9 @@ priv fn mmh_insert_block_item_into(
             return 0i64
         }
         return resource.Inventory.insert(mut st.heaters[pu].fuel_inv, rk, amount, false)
+    }
+    if mmh_aux_can_item_in(bk) && pu < st.aux_machines.len() {
+        return mmh_aux_insert_item(mut st, pu, rk, amount, false)
     }
     if bk == .Transmitter && pu < st.transmitters.node_kind.len() {
         if st.transmitters.node_kind[pu] == tx_kind_to_u8(.LogisticalTransporter) {
@@ -7118,17 +7436,20 @@ priv fn mmh_step_aux_machines(mut st: MekModState) {
         let rate: i64 = st.aux_machines[i].energy_per_tick
         if kind == .NutritionalLiquifier {
             let sk: resource.ResourceStack = resource.Inventory.get(st.aux_machines[i].input_inv, 0u64)
-            let fits: bool = (st.aux_machines[i].fluid_out_key == 0u64 || st.aux_machines[i].fluid_out_key == paste_k)
-                && st.aux_machines[i].fluid_cap - st.aux_machines[i].fluid_out_mb >= MMH_NUTRITIONAL_PASTE_MB
+            let paste_mb: i64 = if resource.stack_is_empty(sk) { 0i64 } else { mmh_aux_food_paste_mb(st.aux_machines[i], sk.key) }
+            let fits: bool = paste_mb > 0i64
+                && (st.aux_machines[i].fluid_out_key == 0u64 || st.aux_machines[i].fluid_out_key == paste_k)
+                && st.aux_machines[i].fluid_cap - st.aux_machines[i].fluid_out_mb >= paste_mb
             if !resource.stack_is_empty(sk) && fits && st.aux_machines[i].energy >= rate {
                 st.aux_machines[i].energy = st.aux_machines[i].energy - rate
                 st.aux_machines[i].progress = st.aux_machines[i].progress + 1i32
                 st.aux_machines[i].active = true
-                let dur: i32 = if st.aux_machines[i].duration <= 0i32 { 1i32 } else { st.aux_machines[i].duration }
+                let base_dur: i32 = if st.aux_machines[i].duration <= 0i32 { 1i32 } else { st.aux_machines[i].duration }
+                let dur: i32 = factory_ticks_for_speed(base_dur, st.aux_machines[i].upgrades)
                 if st.aux_machines[i].progress >= dur {
                     let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.aux_machines[i].input_inv, 0u64, 1i64, false)
                     st.aux_machines[i].fluid_out_key = paste_k
-                    st.aux_machines[i].fluid_out_mb = st.aux_machines[i].fluid_out_mb + MMH_NUTRITIONAL_PASTE_MB
+                    st.aux_machines[i].fluid_out_mb = st.aux_machines[i].fluid_out_mb + paste_mb
                     st.aux_machines[i].progress = 0i32
                 }
             } else {
@@ -7299,10 +7620,14 @@ priv fn mmh_step_aux_machines(mut st: MekModState) {
                         matched = true
                         let dur: i32 = if r.duration_ticks > 0u32 {
                             if r.duration_ticks > std.i32.MAX.to_u32() { std.i32.MAX } else { r.duration_ticks.to_i32() }
+                        } else if st.aux_machines[i].upgrades.speed > 0u8 {
+                            let (_, _, _, def_dur): (u32, i64, i64, i32) = mmh_aux_base_stats(kind)
+                            def_dur
                         } else {
                             st.aux_machines[i].duration
                         }
-                        let eff_dur: i32 = if dur <= 0i32 { 1i32 } else { dur }
+                        let base_dur: i32 = if dur <= 0i32 { 1i32 } else { dur }
+                        let eff_dur: i32 = factory_ticks_for_speed(base_dur, st.aux_machines[i].upgrades)
                         st.aux_machines[i].duration = eff_dur
                         st.aux_machines[i].energy = st.aux_machines[i].energy - rate
                         st.aux_machines[i].progress = st.aux_machines[i].progress + 1i32
@@ -8279,6 +8604,8 @@ priv fn mmh_screen_has_backing(st: MekModState, scr: MekScreenRef) -> bool {
                 mmh_select_idx(st.miners.len(), st.selected_id) != MMH_INDEX_NONE
             } else if sid == .FusionReactor {
                 mmh_select_idx(st.multiblocks.fusions.len(), st.selected_id) != MMH_INDEX_NONE
+            } else if st.active_screen == .Machine && mmh_selected_aux_idx(st).is_some() {
+                true
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 mmh_find_machine_idx(st.machines, st.selected_id, false) != MMH_INDEX_NONE
             } else {
@@ -8312,6 +8639,12 @@ priv fn mmh_is_session_slot_backed(st: MekModState, slot_id: u16) -> bool {
                 slot_id < MMH_MINER_INV_SLOTS.to_u16()
             } else if sid == .FusionReactor {
                 slot_id == 0u16
+            } else if st.active_screen == .Machine && mmh_selected_aux_idx(st) is .Some(aidx) {
+                let ak: MekBlockKind = st.aux_machines[aidx].kind
+                let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
+                (mmh_aux_can_item_in(ak) && sem.input == .Some(slot_id))
+                    || (ak == .PaintingMachine && sem.extra == .Some(slot_id))
+                    || (mmh_aux_can_item_out(ak) && (sem.output == .Some(slot_id) || sem.output2 == .Some(slot_id)))
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
                 sem.input == .Some(slot_id)
@@ -8667,6 +9000,32 @@ priv fn mmh_pull_active_machine_slots(mut st: MekModState, scr: MekScreenRef, in
                         mmh_sync_slot_if_changed(mut st.ui.active_session, 0u16, storage.SlotStack.empty())
                     }
                 }
+            } else if st.active_screen == .Machine && mmh_selected_aux_idx(st) is .Some(aidx) {
+                st.ui.active_session_has_backing = true
+                let ak: MekBlockKind = st.aux_machines[aidx].kind
+                let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
+                if mmh_aux_can_item_in(ak) {
+                    if sem.input is .Some(is_idx) {
+                        let in_ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.item_max_stacks, st.ui.active_session, is_idx, resource.Inventory.get(st.aux_machines[aidx].input_inv, 0u64))
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, is_idx, in_ss)
+                    }
+                }
+                if ak == .PaintingMachine {
+                    if sem.extra is .Some(ex_idx) {
+                        let ex_ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.item_max_stacks, st.ui.active_session, ex_idx, resource.Inventory.get(st.aux_machines[aidx].input_inv, 1u64))
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, ex_idx, ex_ss)
+                    }
+                }
+                if mmh_aux_can_item_out(ak) {
+                    if sem.output is .Some(os_idx) {
+                        let out_ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.item_max_stacks, st.ui.active_session, os_idx, resource.Inventory.get(st.aux_machines[aidx].output_inv, 0u64))
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, os_idx, out_ss)
+                    }
+                    if sem.output2 is .Some(os2_idx) {
+                        let out2_ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.item_max_stacks, st.ui.active_session, os2_idx, resource.Inventory.get(st.aux_machines[aidx].output_inv, 1u64))
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, os2_idx, out2_ss)
+                    }
+                }
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
                 if idx != MMH_INDEX_NONE {
@@ -8844,6 +9203,36 @@ priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                 }
             } else if sid == .DynamicTank {
                 let _: bool = mmh_process_active_mb_fluid_slots(mut st)
+            } else if st.active_screen == .Machine && mmh_selected_aux_idx(st) is .Some(aidx) {
+                st.ui.active_session_has_backing = true
+                let ak: MekBlockKind = st.aux_machines[aidx].kind
+                let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
+                if mmh_aux_can_item_in(ak) {
+                    if sem.input is .Some(is_idx) {
+                        let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, is_idx)
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.aux_machines[aidx].input_inv, 0u64, rs)
+                    }
+                }
+                if ak == .PaintingMachine {
+                    if sem.extra is .Some(ex_idx) {
+                        let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, ex_idx)
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.aux_machines[aidx].input_inv, 1u64, rs)
+                    }
+                }
+                if mmh_aux_can_item_out(ak) {
+                    if sem.output is .Some(os_idx) {
+                        let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, os_idx)
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.aux_machines[aidx].output_inv, 0u64, rs)
+                    }
+                    if sem.output2 is .Some(os2_idx) {
+                        let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, os2_idx)
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.aux_machines[aidx].output_inv, 1u64, rs)
+                    }
+                }
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
                 if idx != MMH_INDEX_NONE {
@@ -9363,6 +9752,12 @@ priv fn mmh_is_session_slot_folded_backed(st: MekModState, scr: MekScreenRef, sl
                 sem.input == .Some(slot_id) || sem.output == .Some(slot_id)
             } else if sid == .DigitalMiner {
                 slot_id < MMH_MINER_INV_SLOTS.to_u16()
+            } else if st.active_screen == .Machine && mmh_selected_aux_idx(st) is .Some(aidx) {
+                let ak: MekBlockKind = st.aux_machines[aidx].kind
+                let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
+                (mmh_aux_can_item_in(ak) && sem.input == .Some(slot_id))
+                    || (ak == .PaintingMachine && sem.extra == .Some(slot_id))
+                    || (mmh_aux_can_item_out(ak) && (sem.output == .Some(slot_id) || sem.output2 == .Some(slot_id)))
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
                 let sem: MekSemanticSlots = mek_screen_semantic_slots(sid)
                 sem.input == .Some(slot_id)
