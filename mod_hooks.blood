@@ -6569,6 +6569,48 @@ priv fn mmh_step_heaters(mut st: MekModState) {
     }
 }
 
+priv fn mmh_deliver_laser_to_mek_block(
+    mut st: MekModState,
+    cur: world_pool.DimPos,
+    bk: MekBlockKind,
+    pay: u32,
+    joules: i64,
+) -> bool {
+    let pu: u64 = pay.to_u64()
+    if bk == .LaserAmplifier && pu < st.laser_amplifiers.len() {
+        let entry: MekLaserAmpEntry = st.laser_amplifiers[pu]
+        let acc: i64 = LaserAmplifier.receive_j(mut entry.amp, joules)
+        st.laser_amplifiers[pu] = entry
+        return acc > 0i64
+    }
+    if bk == .LaserTractorBeam && pu < st.laser_tractor_beams.len() {
+        let cap: i64 = st.laser_tractor_beams[pu].energy_cap_j
+        let cur_e: i64 = st.laser_tractor_beams[pu].energy_j
+        let space: i64 = if cap > cur_e { cap - cur_e } else { 0i64 }
+        let add: i64 = if joules < space { joules } else { space }
+        st.laser_tractor_beams[pu].energy_j = cur_e + add
+        return add > 0i64
+    }
+    if bk == .LaserFocusMatrix && mmh_pos_in_graph_bounds(cur.x, cur.y, cur.z) {
+        if MekMbPool.lookup_block(st.mb_pool, cur.dim, cur.x, cur.y, cur.z) is .Some(rec_id) {
+            if MekMbPool.get(st.mb_pool, rec_id) is .Some(rec) {
+                let fidx: u64 = rec.payload_idx.to_u64()
+                if rec.kind == .FusionReactor && fidx < st.multiblocks.fusions.len() {
+                    let fus: FusionReactor = st.multiblocks.fusions[fidx]
+                    let prev_ign: bool = fus.ignited
+                    let _: i64 = FusionReactor.receive_laser_j(mut fus, joules)
+                    if !fus.ignited {
+                        let _: bool = FusionReactor.try_ignite(mut fus)
+                    }
+                    st.multiblocks.fusions[fidx] = fus
+                    return joules > 0i64 || fus.ignited != prev_ign
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn mmh_deliver_laser_beam(mut st: MekModState, origin: world_pool.DimPos, facing: u8, joules: i64) {
     if joules <= 0i64 || facing >= world_pool.FACE_COUNT {
         return
@@ -6581,32 +6623,7 @@ priv fn mmh_deliver_laser_beam(mut st: MekModState, origin: world_pool.DimPos, f
         }
         cur = next_p
         if mmh_lookup_world(st, cur.dim, cur.x, cur.y, cur.z) is .Some((_, _, bk, _, pay)) {
-            let pu: u64 = pay.to_u64()
-            if bk == .LaserAmplifier && pu < st.laser_amplifiers.len() {
-                let entry: MekLaserAmpEntry = st.laser_amplifiers[pu]
-                let _: i64 = LaserAmplifier.receive_j(mut entry.amp, joules)
-                st.laser_amplifiers[pu] = entry
-            } else if bk == .LaserTractorBeam && pu < st.laser_tractor_beams.len() {
-                let cap: i64 = st.laser_tractor_beams[pu].energy_cap_j
-                let cur_e: i64 = st.laser_tractor_beams[pu].energy_j
-                let space: i64 = if cap > cur_e { cap - cur_e } else { 0i64 }
-                let add: i64 = if joules < space { joules } else { space }
-                st.laser_tractor_beams[pu].energy_j = cur_e + add
-            } else if bk == .LaserFocusMatrix && mmh_pos_in_graph_bounds(cur.x, cur.y, cur.z) {
-                if MekMbPool.lookup_block(st.mb_pool, cur.dim, cur.x, cur.y, cur.z) is .Some(rec_id) {
-                    if MekMbPool.get(st.mb_pool, rec_id) is .Some(rec) {
-                        let fidx: u64 = rec.payload_idx.to_u64()
-                        if rec.kind == .FusionReactor && fidx < st.multiblocks.fusions.len() {
-                            let fus: FusionReactor = st.multiblocks.fusions[fidx]
-                            let _: i64 = FusionReactor.receive_laser_j(mut fus, joules)
-                            if !fus.ignited {
-                                let _: bool = FusionReactor.try_ignite(mut fus)
-                            }
-                            st.multiblocks.fusions[fidx] = fus
-                        }
-                    }
-                }
-            }
+            let _: bool = mmh_deliver_laser_to_mek_block(mut st, cur, bk, pay, joules)
             return
         }
         step += 1i32
@@ -7137,8 +7154,8 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool) {
     mmh_step_entangloporters(mut st)
     mmh_step_advanced_solars(mut st)
     mmh_step_heaters(mut st)
-    mmh_step_lasers(mut st)
     if step_miners {
+        mmh_step_lasers(mut st)
         mmh_step_pumps(mut st)
     }
     mmh_step_aux_machines(mut st)
