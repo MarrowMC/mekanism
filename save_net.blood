@@ -930,7 +930,7 @@ priv fn msn_is_known_top_tag(tag: u16) -> bool {
         || (tag >= 10u16 && tag <= 22u16)
         || (tag >= 30u16 && tag <= 36u16)
         || (tag >= 40u16 && tag <= 54u16)
-        || (tag >= 60u16 && tag <= 76u16)
+        || (tag >= 60u16 && tag <= 78u16)
 }
 
 priv fn msn_all_le_6(a: [u8; 6], max_v: u8) -> bool {
@@ -2740,6 +2740,8 @@ priv const MSN_TLV_MACHINE_EXTRA: u16 = 73u16
 priv const MSN_TLV_MACHINE_POWER: u16 = 74u16
 priv const MSN_TLV_CANON_ITEMS: u16 = 75u16
 priv const MSN_TLV_MINER_FILTERS: u16 = 76u16
+priv const MSN_TLV_MACHINE_MODES: u16 = 77u16
+priv const MSN_TLV_TANK_MODES: u16 = 78u16
 
 priv const MSN_SLOT_STACK_BYTES: u64 = 20u64
 priv const MSN_ROBIT_AUX_SLOT_COUNT: u64 = 16u64
@@ -3812,6 +3814,53 @@ priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
             mfi += 1u64
         }
         save.SaveWriter.end_nested(mut w)
+    }
+
+    let has_any_mach_mode: bool = false
+    let mmi: u64 = 0u64
+    while mmi < st.machines.kind.len() {
+        let dl: u8 = if mmi < st.machines.dump_mode_left.len() { st.machines.dump_mode_left[mmi] } else { 0u8 }
+        let dr: u8 = if mmi < st.machines.dump_mode_right.len() { st.machines.dump_mode_right[mmi] } else { 0u8 }
+        let rm: u8 = if mmi < st.machines.rotary_mode.len() { st.machines.rotary_mode[mmi] } else { 0u8 }
+        if dl != 0u8 || dr != 0u8 || rm != 0u8 {
+            has_any_mach_mode = true
+            break
+        }
+        mmi += 1u64
+    }
+    if has_any_mach_mode {
+        let mb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.machines.kind.len() * 3u64)
+        mmi = 0u64
+        while mmi < st.machines.kind.len() {
+            let dl: u8 = if mmi < st.machines.dump_mode_left.len() { st.machines.dump_mode_left[mmi] % MEK_GUI_VENT_MODE_COUNT } else { 0u8 }
+            let dr: u8 = if mmi < st.machines.dump_mode_right.len() { st.machines.dump_mode_right[mmi] % MEK_GUI_VENT_MODE_COUNT } else { 0u8 }
+            let rm: u8 = if mmi < st.machines.rotary_mode.len() { st.machines.rotary_mode[mmi] } else { 0u8 }
+            mb.push_byte(dl)
+            mb.push_byte(dr)
+            mb.push_byte(if rm <= MEK_ROTARY_DECONDENSE { rm } else { MEK_ROTARY_AUTO })
+            mmi += 1u64
+        }
+        save.SaveWriter.put_bytes(mut w, MSN_TLV_MACHINE_MODES, mb.view_of())
+    }
+    let has_any_tank_mode: bool = false
+    let tmi: u64 = 0u64
+    while tmi < st.standalone_tanks.len() && tmi < st.standalone_tank_modes.len() {
+        if st.standalone_tank_modes[tmi] != 0u8 {
+            has_any_tank_mode = true
+            break
+        }
+        tmi += 1u64
+    }
+    if has_any_tank_mode {
+        let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.standalone_tanks.len())
+        tmi = 0u64
+        while tmi < st.standalone_tanks.len() {
+            let fm: u8 = mmh_tank_fill_mode(st, tmi)
+            let dm: u8 = mmh_tank_dump_mode(st, tmi)
+            tb.push_byte(fm | (dm << 4u8))
+            tmi += 1u64
+        }
+        save.SaveWriter.put_bytes(mut w, MSN_TLV_TANK_MODES, tb.view_of())
     }
 
     let .Some(tlv) = save.SaveWriter.try_finish(move w) else {
@@ -5292,6 +5341,10 @@ priv fn msn_decode_mek_mtlv(
     let has_mach_rs: bool = false
     let mach_extras: Vec<(u64, resource.ResourceStack)> = Vec.new<(u64, resource.ResourceStack)>()
     let mach_powers: Vec<(u64, resource.ResourceStack)> = Vec.new<(u64, resource.ResourceStack)>()
+    let has_mach_modes: bool = false
+    let mach_modes: Vec<u8> = Vec.new<u8>()
+    let has_tank_modes: bool = false
+    let tank_modes: Vec<u8> = Vec.new<u8>()
     let has_advanced_solars_tag: bool = false
     let decoded_spilled: Vec<TxSpilledStack> = Vec.new<TxSpilledStack>()
     let seen_robits: Set<u64> = Set.new<u64>()
@@ -6635,6 +6688,33 @@ priv fn msn_decode_mek_mtlv(
                     save.SaveReader.skip_field(mut mfr, mff)
                 }
             }
+        } else if f.tag == MSN_TLV_MACHINE_MODES {
+            let .Some(mb) = save.SaveReader.read_bytes(r, f) else { return .Err("bad machine modes") }
+            if mb.len() % 3u64 != 0u64 || mb.len() / 3u64 > max_list { return .Err("bad machine modes len") }
+            let mi: u64 = 0u64
+            while mi < mb.len() {
+                if mb[mi] >= MEK_GUI_VENT_MODE_COUNT || mb[mi + 1u64] >= MEK_GUI_VENT_MODE_COUNT || mb[mi + 2u64] > MEK_ROTARY_DECONDENSE {
+                    return .Err("bad machine mode value")
+                }
+                mach_modes.push(mb[mi])
+                mach_modes.push(mb[mi + 1u64])
+                mach_modes.push(mb[mi + 2u64])
+                mi += 3u64
+            }
+            has_mach_modes = true
+        } else if f.tag == MSN_TLV_TANK_MODES {
+            let .Some(tb) = save.SaveReader.read_bytes(r, f) else { return .Err("bad tank modes") }
+            if tb.len() > max_list { return .Err("bad tank modes len") }
+            let ti: u64 = 0u64
+            while ti < tb.len() {
+                let raw: u8 = tb[ti]
+                if (raw & 0x0Fu8) >= MEK_FILL_MODE_COUNT || ((raw >> 4u8) & 0x0Fu8) >= MEK_GUI_VENT_MODE_COUNT {
+                    return .Err("bad tank mode value")
+                }
+                tank_modes.push(raw)
+                ti += 1u64
+            }
+            has_tank_modes = true
         } else {
             save.SaveReader.skip_field(mut r, f)
         }
@@ -6653,6 +6733,12 @@ priv fn msn_decode_mek_mtlv(
     }
     if has_mach_rs && mach_rs.len() != tmp.machines.redstone_mode.len() {
         return .Err("machine rs length mismatch")
+    }
+    if has_mach_modes && mach_modes.len() != tmp.machines.kind.len() * 3u64 {
+        return .Err("machine modes length mismatch")
+    }
+    if has_tank_modes && tank_modes.len() != tmp.standalone_tanks.len() {
+        return .Err("tank modes length mismatch")
     }
     if tmp.miner_out_invs.len() > tmp.miners.len() {
         return .Err("too many miner out invs")
@@ -6678,6 +6764,19 @@ priv fn msn_decode_mek_mtlv(
     while ri_i < mach_rs.len() && ri_i < tmp.machines.redstone_mode.len() {
         tmp.machines.redstone_mode[ri_i] = mach_rs[ri_i]
         ri_i += 1u64
+    }
+    if has_mach_modes {
+        let mm_i: u64 = 0u64
+        while mm_i < tmp.machines.kind.len() {
+            let base: u64 = mm_i * 3u64
+            tmp.machines.dump_mode_left[mm_i] = mach_modes[base]
+            tmp.machines.dump_mode_right[mm_i] = mach_modes[base + 1u64]
+            tmp.machines.rotary_mode[mm_i] = mach_modes[base + 2u64]
+            mm_i += 1u64
+        }
+    }
+    if has_tank_modes {
+        tmp.standalone_tank_modes = move tank_modes
     }
     let ex_i: u64 = 0u64
     while ex_i < mach_extras.len() {

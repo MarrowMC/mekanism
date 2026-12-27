@@ -648,7 +648,22 @@ pub struct MekMachinePool {
     pub handles: Vec<world_pool.WorldHandle>,
     /// Per-machine redstone control mode (`world_pool.REDSTONE_*`).
     pub redstone_mode: Vec<u8>,
+    /// Per-machine primary/left chemical dump mode (`MEK_GUI_VENT_*`).
+    pub dump_mode_left: Vec<u8>,
+    /// Per-machine secondary/right chemical dump mode (`MEK_GUI_VENT_*`).
+    pub dump_mode_right: Vec<u8>,
+    /// Per-machine Rotary Condensentrator direction mode (`MEK_ROTARY_*`).
+    pub rotary_mode: Vec<u8>,
 }
+
+/// Rotary Condensentrator mode: accept either direction (default for standalone pools).
+pub const MEK_ROTARY_AUTO: u8 = 0u8
+
+/// Rotary Condensentrator mode: condensentrating (chemical gas -> liquid fluid only).
+pub const MEK_ROTARY_CONDENSE: u8 = 1u8
+
+/// Rotary Condensentrator mode: decondensentrating (liquid fluid -> chemical gas only).
+pub const MEK_ROTARY_DECONDENSE: u8 = 2u8
 
 /// Creates an empty `MekMachinePool`.
 pub fn MekMachinePool.new() -> MekMachinePool {
@@ -693,6 +708,9 @@ pub fn MekMachinePool.new() -> MekMachinePool {
         dim: Vec.new<i32>(),
         handles: Vec.new<world_pool.WorldHandle>(),
         redstone_mode: Vec.new<u8>(),
+        dump_mode_left: Vec.new<u8>(),
+        dump_mode_right: Vec.new<u8>(),
+        rotary_mode: Vec.new<u8>(),
     }
 }
 
@@ -822,6 +840,9 @@ pub fn MekMachinePool.add_machine_in_dim(
     pool.dim.push(dim)
     pool.handles.push(handle)
     pool.redstone_mode.push(world_pool.REDSTONE_IGNORE)
+    pool.dump_mode_left.push(0u8)
+    pool.dump_mode_right.push(0u8)
+    pool.rotary_mode.push(MEK_ROTARY_AUTO)
     idx
 }
 
@@ -899,6 +920,9 @@ pub fn MekMachinePool.swap_pop_row(mut pool: MekMachinePool, idx: u64) -> Option
     world_pool.swap_pop_i32(mut pool.dim, sw)
     world_pool.swap_pop<world_pool.WorldHandle>(mut pool.handles, sw)
     world_pool.swap_pop_u8(mut pool.redstone_mode, sw)
+    world_pool.swap_pop_u8(mut pool.dump_mode_left, sw)
+    world_pool.swap_pop_u8(mut pool.dump_mode_right, sw)
+    world_pool.swap_pop_u8(mut pool.rotary_mode, sw)
     moved_handle
 }
 
@@ -2153,6 +2177,43 @@ priv fn fac_energy_per_op(fe_t: i64, ops_cap: u32) -> i64 {
     if q < 1i64 { 1i64 } else { q }
 }
 
+priv fn fac_rotary_allows_recipe(
+    pool: MekMachinePool,
+    m: u64,
+    recipes: craft.RecipeIndex,
+    r: craft.RecipeDef,
+) -> bool {
+    if m >= pool.kind.len() || pool.kind[m] != .RotaryCondensentrator || m >= pool.rotary_mode.len() {
+        return true
+    }
+    let rm: u8 = pool.rotary_mode[m]
+    if rm == MEK_ROTARY_AUTO || r.in_len == 0u16 {
+        return true
+    }
+    let ing: craft.Ingredient = recipes.ingredients[r.in_off.to_u64()]
+    if ing.is_tag {
+        if r.out_len == 0u16 {
+            return true
+        }
+        let ok: u8 = resource.key_kind_raw(resource.key_from_bits(recipes.outputs[r.out_off.to_u64()].key))
+        if rm == MEK_ROTARY_CONDENSE {
+            return ok == 1u8
+        }
+        if rm == MEK_ROTARY_DECONDENSE {
+            return ok == 2u8
+        }
+        return true
+    }
+    let ik: u8 = resource.key_kind_raw(resource.key_from_bits(ing.key_or_tag))
+    if rm == MEK_ROTARY_CONDENSE {
+        ik != 1u8
+    } else if rm == MEK_ROTARY_DECONDENSE {
+        ik != 2u8
+    } else {
+        true
+    }
+}
+
 priv fn lane_can_satisfy_inputs_tags(
     pool: MekMachinePool,
     m: u64,
@@ -2164,6 +2225,9 @@ priv fn lane_can_satisfy_inputs_tags(
     members: [u64],
 ) -> bool {
     let r: craft.RecipeDef = recipes.recipes[r_idx]
+    if !fac_rotary_allows_recipe(pool, m, recipes, r) {
+        return false
+    }
     let lo: u64 = r.in_off.to_u64()
     let hi: u64 = lo + r.in_len.to_u64()
     let rem_fluid: i64 = pool.fluid_in_mb[m]
@@ -2650,6 +2714,9 @@ priv fn fac_lane_can_satisfy_index(
     per_tick: bool,
 ) -> bool {
     let r: craft.RecipeDef = mrecipes.index.recipes[r_idx]
+    if !fac_rotary_allows_recipe(pool, m, mrecipes.index, r) {
+        return false
+    }
     let lo: u64 = r.in_off.to_u64()
     let hi: u64 = lo + r.in_len.to_u64()
     let has_exprs: bool = match meta_opt {
