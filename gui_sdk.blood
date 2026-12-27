@@ -588,6 +588,7 @@ priv enum MgsTargetKind {
     Miner,
     Assemblicator,
     Pump,
+    AuxMachine,
     Entangloporter,
     Sorter,
 }
@@ -2364,6 +2365,7 @@ priv fn mgs_read_upgrades(st: MekModState, target: MgsTargetKind, idx: u64) -> U
         .Miner => if idx < st.miners.len() { st.miners[idx].upgrades } else { UpgradeCounts.none() },
         .Assemblicator => if idx < st.assemblicators.len() { st.assemblicators[idx].upgrades } else { UpgradeCounts.none() },
         .Pump => if idx < st.pumps.len() { st.pumps[idx].upgrades } else { UpgradeCounts.none() },
+        .AuxMachine => if idx < st.aux_machines.len() { st.aux_machines[idx].upgrades } else { UpgradeCounts.none() },
         _ => UpgradeCounts.none(),
     }
 }
@@ -2377,6 +2379,7 @@ priv fn mgs_has_upgrade_target(st: MekModState, target: MgsTargetKind, idx: u64)
         .Miner => idx < st.miners.len(),
         .Assemblicator => idx < st.assemblicators.len(),
         .Pump => idx < st.pumps.len(),
+        .AuxMachine => idx < st.aux_machines.len(),
         _ => false,
     }
 }
@@ -2404,6 +2407,11 @@ priv fn mgs_write_upgrades(mut st: MekModState, target: MgsTargetKind, idx: u64,
         .Pump => {
             if idx < st.pumps.len() {
                 MekPumpState.set_upgrades(mut st.pumps[idx], u)
+            }
+        },
+        .AuxMachine => {
+            if idx < st.aux_machines.len() {
+                MekAuxMachineState.set_upgrades(mut st.aux_machines[idx], u)
             }
         },
         _ => {},
@@ -3418,6 +3426,71 @@ priv fn mgs_find_selected_adv_solar_idx(st: MekModState) -> u64 {
     MGS_INDEX_NONE
 }
 
+priv fn mgs_aux_kind_to_variant(bk: MekBlockKind) -> Option<MekGuiSdkVariant> {
+    match bk {
+        .PigmentExtractor => .Some(.PigmentExtractor),
+        .PigmentMixer => .Some(.PigmentMixer),
+        .PaintingMachine => .Some(.PaintingMachine),
+        .NutritionalLiquifier => .Some(.NutritionalLiquifier),
+        .AntiprotonicNucleosynthesizer => .Some(.AntiprotonicNucleosynthesizer),
+        _ => .None,
+    }
+}
+
+priv fn mgs_read_aux_snap(a: MekAuxMachineState, canon: Map<u32, u64>) -> MgsMachSnap {
+    let eff_dur: i32 = if a.kind == .NutritionalLiquifier {
+        factory_ticks_for_speed(if a.duration > 0i32 { a.duration } else { 1i32 }, a.upgrades)
+    } else {
+        a.duration
+    }
+    let p01: f32 = if eff_dur > 0i32 {
+        mgs_ratio01(a.progress.to_i64(), eff_dur.to_i64())
+    } else {
+        0.0f32
+    }
+    let s_in: resource.ResourceStack = resource.Inventory.get(a.input_inv, 0u64)
+    let s_ex: resource.ResourceStack = resource.Inventory.get(a.input_inv, 1u64)
+    let s_out: resource.ResourceStack = resource.Inventory.get(a.output_inv, 0u64)
+    let s_out2: resource.ResourceStack = resource.Inventory.get(a.output_inv, 1u64)
+    let ccap: i64 = if a.chem_cap > 0i64 { a.chem_cap } else { MMH_AUX_MACHINE_TANK_CAP }
+    let fcap: i64 = if a.fluid_cap > 0i64 { a.fluid_cap } else { MMH_AUX_MACHINE_TANK_CAP }
+    MgsMachSnap {
+        kind: .EnrichmentChamber,
+        tier: .Basic,
+        pos_y: 64i32,
+        energy: a.energy,
+        energy_cap: if a.energy_cap > 0i64 { a.energy_cap } else { MMH_AUX_MACHINE_CAP_FE },
+        energy_rate: a.energy_per_tick,
+        progress01: p01,
+        in_key: mgs_display_res_key(canon, s_in.key),
+        in_amt: s_in.amount,
+        extra_key: mgs_display_res_key(canon, s_ex.key),
+        extra_amt: s_ex.amount,
+        out_key: mgs_display_res_key(canon, s_out.key),
+        out_amt: s_out.amount,
+        out2_key: mgs_display_res_key(canon, s_out2.key),
+        out2_amt: s_out2.amount,
+        fl_in_key: 0u64,
+        fl_in_mb: 0i64,
+        fl_in_cap: fcap,
+        fl_out_key: a.fluid_out_key,
+        fl_out_mb: a.fluid_out_mb,
+        fl_out_cap: fcap,
+        ch_in_key: a.chem_in_key,
+        ch_in_mb: a.chem_in_mb,
+        ch_in_cap: ccap,
+        ch_in2_key: a.chem_in2_key,
+        ch_in2_mb: a.chem_in2_mb,
+        ch_in2_cap: ccap,
+        ch_out_key: a.chem_out_key,
+        ch_out_mb: a.chem_out_mb,
+        ch_out_cap: ccap,
+        ch_out2_key: 0u64,
+        ch_out2_mb: 0i64,
+        ch_out2_cap: ccap,
+    }
+}
+
 priv fn mgs_render_machine_core(
     th: kit_vanilla.VanillaTheme,
     sid: MekScreenId,
@@ -3425,12 +3498,19 @@ priv fn mgs_render_machine_core(
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
 ) -> MekGuiSdkAction needs { marrow.Ui } {
-    let idx: u64 = mgs_find_machine_idx(st.machines, st.selected_id, false)
-    let snap: MgsMachSnap = mgs_read_mach_snap(st.machines, st.canonical_item_hashes, idx)
+    let aux_idx: u64 = mmh_selected_aux_idx(st) ?? MGS_INDEX_NONE
+    let idx: u64 = if aux_idx != MGS_INDEX_NONE { MGS_INDEX_NONE } else { mgs_find_machine_idx(st.machines, st.selected_id, false) }
+    let snap: MgsMachSnap = if aux_idx != MGS_INDEX_NONE {
+        mgs_read_aux_snap(st.aux_machines[aux_idx], st.canonical_item_hashes)
+    } else {
+        mgs_read_mach_snap(st.machines, st.canonical_item_hashes, idx)
+    }
     let v: MekGuiSdkVariant = if variant_override != .Auto {
         variant_override
     } else if sdk.variant_override != .Auto {
         sdk.variant_override
+    } else if aux_idx != MGS_INDEX_NONE {
+        mgs_aux_kind_to_variant(st.aux_machines[aux_idx].kind) ?? mgs_screen_to_variant(sid, snap.kind)
     } else {
         mgs_screen_to_variant(sid, snap.kind)
     }
@@ -3624,15 +3704,22 @@ priv fn mgs_render_machine_core(
             act = mgs_pick(act, mgs_slot(th, "mgs.cinf.sr", snap.extra_key, snap.extra_amt, .Input2, s_ex, marrow.rect(ox + 111.0f32, oy + 56.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             let cinf_dl: u8 = if v == .ChemicalInfuser && idx != MGS_INDEX_NONE && idx < st.machines.dump_mode_left.len() && st.machines.kind[idx] == .ChemicalInfuser { st.machines.dump_mode_left[idx] } else { st.ui.machine_dump_left }
-            if mgs_button(th, "mgs.cinf.dump", mgs_dump_short(cinf_dl), true, marrow.rect(ox + 81.0f32, oy + 58.0f32, 28.0f32, 12.0f32)) {
-                let next_dl: u8 = mek_gui_next_vent_mode(cinf_dl)
-                st.ui.machine_dump_left = next_dl
-                if v == .ChemicalInfuser && idx != MGS_INDEX_NONE && idx < st.machines.dump_mode_left.len() && st.machines.kind[idx] == .ChemicalInfuser {
-                    st.machines.dump_mode_left[idx] = next_dl
-                }
+            let cinf_lbl: str = if v == .PigmentMixer { "Dump" } else { mgs_dump_short(cinf_dl) }
+            if mgs_button(th, "mgs.cinf.dump", cinf_lbl, true, marrow.rect(ox + 81.0f32, oy + 58.0f32, 28.0f32, 12.0f32)) {
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
                 a.index = 0u8
-                a.value_u8 = next_dl
+                if v == .PigmentMixer && aux_idx != MGS_INDEX_NONE {
+                    st.aux_machines[aux_idx].chem_out_mb = 0i64
+                    st.aux_machines[aux_idx].chem_out_key = 0u64
+                    a.value_u8 = MEK_GUI_VENT_DUMPING
+                } else {
+                    let next_dl: u8 = mek_gui_next_vent_mode(cinf_dl)
+                    st.ui.machine_dump_left = next_dl
+                    if v == .ChemicalInfuser && idx != MGS_INDEX_NONE && idx < st.machines.dump_mode_left.len() && st.machines.kind[idx] == .ChemicalInfuser {
+                        st.machines.dump_mode_left[idx] = next_dl
+                    }
+                    a.value_u8 = next_dl
+                }
                 act = mgs_pick(act, a)
             }
         },
@@ -3708,7 +3795,15 @@ priv fn mgs_render_machine_core(
             mgs_tank_gauge(th, "mgs.ox.out", olbl, om, ocap, mgs_resource_color(ok, fb), is_fl, marrow.rect(ox + 96.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 132.0f32, oy + 26.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if mgs_button(th, "mgs.ox.dump", "Dump", true, marrow.rect(ox + 118.0f32, oy + 58.0f32, 34.0f32, 12.0f32)) {
-                if idx != MGS_INDEX_NONE {
+                if aux_idx != MGS_INDEX_NONE {
+                    if is_fl {
+                        st.aux_machines[aux_idx].fluid_out_mb = 0i64
+                        st.aux_machines[aux_idx].fluid_out_key = 0u64
+                    } else {
+                        st.aux_machines[aux_idx].chem_out_mb = 0i64
+                        st.aux_machines[aux_idx].chem_out_key = 0u64
+                    }
+                } else if idx != MGS_INDEX_NONE {
                     if is_fl {
                         st.machines.fluid_out_mb[idx] = 0i64
                         st.machines.fluid_out_key[idx] = 0u64
@@ -4087,6 +4182,8 @@ priv fn mgs_render_machine_core(
         || v == .FuelwoodHeater
     let (chrome_target, chrome_idx): (MgsTargetKind, u64) = if is_non_machine {
         (.None, MGS_INDEX_NONE)
+    } else if aux_idx != MGS_INDEX_NONE {
+        (.AuxMachine, aux_idx)
     } else if mhk_selected_block_info(st) is .Some((sbk, spay))
         && (sbk == .ElectricPump || sbk == .FluidicPlenisher)
         && spay.to_u64() < st.pumps.len()

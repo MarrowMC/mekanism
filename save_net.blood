@@ -3082,6 +3082,10 @@ priv fn msn_encode_companion_pools(
             save.SaveWriter.put_i64(mut w, 18u16, st.aux_machines[i].fluid_out_mb)
             save.SaveWriter.put_i64(mut w, 19u16, st.aux_machines[i].fluid_cap)
             save.SaveWriter.put_bool(mut w, 20u16, st.aux_machines[i].active)
+            if st.aux_machines[i].upgrades != UpgradeCounts.none() {
+                let ub: [u8; 7] = msn_encode_upgrades_7(st.aux_machines[i].upgrades)
+                save.SaveWriter.put_bytes(mut w, 21u16, ub)
+            }
             save.SaveWriter.end_nested(mut w)
             i += 1u64
         }
@@ -5004,9 +5008,10 @@ priv fn msn_decode_aux_machines(
             let has_fcap: bool = false
             let fcap_in: i64 = 0i64
             let active: bool = false
+            let upg: UpgradeCounts = UpgradeCounts.none()
             loop {
                 let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
-                if !msn_mark_field_tag(rf.tag, 20u16, mut seen_f) { return .Err("duplicate field tag") }
+                if !msn_mark_field_tag(rf.tag, 21u16, mut seen_f) { return .Err("duplicate field tag") }
                 if rf.tag == 1u16 {
                     let .Some(v) = save.SaveReader.read_u16(ir, rf) else { return .Err("bad aux kind") }
                     kind_raw = v
@@ -5076,6 +5081,10 @@ priv fn msn_decode_aux_machines(
                 } else if rf.tag == 20u16 {
                     let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad aux active") }
                     active = v
+                } else if rf.tag == 21u16 {
+                    let .Some(ub) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad aux upgrades") }
+                    let .Some(du) = msn_decode_upgrades_7(ub) else { return .Err("bad aux upgrades len") }
+                    upg = du
                 } else {
                     save.SaveReader.skip_field(mut ir, rf)
                 }
@@ -5084,6 +5093,7 @@ priv fn msn_decode_aux_machines(
             let .Some(bk) = mek_block_kind_from_u16(kind_raw) else { return .Err("bad aux machine kind") }
             if !mmh_is_aux_machine_kind(bk) { return .Err("bad aux machine kind") }
             let def: MekAuxMachineState = mmh_new_aux_machine(bk)
+            MekAuxMachineState.set_upgrades(mut def, upg)
             let ecap: i64 = msn_clamp_i64(if has_ecap { ecap_in } else { def.energy_cap }, 0i64, def.energy_cap)
             let rate: i64 = msn_clamp_i64(if has_rate { rate_in } else { def.energy_per_tick }, 0i64, def.energy_per_tick)
             let dur: i32 = msn_clamp_i64_to_i32(if has_dur { dur_in } else { def.duration.to_i64() }, 1i32, 2_147_483_646i32)

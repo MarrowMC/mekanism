@@ -1,0 +1,367 @@
+namespace mekanism
+
+// Live SimHost and offline integration tests for #45:
+// - port_bridge and external PortBus wiring for all 5 aux processing machines
+// - NutritionalLiquifier food validation (offline vanilla table + live WorldRead.item_food)
+// - Dedicated GUI variant rendering, ContainerSession slot backing, dump actions,
+//   upgrade install/extract, Anchor chunk tickets, break drops, and MTLV save/load
+
+@budget(max_heap_allocs: 0)
+priv fn amlt_food_lookup_no_alloc(apple_k: u64, dirt_k: u64, beef_k: u64) -> i32 {
+    mek_food_nutrition(apple_k) + mek_food_nutrition(dirt_k) + mek_food_nutrition(beef_k)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn amlt_port_step_no_alloc(mut st: MekModState) {
+    mek_step_port_transfers(mut st)
+}
+
+priv fn amlt_init_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.active_mod_slot = 1u16
+    })
+}
+
+priv fn amlt_has_node(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> bool {
+    mgst_has_node(sim, id)
+}
+
+test "mek_issue45_aux_port_bridge_all_domains_and_zero_alloc" {
+    let st: MekModState = MekModState.new()
+    let pig_a: u64 = chemical_key(CHEM_OXYGEN).bits
+    let pig_b: u64 = chemical_key(CHEM_HYDROGEN).bits
+    let pig_c: u64 = chemical_key(CHEM_SULFUR_DIOXIDE).bits
+    let anti_k: u64 = chemical_key(CHEM_ANTIMATTER).bits
+    let paste_k: u64 = fluid_key(FLUID_NUTRITIONAL_PASTE).bits
+    let apple_k: resource.ResourceKey = recipe_item_key(MC_NS, "apple")
+    let dirt_k: resource.ResourceKey = recipe_item_key(MC_NS, "dirt")
+    let wool_k: resource.ResourceKey = recipe_item_key(MC_NS, "white_wool")
+
+    // Zero-alloc food lookup probe.
+    assert amlt_food_lookup_no_alloc(apple_k.bits, dirt_k.bits, recipe_mc_key("cooked_beef")) == 12i32
+
+    // 1. Chemical: PigmentExtractor (0,64,0) -> Tube (1,64,0) -> PigmentMixer (2,64,0)
+    //    and ChemicalTank (2,64,2) -> Tube (2,64,1) -> PigmentMixer (2,64,0) (second distinct pigment -> chem_in2)
+    //    and PigmentMixer (2,64,0) -> Tube (3,64,0) -> PaintingMachine (4,64,0).
+    assert mek_on_block_place(mut st, "mekanism:pigment_extractor", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:ultimate_pressurized_tube", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:pigment_mixer", 0i32, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:ultimate_pressurized_tube", 0i32, 2i32, 64i32, 1i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_chemical_tank", 0i32, 2i32, 64i32, 2i32)
+    assert mek_on_block_place(mut st, "mekanism:ultimate_pressurized_tube", 0i32, 3i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:painting_machine", 0i32, 4i32, 64i32, 0i32)
+
+    // 2. Chemical: ChemicalTank (0,64,10) -> Tube (1,64,10) -> AntiprotonicNucleosynthesizer (2,64,10).
+    assert mek_on_block_place(mut st, "mekanism:basic_chemical_tank", 0i32, 0i32, 64i32, 10i32)
+    assert mek_on_block_place(mut st, "mekanism:ultimate_pressurized_tube", 0i32, 1i32, 64i32, 10i32)
+    assert mek_on_block_place(mut st, "mekanism:antiprotonic_nucleosynthesizer", 0i32, 2i32, 64i32, 10i32)
+
+    // 3. Fluid: NutritionalLiquifier (0,64,20) -> MechanicalPipe (1,64,20) -> FluidTank (2,64,20).
+    assert mek_on_block_place(mut st, "mekanism:nutritional_liquifier", 0i32, 0i32, 64i32, 20i32)
+    assert mek_on_block_place(mut st, "mekanism:ultimate_mechanical_pipe", 0i32, 1i32, 64i32, 20i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_fluid_tank", 0i32, 2i32, 64i32, 20i32)
+
+    // 4. Item: EnergizedSmelter (0,64,30) -> Transporter (1,64,30) -> PaintingMachine (2,64,30)
+    //    and PaintingMachine (2,64,30) -> Transporter (3,64,30) -> Crusher (4,64,30).
+    assert mek_on_block_place(mut st, "mekanism:energized_smelter", 0i32, 0i32, 64i32, 30i32)
+    assert mek_on_block_place(mut st, "mekanism:ultimate_logistical_transporter", 0i32, 1i32, 64i32, 30i32)
+    assert mek_on_block_place(mut st, "mekanism:painting_machine", 0i32, 2i32, 64i32, 30i32)
+    assert mek_on_block_place(mut st, "mekanism:ultimate_logistical_transporter", 0i32, 3i32, 64i32, 30i32)
+    assert mek_on_block_place(mut st, "mekanism:crusher", 0i32, 4i32, 64i32, 30i32)
+    assert set_block_side_mode(mut st, 0i32, 0i32, 64i32, 30i32, world_pool.FACE_EAST, .Output)
+    assert set_block_side_mode(mut st, 0i32, 4i32, 64i32, 30i32, world_pool.FACE_WEST, .Input)
+
+    // 5. Energy: EnergyCube (0,65,0) -> UniversalCable (0,65,1)? Direct via cable (0,65,0) to PigmentExtractor (0,64,0).
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 0i32, 65i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 0i32, 66i32, 0i32)
+    assert set_block_side_mode(mut st, 0i32, 0i32, 66i32, 0i32, world_pool.FACE_DOWN, .Output)
+    st.energy_cubes.cubes[0u64].energy = 2_000i64
+
+    // Seed buffers.
+    st.aux_machines[0u64].chem_out_key = pig_a
+    st.aux_machines[0u64].chem_out_mb = 200i64
+    st.standalone_tanks[0u64].content_key = pig_b
+    st.standalone_tanks[0u64].amount_mb = 150i64
+    st.aux_machines[1u64].chem_out_key = pig_c
+    st.aux_machines[1u64].chem_out_mb = 100i64
+    st.standalone_tanks[1u64].content_key = anti_k
+    st.standalone_tanks[1u64].amount_mb = 50i64
+    st.aux_machines[4u64].fluid_out_key = paste_k
+    st.aux_machines[4u64].fluid_out_mb = 300i64
+    assert resource.Inventory.insert_at(mut st.machines.output_inv[0u64], 0u64, wool_k, 4i64, false) == 4i64
+    assert resource.Inventory.insert_at(mut st.aux_machines[5u64].output_inv, 0u64, dirt_k, 3i64, false) == 3i64
+
+    // Configure PigmentMixer's west/south faces as Input and east face as Output so chem_out exits east only.
+    let pm_mask: u8 = MEK_PORT_MASK_ENERGY | MEK_PORT_MASK_CHEMICAL
+    assert set_block_port_mode(mut st, 0i32, 2i32, 64i32, 0i32, world_pool.FACE_WEST, pm_mask, .Input)
+    assert set_block_port_mode(mut st, 0i32, 2i32, 64i32, 0i32, world_pool.FACE_SOUTH, pm_mask, .Input)
+    assert set_block_port_mode(mut st, 0i32, 2i32, 64i32, 0i32, world_pool.FACE_EAST, pm_mask, .Output)
+    // Also set standalone tanks' tube-facing ports cleanly for deterministic direction.
+    assert set_block_port_mode(mut st, 0i32, 2i32, 64i32, 2i32, world_pool.FACE_NORTH, MEK_PORT_MASK_CHEMICAL, .Output)
+    assert set_block_port_mode(mut st, 0i32, 0i32, 64i32, 10i32, world_pool.FACE_EAST, MEK_PORT_MASK_CHEMICAL, .Output)
+    assert set_block_port_mode(mut st, 0i32, 2i32, 64i32, 20i32, world_pool.FACE_WEST, MEK_PORT_MASK_FLUID, .Input)
+    let t: u32 = 0u32
+    while t < 30u32 {
+        mek_on_server_tick(mut st)
+        t += 1u32
+    }
+
+    // Energy flowed into PigmentExtractor.
+    assert st.aux_machines[0u64].energy > 0i64
+    // PigmentExtractor drained and PigmentMixer received pigments into separate input tanks.
+    assert st.aux_machines[0u64].chem_out_mb < 200i64
+    assert st.aux_machines[1u64].chem_in_mb > 0i64
+    assert st.aux_machines[1u64].chem_in2_mb > 0i64
+    assert st.aux_machines[1u64].chem_in_key != st.aux_machines[1u64].chem_in2_key
+    // PigmentMixer output reached PaintingMachine chem_in (or tube).
+    assert st.aux_machines[2u64].chem_in_key == pig_c
+    assert st.aux_machines[2u64].chem_in_mb > 0i64
+    // Antimatter reached AntiprotonicNucleosynthesizer.
+    assert st.aux_machines[3u64].chem_in_key == anti_k
+    assert st.aux_machines[3u64].chem_in_mb == 50i64
+    // Nutritional paste reached FluidTank.
+    assert st.standalone_tanks[2u64].content_key == paste_k
+    assert st.standalone_tanks[2u64].amount_mb == 300i64
+    // Items moved Smelter -> PaintingMachine and PaintingMachine -> Crusher.
+    assert resource.Inventory.get(st.aux_machines[5u64].input_inv, 0u64).amount == 4i64
+    assert resource.Inventory.get(st.machines.input_inv[1u64], 0u64).amount == 3i64
+
+    // Warmed port_bridge step stays zero-alloc.
+    amlt_port_step_no_alloc(mut st)
+}
+
+test "mek_issue45_aux_external_portbus_and_food_validation" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    amlt_init_sim(sim)
+
+    let nb_slot: u16 = 9u16
+    let h_dirt: u64 = content.id_hash(MC_NS, "dirt")
+    let h_apple: u64 = content.id_hash(MC_NS, "apple")
+    let h_pie: u64 = content.id_hash("example", "berry_pie")
+    let h_potion: u64 = content.id_hash(MC_NS, "potion")
+    let h_diam: u64 = content.id_hash(MC_NS, "diamond")
+    let paste_k: u64 = fluid_key(FLUID_NUTRITIONAL_PASTE).bits
+    let pig_a: u64 = chemical_key(CHEM_OXYGEN).bits
+    let pig_b: u64 = chemical_key(CHEM_HYDROGEN).bits
+    let anti_k: u64 = chemical_key(CHEM_ANTIMATTER).bits
+
+    // Seed custom modded food (nutrition=6 -> 300 mB) and consumable-only potion (no FOOD flag).
+    let no_fx: [marrow.ItemConsumeEffect; 0] = []
+    let pie_info: marrow.ItemFoodInfo = marrow.item_food_info_empty()
+    pie_info.flags = marrow.FOOD_FLAG_HAS_FOOD | marrow.FOOD_FLAG_HAS_CONSUMABLE
+    pie_info.nutrition = 6i32
+    pie_info.saturation = 7.2f32
+    marrow.sim_set_item_food(sim, h_pie, 0u32, pie_info, no_fx)
+
+    let pot_info: marrow.ItemFoodInfo = marrow.item_food_info_empty()
+    pot_info.flags = marrow.FOOD_FLAG_HAS_CONSUMABLE
+    pot_info.nutrition = 0i32
+    marrow.sim_set_item_food(sim, h_potion, 0u32, pot_info, no_fx)
+
+    let live: MekLiveState = MekLiveState.new()
+    assert MekLiveState.place_block(mut live, "mekanism:nutritional_liquifier", 0i32, 0i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:pigment_extractor", 0i32, 10i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:pigment_mixer", 0i32, 20i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:painting_machine", 0i32, 30i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:antiprotonic_nucleosynthesizer", 0i32, 40i32, 64i32, 0i32)
+
+    // External PortBus neighbors:
+    // - Dirt source next to NutritionalLiquifier (must NOT be pulled).
+    let k_dirt_src = marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_dirt_src, nb_slot, marrow.PORT_ACCESS_EXTRACT, h_dirt, 0u32, 5i64, 64i64, 0u32)
+    // - Custom modded food (berry_pie) source next to NutritionalLiquifier (must be pulled!).
+    let k_pie_src = marrow.port_endpoint_key(0i32, 0i32, 64i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_pie_src, nb_slot, marrow.PORT_ACCESS_EXTRACT, h_pie, 0u32, 2i64, 64i64, 0u32)
+    // - Fluid sink next to NutritionalLiquifier (receives paste).
+    let k_fl_sink = marrow.port_endpoint_key(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, k_fl_sink, nb_slot, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 1_000_000i64, 0u32)
+    // - Chemical sink next to PigmentExtractor.
+    let k_pe_sink = marrow.port_endpoint_key(0i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
+    assert marrow.sim_port_register_full(sim, k_pe_sink, nb_slot, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64, 0u32)
+    // - Two distinct chemical sources next to PigmentMixer.
+    let k_pm_a = marrow.port_endpoint_key(0i32, 19i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL)
+    let k_pm_b = marrow.port_endpoint_key(0i32, 21i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
+    assert marrow.sim_port_register_full(sim, k_pm_a, nb_slot, marrow.PORT_ACCESS_EXTRACT, pig_a, 0u32, 100i64, 10_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_pm_b, nb_slot, marrow.PORT_ACCESS_EXTRACT, pig_b, 0u32, 100i64, 10_000i64, 0u32)
+    // - Antimatter source + item sink next to AntiprotonicNucleosynthesizer.
+    let k_an_chem = marrow.port_endpoint_key(0i32, 39i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL)
+    let k_an_item = marrow.port_endpoint_key(0i32, 41i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_an_chem, nb_slot, marrow.PORT_ACCESS_EXTRACT, anti_k, 0u32, 40i64, 10_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_an_item, nb_slot, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 64i64, 0u32)
+
+    live.state.aux_machines[0u64].energy = 10_000i64
+    live.state.aux_machines[0u64].duration = 2i32
+    live.state.aux_machines[1u64].chem_out_key = pig_a
+    live.state.aux_machines[1u64].chem_out_mb = 120i64
+    assert resource.Inventory.insert_at(mut live.state.aux_machines[4u64].output_inv, 0u64, mhk_port_to_res_key(h_diam, 0u32), 2i64, false) == 2i64
+
+    provide { marrow.SimHost(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        // PigmentMixer must NOT expose an ITEM port.
+        let pm_item_v: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 20i32, 65i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+        assert !pm_item_v.present
+
+        // Step 1: pulls berry_pie (not dirt), pushes pigment & diamond, pulls 2 pigments & antimatter.
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let dirt_v: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+        assert dirt_v.amount == 5i64
+        assert resource.Inventory.get(live.state.aux_machines[0u64].input_inv, 0u64).amount == 2i64
+        assert live.state.aux_machines[1u64].chem_out_mb == 0i64
+        assert live.state.aux_machines[2u64].chem_in_mb == 100i64
+        assert live.state.aux_machines[2u64].chem_in2_mb == 100i64
+        assert live.state.aux_machines[4u64].chem_in_mb == 40i64
+        assert resource.Inventory.get(live.state.aux_machines[4u64].output_inv, 0u64).amount == 0i64
+
+        // Step 2 more ticks: liquifies 1 berry_pie -> 300 mB paste and pushes to external fluid sink.
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let fl_v: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID)
+        assert fl_v.amount == mhk_mb_to_units_sat(300i64)
+        assert fl_v.resource_hash == paste_k
+
+        // Directly placing dirt or consumable-only potion in NutritionalLiquifier input never runs or drains FE.
+        let e_before: i64 = live.state.aux_machines[0u64].energy
+        resource.Inventory.set(mut live.state.aux_machines[0u64].input_inv, 0u64, resource.stack_new(recipe_item_key(MC_NS, "dirt"), 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        assert live.state.aux_machines[0u64].energy == e_before
+        assert !live.state.aux_machines[0u64].active
+        assert resource.Inventory.get(live.state.aux_machines[0u64].input_inv, 0u64).amount == 1i64
+
+        resource.Inventory.set(mut live.state.aux_machines[0u64].input_inv, 0u64, resource.stack_new(mhk_port_to_res_key(h_potion, 0u32), 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        assert live.state.aux_machines[0u64].energy == e_before
+        assert !live.state.aux_machines[0u64].active
+        assert resource.Inventory.get(live.state.aux_machines[0u64].input_inv, 0u64).amount == 1i64
+
+        // Vanilla apple (unseeded in SimHost) still produces 200 mB (4 * 50 mB).
+        resource.Inventory.set(mut live.state.aux_machines[0u64].input_inv, 0u64, resource.stack_new(mhk_port_to_res_key(h_apple, 0u32), 1i64))
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let _: u64 = mhk_on_server_tick_body(mut live)
+        let fl_v2: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID)
+        assert fl_v2.amount == mhk_mb_to_units_sat(500i64)
+    }
+}
+
+test "mek_issue45_aux_guis_slot_backing_dump_upgrades_and_save" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    amlt_init_sim(sim)
+
+    let pid: u32 = 1u32
+    let h_energy: u64 = content.id_hash(MEK_NS, "upgrade_energy")
+    let h_speed: u64 = content.id_hash(MEK_NS, "upgrade_speed")
+    let h_anchor: u64 = content.id_hash(MEK_NS, "upgrade_anchor")
+    let h_wool: u64 = content.id_hash(MC_NS, "white_wool")
+
+    let live: MekLiveState = MekLiveState.new()
+    live.local_entity_id = pid.to_u64()
+    // Place an unrelated machine at st.machines[0] to prove aux GUIs never alias or mutate it.
+    assert mek_on_block_place(mut live.state, "mekanism:enrichment_chamber", 0i32, -10i32, 64i32, 0i32)
+    live.state.machines.chem_out_key[0u64] = chemical_key(CHEM_OXYGEN).bits
+    live.state.machines.chem_out_mb[0u64] = 777i64
+
+    assert mek_on_block_place(mut live.state, "mekanism:pigment_extractor", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:pigment_mixer", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:painting_machine", 0i32, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:nutritional_liquifier", 0i32, 3i32, 64i32, 0i32)
+    assert mek_on_block_place(mut live.state, "mekanism:antiprotonic_nucleosynthesizer", 0i32, 32i32, 64i32, 0i32)
+
+    provide { marrow.SimHost(sim) } {
+        // 1. All 5 open with their own payload index and render dedicated variant widgets.
+        assert mek_on_block_interact(mut live.state, 0i32, 0i32, 64i32, 0i32).is_some()
+        assert live.state.selected_id == 0u32
+        marrow.sim_advance_frame(sim)
+        let _: MekGuiSdkAction = mek_gui_sdk_render_active(mut live.state, mut live.gui_sdk)
+        assert amlt_has_node(sim, "mgs.ox.out")
+
+        assert mek_on_block_interact(mut live.state, 0i32, 1i32, 64i32, 0i32).is_some()
+        assert live.state.selected_id == 1u32
+        live.gui_sdk.variant_override = .Auto
+        marrow.sim_advance_frame(sim)
+        let _: MekGuiSdkAction = mek_gui_sdk_render_active(mut live.state, mut live.gui_sdk)
+        assert amlt_has_node(sim, "mgs.cinf.left") && amlt_has_node(sim, "mgs.cinf.right") && amlt_has_node(sim, "mgs.cinf.out")
+
+        // DumpTank on PigmentMixer clears aux chem_out and leaves st.machines[0] untouched.
+        live.state.aux_machines[1u64].chem_out_key = chemical_key(CHEM_HYDROGEN).bits
+        live.state.aux_machines[1u64].chem_out_mb = 250i64
+        let dump_a: MekGuiSdkAction = MekGuiSdkAction.none()
+        dump_a.kind = .DumpTank
+        dump_a.value_u8 = MEK_GUI_VENT_DUMPING
+        assert mek_apply_gui_sdk_action(mut live, dump_a, pid)
+        assert live.state.aux_machines[1u64].chem_out_mb == 0i64
+        assert live.state.machines.chem_out_mb[0u64] == 777i64
+
+        // PaintingMachine: dedicated widget + backed input/output ContainerSession slots.
+        assert mek_on_block_interact(mut live.state, 0i32, 2i32, 64i32, 0i32).is_some()
+        assert live.state.selected_id == 2u32
+        assert live.state.ui.active_session_has_backing
+        marrow.sim_advance_frame(sim)
+        let _: MekGuiSdkAction = mek_gui_sdk_render_active(mut live.state, mut live.gui_sdk)
+        assert amlt_has_node(sim, "mgs.paint.pigment")
+        let p_sem: MekSemanticSlots = mek_screen_semantic_slots(.PaintingMachine)
+        let .Some(p_in) = p_sem.input else { assert false; return }
+        assert storage.ContainerSession.set_slot(mut live.state.ui.active_session, p_in, storage.SlotStack.new(h_wool, 3i32, 64i32, 0u32))
+        mmh_push_active_session_slots(mut live.state, .Core(.PaintingMachine))
+        assert resource.Inventory.get(live.state.aux_machines[2u64].input_inv, 0u64).amount == 3i64
+        assert resource.Inventory.get(live.state.machines.input_inv[0u64], 0u64).amount == 0i64
+
+        // NutritionalLiquifier: dedicated widget + DumpTank clears fluid_out.
+        assert mek_on_block_interact(mut live.state, 0i32, 3i32, 64i32, 0i32).is_some()
+        assert live.state.selected_id == 3u32
+        live.state.aux_machines[3u64].fluid_out_key = fluid_key(FLUID_NUTRITIONAL_PASTE).bits
+        live.state.aux_machines[3u64].fluid_out_mb = 400i64
+        assert mek_apply_gui_sdk_action(mut live, dump_a, pid)
+        assert live.state.aux_machines[3u64].fluid_out_mb == 0i64
+
+        // AntiprotonicNucleosynthesizer at (32, 64, 0) -> chunk (2, 0): upgrades + anchor + save/load + break drops.
+        assert mek_on_block_interact(mut live.state, 0i32, 32i32, 64i32, 0i32).is_some()
+        assert live.state.selected_id == 4u32
+        marrow.sim_advance_frame(sim)
+        let _: MekGuiSdkAction = mek_gui_sdk_render_active(mut live.state, mut live.gui_sdk)
+        assert amlt_has_node(sim, "mgs.nuc.anti")
+
+        let base_cap: i64 = live.state.aux_machines[4u64].energy_cap
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle { key: resource.key_from_bits(h_energy), amount: 2i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 1u16, marrow.StackHandle { key: resource.key_from_bits(h_speed), amount: 1i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(pid, 2u16, marrow.StackHandle { key: resource.key_from_bits(h_anchor), amount: 1i64, aux_val: 0u64 })
+        let ins: MekGuiSdkAction = MekGuiSdkAction.none()
+        ins.kind = .InstallUpgrade
+        ins.index = 1u8
+        assert mek_apply_gui_sdk_action(mut live, ins, pid)
+        assert mek_apply_gui_sdk_action(mut live, ins, pid)
+        ins.index = 0u8
+        assert mek_apply_gui_sdk_action(mut live, ins, pid)
+        ins.index = 5u8
+        assert mek_apply_gui_sdk_action(mut live, ins, pid)
+
+        let upg_cap: i64 = live.state.aux_machines[4u64].energy_cap
+        assert upg_cap > base_cap
+        assert live.state.aux_machines[4u64].upgrades.energy == 2u8
+        assert live.state.aux_machines[4u64].upgrades.speed == 1u8
+        assert live.state.aux_machines[4u64].upgrades.anchor == 1u8
+        assert marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, 2i32, 0i32)
+        // Store energy above base_cap to confirm save/load does not clamp it back down.
+        live.state.aux_machines[4u64].energy = upg_cap
+
+        let raw: Vec<u8> = encode_mek_mtlv(live.state)
+        let loaded: MekModState = MekModState.new()
+        assert decode_mek_mtlv(raw.view_of(), mut loaded).is_ok()
+        assert loaded.aux_machines[4u64].upgrades.energy == 2u8
+        assert loaded.aux_machines[4u64].upgrades.speed == 1u8
+        assert loaded.aux_machines[4u64].upgrades.anchor == 1u8
+        assert loaded.aux_machines[4u64].energy_cap == upg_cap
+        assert loaded.aux_machines[4u64].energy == upg_cap
+
+        // Breaking the aux machine drops installed upgrades and releases the anchor ticket.
+        let drops: Vec<(u64, i64)> = mek_on_block_break(mut loaded, 0i32, 32i32, 64i32, 0i32)
+        assert mmh_test_drop_count(drops.view_of(), recipe_mek_key("upgrade_energy")) == 2i64
+        assert mmh_test_drop_count(drops.view_of(), recipe_mek_key("upgrade_speed")) == 1i64
+        assert mmh_test_drop_count(drops.view_of(), recipe_mek_key("upgrade_anchor")) == 1i64
+    }
+}
