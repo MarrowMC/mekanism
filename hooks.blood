@@ -8298,6 +8298,165 @@ priv fn mhk_step_energy_cubes_live(mut live: MekLiveState) -> bool needs { marro
     changed
 }
 
+priv fn mhk_day_time_is_day(day_time: i64) -> bool {
+    let rem: i64 = day_time % 24_000i64
+    let tod: i64 = if rem < 0i64 { rem + 24_000i64 } else { rem }
+    tod < 12_542i64 || tod >= 23_460i64
+}
+
+priv fn mhk_env_for_dim(dim: i32, fallback: MekEnv) -> MekEnv needs { marrow.WorldRead } {
+    let dflags: u32 = marrow.WorldRead.dimension_flags(dim)
+    let has_sky: bool = if (dflags & marrow.DIM_FLAG_LOADED) != 0u32 {
+        (dflags & marrow.DIM_FLAG_HAS_SKY_LIGHT) != 0u32 && (dflags & marrow.DIM_FLAG_HAS_CEILING) == 0u32
+    } else {
+        dim != -1i32 && dim != 1i32
+    }
+    match marrow.WorldRead.world_info(dim) {
+        .Some(wi) => {
+            let rain_f: f32 = marrow.world_info_clamp_weather(wi.rain)
+            let rain_i: i64 = (rain_f * 100.0f32 + 0.5f32).to_i64()
+            let rain_pct: u8 = if !has_sky || rain_i <= 0i64 {
+                0u8
+            } else if rain_i >= 100i64 {
+                100u8
+            } else {
+                rain_i.to_u8()
+            }
+            let (min_y, max_y): (i32, i32) = if wi.height > 0i32 {
+                let top_i: i64 = wi.min_y.to_i64() + wi.height.to_i64()
+                let top_cl: i32 = if top_i > std.i32.MAX.to_i64() { std.i32.MAX } else { top_i.to_i32() }
+                (wi.min_y, top_cl)
+            } else {
+                (fallback.dim_min_y, fallback.dim_max_y)
+            }
+            MekEnv {
+                is_day: has_sky && mhk_day_time_is_day(wi.day_time),
+                sky_visible: has_sky,
+                rain_pct: rain_pct,
+                dim_min_y: min_y,
+                dim_max_y: max_y,
+                world_tick: fallback.world_tick,
+            }
+        },
+        .None => {
+            let out: MekEnv = fallback
+            if !has_sky {
+                out.is_day = false
+                out.sky_visible = false
+                out.rain_pct = 0u8
+            }
+            out
+        },
+    }
+}
+
+priv fn mhk_sync_live_env(mut live: MekLiveState) needs { marrow.WorldRead } {
+    let base: MekEnv = mhk_env_for_dim(0i32, live.state.env)
+    live.state.env = base
+    let n: u64 = live.state.machines.kind.len()
+    let m: u64 = 0u64
+    while m < n {
+        let k: MekMachineKind = live.state.machines.kind[m]
+        if k == .SolarGen || k == .WindGen || k == .SolarNeutronActivator {
+            let dim: i32 = live.state.machines.dim[m]
+            let me: MekEnv = if dim == 0i32 { base } else { mhk_env_for_dim(dim, base) }
+            if k == .SolarGen || k == .SolarNeutronActivator {
+                me.sky_visible = me.sky_visible
+                    && marrow.WorldRead.sees_sky(
+                        dim,
+                        live.state.machines.pos_x[m],
+                        live.state.machines.pos_y[m],
+                        live.state.machines.pos_z[m],
+                    )
+            }
+            live.state.machines.env_override[m] = me
+            live.state.machines.has_env_override[m] = true
+        }
+        m += 1u64
+    }
+}
+
+priv fn mhk_step_advanced_solars_live(mut live: MekLiveState) needs { marrow.WorldRead } {
+    let n: u64 = live.state.advanced_solars.len()
+    if n == 0u64 {
+        return
+    }
+    let base: MekEnv = live.state.env
+    let i: u64 = 0u64
+    while i < n {
+        let s: MekAdvancedSolarState = live.state.advanced_solars[i]
+        let se: MekEnv = if s.dim == 0i32 { base } else { mhk_env_for_dim(s.dim, base) }
+        se.sky_visible = se.sky_visible && marrow.WorldRead.sees_sky(s.dim, s.x, s.y, s.z)
+        let gen: i64 = mek_solar_gen_rate(s.gen_per_tick, se)
+        if gen > 0i64 && s.energy < s.energy_cap {
+            let space: i64 = s.energy_cap - s.energy
+            let add: i64 = if gen < space { gen } else { space }
+            s.energy = s.energy + add
+            s.active = add > 0i64
+        } else {
+            s.active = false
+        }
+        live.state.advanced_solars[i] = s
+        i += 1u64
+    }
+}
+
+priv fn mhk_count_lit_evap_solars(st: MekModState, ev: EvapWrap) -> u8 needs { marrow.WorldRead } {
+    if ev.solar_panels == 0u8 {
+        return 0u8
+    }
+    let rec: MbRecord = ev.record
+    let corners_x: [i32; 4] = [rec.min_x, rec.max_x, rec.min_x, rec.max_x]
+    let corners_z: [i32; 4] = [rec.min_z, rec.min_z, rec.max_z, rec.max_z]
+    let placed: u8 = 0u8
+    let lit: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let cx: i32 = corners_x[i]
+        let cz: i32 = corners_z[i]
+        let at_top: bool = match mbs_kind_at(st, rec.dim, cx, rec.max_y, cz) {
+            .Some((_, bk, _)) => bk == .AdvancedSolarGenerator,
+            .None => false,
+        }
+        let at_above: bool = !at_top && rec.max_y < prim.BLOCK_POS_Y_MAX && match mbs_kind_at(st, rec.dim, cx, rec.max_y + 1i32, cz) {
+            .Some((_, bk, _)) => bk == .AdvancedSolarGenerator,
+            .None => false,
+        }
+        if at_top || at_above {
+            placed += 1u8
+            let py: i32 = if at_above { rec.max_y + 1i32 } else { rec.max_y }
+            if marrow.WorldRead.sees_sky(rec.dim, cx, py, cz) {
+                lit += 1u8
+            }
+        }
+        i += 1u64
+    }
+    if placed == 0u8 {
+        if marrow.WorldRead.sees_sky(rec.dim, rec.min_x + 1i32, rec.max_y, rec.min_z + 1i32) {
+            return ev.solar_panels
+        }
+        return 0u8
+    }
+    if lit > ev.solar_panels { ev.solar_panels } else { lit }
+}
+
+priv fn mhk_step_evaps_live(mut live: MekLiveState) needs { marrow.WorldRead } {
+    let n: u64 = live.state.multiblocks.evaps.len()
+    if n == 0u64 {
+        return
+    }
+    let base: MekEnv = live.state.env
+    let ei: u64 = 0u64
+    while ei < n {
+        let ev: EvapWrap = live.state.multiblocks.evaps[ei]
+        let ee: MekEnv = if ev.record.dim == 0i32 { base } else { mhk_env_for_dim(ev.record.dim, base) }
+        let lit: u8 = if ee.is_day && ee.sky_visible { mhk_count_lit_evap_solars(live.state, ev) } else { 0u8 }
+        let _eo: i64 = EvapWrap.step_env(mut ev, ee.is_day && ee.sky_visible, lit, ee.rain_pct)
+        live.state.multiblocks.evaps[ei] = ev
+        ei += 1u64
+    }
+}
+
 priv fn mhk_step_heat_gen_passive_lava(mut live: MekLiveState) -> bool needs { marrow.WorldRead } {
     let generated_any: bool = false
     let n: u64 = live.state.machines.kind.len()
@@ -8347,6 +8506,7 @@ priv fn mhk_step_heat_gen_passive_lava(mut live: MekLiveState) -> bool needs { m
                 let added: i64 = MekMachinePool.insert_energy(mut live.state.machines, m, adj_lava * 10i64)
                 if added > 0i64 {
                     live.state.machines.active[m] = true
+                    live.state.machines.last_gen_fe[m] = resource.sat_add_i64(live.state.machines.last_gen_fe[m], added)
                     generated_any = true
                 }
             }
@@ -17840,10 +18000,13 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
         }
     }
     let prev_spilled: u64 = live.state.transmitters.pending_spilled.len()
+    mhk_sync_live_env(mut live)
     let heater_primed: bool = mhk_prime_fuelwood_heaters_live(mut live)
     let div_changed: bool = mhk_sync_diversion_redstone(mut live.state)
     mhk_sync_live_redstone_power(mut live.state)
     mmh_on_server_tick_inner(mut live.state, false, false)
+    mhk_step_evaps_live(mut live)
+    mhk_step_advanced_solars_live(mut live)
     let tick: u64 = live.state.tick
     mhk_sync_qio_adapter_redstone(mut live)
     if live.gui_sdk.qio_craft_dirty || !mhk_qio_grid_eq(live.gui_sdk.qio_craft_grid, live.last_qio_craft_grid) {

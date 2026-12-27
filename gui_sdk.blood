@@ -3357,7 +3357,7 @@ priv fn mgs_read_mach_snap(pool: MekMachinePool, canon: Map<u32, u64>, idx: u64)
         pos_y: pool.pos_y[idx],
         energy: pool.energy[idx],
         energy_cap: if pool.energy_cap[idx] > 0i64 { pool.energy_cap[idx] } else { 20_000i64 },
-        energy_rate: prof.energy_per_tick,
+        energy_rate: if machine_is_generator(k) && idx < pool.last_gen_fe.len() { pool.last_gen_fe[idx] } else { prof.energy_per_tick },
         progress01: p01,
         in_key: mgs_display_res_key(canon, s_in.key),
         in_amt: s_in.amount,
@@ -3406,6 +3406,16 @@ priv fn mgs_find_selected_heater_idx(st: MekModState, want_resistive: bool) -> u
     } else {
         MGS_INDEX_NONE
     }
+}
+
+priv fn mgs_find_selected_adv_solar_idx(st: MekModState) -> u64 {
+    if mhk_selected_block_info(st) is .Some((bk, payload)) {
+        let pu: u64 = payload.to_u64()
+        if bk == .AdvancedSolarGenerator && pu < st.advanced_solars.len() {
+            return pu
+        }
+    }
+    MGS_INDEX_NONE
 }
 
 priv fn mgs_render_machine_core(
@@ -3466,8 +3476,18 @@ priv fn mgs_render_machine_core(
         && v != .QioExporter
         && v != .QioRedstoneAdapter
     let rh_idx: u64 = if v == .ResistiveHeater { mgs_find_selected_heater_idx(st, true) } else { MGS_INDEX_NONE }
+    let as_idx: u64 = if v == .SolarGenerator { mgs_find_selected_adv_solar_idx(st) } else { MGS_INDEX_NONE }
     let (bar_e, bar_ecap, bar_erate): (i64, i64, i64) = if rh_idx != MGS_INDEX_NONE {
         (st.heaters[rh_idx].energy, st.heaters[rh_idx].energy_cap, st.heaters[rh_idx].usage_fe_per_tick)
+    } else if as_idx != MGS_INDEX_NONE {
+        let as_st: MekAdvancedSolarState = st.advanced_solars[as_idx]
+        let as_r: i64 = if as_st.active {
+            let sr: i64 = mek_solar_gen_rate(as_st.gen_per_tick, st.env)
+            if sr > 0i64 { sr } else { as_st.gen_per_tick }
+        } else {
+            0i64
+        }
+        (as_st.energy, as_st.energy_cap, as_r)
     } else {
         (snap.energy, snap.energy_cap, snap.energy_rate)
     }
@@ -3708,7 +3728,8 @@ priv fn mgs_render_machine_core(
             let oc: u32 = mgs_resource_color(snap.ch_out_key, mgs_chem_color(CHEM_POLONIUM, MGS_COL_GREEN))
             act = mgs_pick(act, mgs_slot(th, "mgs.sna.in_s", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 8.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_tank_gauge(th, "mgs.sna.in", mgs_resource_label(snap.ch_in_key, "Input"), snap.ch_in_mb, snap.ch_in_cap, ic, false, marrow.rect(ox + 29.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
-            let sun: bool = st.env.is_day && st.env.sky_visible
+            let sna_env: MekEnv = if idx != MGS_INDEX_NONE { MekMachinePool.effective_env(st.machines, idx, st.env) } else { st.env }
+            let sun: bool = sna_env.is_day && sna_env.sky_visible && sna_env.rain_pct == 0u8
             mgs_badge("mgs.sna.sun", if sun { "SUN" } else { "DARK" }, if sun { MGS_COL_AMBER } else { MGS_COL_NONE }, marrow.rect(ox + 60.0f32, oy + 20.0f32, 42.0f32, 13.0f32))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 70.0f32, oy + 38.0f32))
             mgs_tank_gauge(th, "mgs.sna.out", mgs_resource_label(snap.ch_out_key, "Polonium"), snap.ch_out_mb, snap.ch_out_cap, oc, false, marrow.rect(ox + 114.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
@@ -3847,24 +3868,40 @@ priv fn mgs_render_machine_core(
             mgs_progress_bar(th, "mgs.fuelwood.bar", fw_burn01, MGS_COL_HEAT, false, marrow.rect(ox + 64.0f32, oy + 60.0f32, 100.0f32, 8.0f32))
         },
         .HeatGenerator => {
+            let hg_rate: i64 = if idx != MGS_INDEX_NONE && st.machines.kind[idx] == .HeatGen { st.machines.last_gen_fe[idx] } else { 0i64 }
+            let hg_temp: i64 = mek_heat_gen_temp_mk(hg_rate)
             mgs_tank_gauge(th, "mgs.hgen.lava", "Lava", snap.fl_in_mb, snap.fl_in_cap, mgs_fluid_color(FLUID_LAVA, MGS_COL_LAVA), true, marrow.rect(ox + 8.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 34.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_digital_screen(marrow.rect(ox + 58.0f32, oy + 22.0f32, 74.0f32, 38.0f32))
-            mgs_label_dark("mgs.hgen.out", "Out: 160 FE/t", ox + 61.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
-            mgs_label_dark("mgs.hgen.t", mgs_fmt_temp(450_000i64, st.temp_celsius), ox + 61.0f32, oy + 42.0f32, MGS_COL_SCREEN_DIM)
+            mgs_label_dark("mgs.hgen.out", mgs_cat2("Out: ", mgs_fmt_fe_rate(hg_rate)), ox + 61.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
+            mgs_label_dark("mgs.hgen.t", mgs_fmt_temp(hg_temp, st.temp_celsius), ox + 61.0f32, oy + 42.0f32, MGS_COL_SCREEN_DIM)
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .SolarGenerator => {
-            let sun: bool = st.env.is_day && st.env.sky_visible
-            let rate: i64 = if sun { 20i64 } else { 0i64 }
+            let (sun, rate): (bool, i64) = if as_idx != MGS_INDEX_NONE {
+                let as_st: MekAdvancedSolarState = st.advanced_solars[as_idx]
+                let as_sun: bool = if as_st.energy < as_st.energy_cap { as_st.active } else { st.env.is_day && st.env.sky_visible }
+                (as_sun, bar_erate)
+            } else {
+                let s_env: MekEnv = if idx != MGS_INDEX_NONE && st.machines.kind[idx] == .SolarGen {
+                    MekMachinePool.effective_env(st.machines, idx, st.env)
+                } else {
+                    st.env
+                }
+                (s_env.is_day && s_env.sky_visible, mek_solar_gen_rate(50i64, s_env))
+            }
             mgs_digital_screen(marrow.rect(ox + 12.0f32, oy + 22.0f32, 114.0f32, 42.0f32))
             mgs_badge("mgs.sgen.sun", if sun { "SEES SUN" } else { "NO SUN" }, if sun { MGS_COL_AMBER } else { MGS_COL_NONE }, marrow.rect(ox + 18.0f32, oy + 28.0f32, 62.0f32, 12.0f32))
             mgs_label_dark("mgs.sgen.rate", mgs_cat2("Out: ", mgs_fmt_fe_rate(rate)), ox + 18.0f32, oy + 46.0f32, MGS_COL_SCREEN_FG)
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 134.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .WindGenerator => {
-            let alt_clamped: i32 = mgs_clamp_i32(snap.pos_y, 24i32, 256i32)
-            let wind_fe: i64 = 24i64 + ((alt_clamped - 24i32).to_i64() * 168i64) / 232i64
+            let w_env: MekEnv = if idx != MGS_INDEX_NONE && st.machines.kind[idx] == .WindGen {
+                MekMachinePool.effective_env(st.machines, idx, st.env)
+            } else {
+                st.env
+            }
+            let wind_fe: i64 = mek_wind_gen_rate(snap.pos_y, w_env)
             mgs_digital_screen(marrow.rect(ox + 12.0f32, oy + 22.0f32, 114.0f32, 46.0f32))
             mgs_label_dark("mgs.wgen.y", mgs_cat2("Altitude Y: ", mgs_fmt_i64(snap.pos_y.to_i64())), ox + 16.0f32, oy + 26.0f32, MGS_COL_SCREEN_FG)
             mgs_label_dark("mgs.wgen.rate", mgs_cat2("Out: ", mgs_fmt_fe_rate(wind_fe)), ox + 16.0f32, oy + 38.0f32, MGS_COL_SCREEN_FG)
@@ -3872,19 +3909,32 @@ priv fn mgs_render_machine_core(
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 134.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .BioGenerator => {
+            let is_bg: bool = idx != MGS_INDEX_NONE && st.machines.kind[idx] == .BioGen
+            let bg_rem: i64 = if is_bg && st.machines.fuel_ticks_rem[idx] > 0i32 { st.machines.fuel_ticks_rem[idx].to_i64() } else { 0i64 }
+            let bg_items: i64 = if snap.in_amt > 0i64 && fac_key_matches_exact(recipe_mek_key("bio_fuel"), snap.in_key, false) { snap.in_amt } else { 0i64 }
+            let bg_fuel: i64 = thermo.sat_add_i64(bg_rem, thermo.sat_mul_i64(bg_items, 100i64))
+            let bg_rate: i64 = if is_bg { st.machines.last_gen_fe[idx] } else { 0i64 }
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 12.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            mgs_tank_gauge(th, "mgs.bgen.fuel", "Bio Fuel", snap.ch_in_mb, 24_000i64, MGS_COL_GREEN, false, marrow.rect(ox + 36.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
+            mgs_tank_gauge(th, "mgs.bgen.fuel", "Bio Fuel", bg_fuel, 6_400i64, MGS_COL_GREEN, false, marrow.rect(ox + 36.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
             mgs_digital_screen(marrow.rect(ox + 58.0f32, oy + 24.0f32, 72.0f32, 34.0f32))
-            mgs_label_dark("mgs.bgen.rate", "Out: 140 FE/t", ox + 61.0f32, oy + 34.0f32, MGS_COL_SCREEN_FG)
+            mgs_label_dark("mgs.bgen.rate", mgs_cat2("Out: ", mgs_fmt_fe_rate(bg_rate)), ox + 61.0f32, oy + 34.0f32, MGS_COL_SCREEN_FG)
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .GasBurningGenerator => {
+            let is_gg: bool = idx != MGS_INDEX_NONE && st.machines.kind[idx] == .GasBurningGen
+            let gg_rate: i64 = if is_gg { st.machines.last_gen_fe[idx] } else { 0i64 }
+            let gg_rem: i64 = if is_gg && st.machines.fuel_ticks_rem[idx] > 0i32 { st.machines.fuel_ticks_rem[idx].to_i64() } else { 0i64 }
+            let gg_burn_lbl: str = if is_gg && st.machines.active[idx] {
+                if gg_rem > 0i64 { mgs_cat3("Burn: ", mgs_fmt_i64(gg_rem), " t") } else { "Burn: 1 mB/t" }
+            } else {
+                "Burn: 0 mB/t"
+            }
             let gc: u32 = mgs_resource_color(snap.ch_in_key, mgs_chem_color(CHEM_ETHENE, MGS_COL_AQUA))
             mgs_tank_gauge(th, "mgs.ggen.fuel", mgs_resource_label(snap.ch_in_key, "Ethene"), snap.ch_in_mb, snap.ch_in_cap, gc, false, marrow.rect(ox + 10.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 34.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             mgs_digital_screen(marrow.rect(ox + 58.0f32, oy + 22.0f32, 72.0f32, 40.0f32))
-            mgs_label_dark("mgs.ggen.rate", "Out: 800 FE/t", ox + 61.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
-            mgs_label_dark("mgs.ggen.burn", "Burn: 1.0 mB/t", ox + 61.0f32, oy + 42.0f32, MGS_COL_SCREEN_DIM)
+            mgs_label_dark("mgs.ggen.rate", mgs_cat2("Out: ", mgs_fmt_fe_rate(gg_rate)), ox + 61.0f32, oy + 28.0f32, MGS_COL_SCREEN_FG)
+            mgs_label_dark("mgs.ggen.burn", gg_burn_lbl, ox + 61.0f32, oy + 42.0f32, MGS_COL_SCREEN_DIM)
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .Oredictionificator => {

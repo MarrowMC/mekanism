@@ -1805,20 +1805,28 @@ pub fn EvapWrap.set_mode(mut e: EvapWrap, mode: EvapRecipeMode) -> bool {
     true
 }
 
-/// Advances the evaporation tower by one tick when formed and unfrozen, returning output droplets.
-pub fn EvapWrap.step(mut e: EvapWrap, is_day: bool) -> i64 {
+/// Advances the evaporation tower by one tick using `lit_panels` sky-visible solar panels and `rain_pct` (`0..=100`).
+pub fn EvapWrap.step_env(mut e: EvapWrap, is_day: bool, lit_panels: u8, rain_pct: u8) -> i64 {
     if !MbRecord.can_tick(e.record) {
         return 0i64
     }
     let base_heater: i64 = e.inner.heater_j_per_tick
-    if is_day && e.solar_panels > 0u8 {
-        let solar_j: i64 = thermo.sat_mul_i64(e.solar_panels.to_i64(), EVAP_SOLAR_HEAT_PER_PANEL)
+    let panels: u8 = if lit_panels > e.solar_panels { e.solar_panels } else { lit_panels }
+    if is_day && panels > 0u8 {
+        let rain: i64 = if rain_pct > 100u8 { 100i64 } else { rain_pct.to_i64() }
+        let raw_j: i64 = thermo.sat_mul_i64(panels.to_i64(), EVAP_SOLAR_HEAT_PER_PANEL)
+        let solar_j: i64 = thermo.mul_div_i64(raw_j, 200i64 - rain, 200i64)
         e.inner.heater_j_per_tick = thermo.sat_add_i64(base_heater, solar_j)
     }
     let out: i64 = EvapTower.step(mut e.inner)
     e.inner.heater_j_per_tick = base_heater
     e.record.flags = mb_set_flag(e.record.flags, MB_FLAG_ACTIVE, out > 0i64)
     out
+}
+
+/// Advances the evaporation tower by one tick when formed and unfrozen, returning output droplets.
+pub fn EvapWrap.step(mut e: EvapWrap, is_day: bool) -> i64 {
+    EvapWrap.step_env(mut e, is_day, e.solar_panels, 0u8)
 }
 
 priv const MB_EVAP_BODY_BYTES: u64 = 128u64

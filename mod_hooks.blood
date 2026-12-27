@@ -2237,6 +2237,12 @@ priv fn mmh_build_machine_ext(st: MekModState, idx: u64) -> MekMachineExt {
     if idx == MMH_INDEX_NONE || idx >= st.machines.kind.len() {
         return ext
     }
+    let menv: MekEnv = MekMachinePool.effective_env(st.machines, idx, st.env)
+    ext.sees_sun = if st.machines.kind[idx] == .SolarNeutronActivator {
+        menv.is_day && menv.sky_visible && menv.rain_pct == 0u8
+    } else {
+        menv.is_day && menv.sky_visible
+    }
     let cfg: u32 = st.machines.side_cfg[idx]
     ext.side_modes = [
         mmh_side_mode_to_kit(get_side_mode(cfg, 0u8)),
@@ -7464,12 +7470,15 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool, step_ro
         ti += 1u64
     }
 
-    let ei: u64 = 0u64
-    while ei < st.multiblocks.evaps.len() {
-        let ev: EvapWrap = st.multiblocks.evaps[ei]
-        let _eo: i64 = EvapWrap.step(mut ev, st.env.is_day)
-        st.multiblocks.evaps[ei] = ev
-        ei += 1u64
+    if step_miners {
+        let ei: u64 = 0u64
+        while ei < st.multiblocks.evaps.len() {
+            let ev: EvapWrap = st.multiblocks.evaps[ei]
+            let lit: u8 = if st.env.sky_visible { ev.solar_panels } else { 0u8 }
+            let _eo: i64 = EvapWrap.step_env(mut ev, st.env.is_day && st.env.sky_visible, lit, st.env.rain_pct)
+            st.multiblocks.evaps[ei] = ev
+            ei += 1u64
+        }
     }
 
     let ui_i: u64 = 0u64
@@ -7509,7 +7518,9 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool, step_ro
         mmh_step_sorters(mut st)
     }
     mmh_step_entangloporters(mut st)
-    mmh_step_advanced_solars(mut st)
+    if step_miners {
+        mmh_step_advanced_solars(mut st)
+    }
     mmh_step_heaters(mut st)
     mmh_step_conductor_heat(mut st)
     if step_miners {
