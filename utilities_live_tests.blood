@@ -1,0 +1,405 @@
+namespace mekanism
+
+// Live SimHost integration tests for DimensionalStabilizer, SeismicVibrator,
+// IndustrialAlarm, Oredictionificator, and SecurityDesk (#43).
+
+priv const ULT_STATE_STONE: u32 = 301u32
+priv const ULT_STATE_IRON_ORE: u32 = 302u32
+
+priv fn ult_sound_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, sound_id: str) -> u64 {
+    let h: u64 = prim.id_hash_full(sound_id)
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.sounds.len() {
+            if st.sounds[i].sound_hash == h {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        n
+    })
+}
+
+test "dimensional_stabilizer_live_tickets_overlap_unpower_redstone_and_break_cleanup" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        // Stabilizer A at (0,64,0) -> chunk (0,0), enable center bit 12 (0,0) and bit 13 (+1,0).
+        // Stabilizer B at (16,64,0) -> chunk (1,0), enable center bit 12 (1,0) (overlaps A's bit 13).
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "dimensional_stabilizer", 0i32, 0i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "dimensional_stabilizer", 0i32, 16i32, 64i32, 0i32)
+            let .Some(ia) = mek_find_utility_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            let .Some(ib) = mek_find_utility_at(live.state, 0i32, 16i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            live.state.utilities[ia].chunk_mask_25 = (1u32 << 12u32) | (1u32 << 13u32)
+            live.state.utilities[ia].energy = 100i64 // 1 tick for 2 chunks (2 * 50 FE)
+            live.state.utilities[ib].energy = 500i64 // 10 ticks for 1 chunk (50 FE/t)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Tick 1: both active; chunks (0,0) and (1,0) have ticking tickets.
+        let _: u64 = on_server_tick()
+        assert marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, 0i32, 0i32)
+        assert marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, 1i32, 0i32)
+        assert !marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, -1i32, 0i32)
+        assert marrow.sim_ticking_chunk_ticket_count(sim) == 2u64
+
+        // Tick 2: A runs out of FE -> (0,0) released, shared (1,0) stays ticketed by B.
+        let _: u64 = on_server_tick()
+        assert !marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, 0i32, 0i32)
+        assert marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, 1i32, 0i32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(ia) = mek_find_utility_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            let .Some(ib) = mek_find_utility_at(live.state, 0i32, 16i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            assert !live.state.utilities[ia].active
+            assert live.state.utilities[ib].active
+            assert live.state.utilities[ib].energy == 400i64
+            // Gate B on REDSTONE_HIGH while redstone is low -> releases (1,0).
+            live.state.utilities[ib].redstone_mode = world_pool.REDSTONE_HIGH
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        let _: u64 = on_server_tick()
+        assert !marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, 1i32, 0i32)
+        assert marrow.sim_ticking_chunk_ticket_count(sim) == 0u64
+
+        // Power B with redstone -> re-acquires (1,0).
+        marrow.WorldWrite.redstone_set(0i32, 16i32, 64i32, 0i32, 15u8)
+        let _: u64 = on_server_tick()
+        assert marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, 1i32, 0i32)
+
+        // Break B via on_block_break -> immediately releases (1,0) without waiting for next tick.
+        let bev: marrow.EventContext = marrow.event_context_empty()
+        bev.hook_id = 1u16
+        bev.dim = 0i32
+        bev.x = 16i32
+        bev.y = 64i32
+        bev.z = 0i32
+        marrow.sim_set_event_context(sim, bev)
+        on_block_break()
+        assert !marrow.sim_is_chunk_ticketed_ticking(sim, 0i32, 1i32, 0i32)
+        assert marrow.sim_ticking_chunk_ticket_count(sim) == 0u64
+
+        on_shutdown()
+    }
+}
+
+test "seismic_vibrator_live_activates_and_enables_seismic_reader_scan" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        marrow.WorldWrite.set_block(0i32, 5i32, 10i32, 5i32, ULT_STATE_STONE)
+        marrow.WorldWrite.set_block(0i32, 5i32, 20i32, 5i32, ULT_STATE_IRON_ORE)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "seismic_vibrator", 0i32, 0i32, 64i32, 0i32)
+            assert !mhk_has_active_vibrator_near(live.state, 0i32, 5i32, 5i32)
+            // Feed FE through the standalone energy sink API (same path as PortBus/port_bridge).
+            assert insert_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, 100i64) == 100i64
+            live.player_seismic_reader.energy = 10_000i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Tick 1: vibrator activates automatically (no manual active = true), drains 50 FE.
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.utilities[0u64].active
+            assert live.state.utilities[0u64].energy == 50i64
+            assert mhk_has_active_vibrator_near(live.state, 0i32, 5i32, 5i32)
+            assert !mhk_has_active_vibrator_near(live.state, 0i32, 100i32, 0i32)
+            let sr: SeismicReaderState = live.player_seismic_reader
+            let .Some(layers) = SeismicReaderState.scan_column(mut sr, true, 0i32, 5i32, 5i32, 0i32, 30i32) else {
+                assert false
+                mhk_test_put_live(h_box, move live)
+                return
+            }
+            assert layers.len() == 2u64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Tick 2 drains remaining 50 FE; tick 3 deactivates.
+        let _: u64 = on_server_tick()
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert !live.state.utilities[0u64].active
+            assert !mhk_has_active_vibrator_near(live.state, 0i32, 5i32, 5i32)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}
+
+test "industrial_alarm_live_triggers_sound_on_redstone_and_silences_when_off" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "industrial_alarm", 0i32, 2i32, 64i32, 2i32)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Unpowered: stays silent.
+        let _: u64 = on_server_tick()
+        assert ult_sound_count(sim, MHK_ALARM_SOUND_ID) == 0u64
+
+        // Powered: sounds immediately on rising edge, then again after 20 ticks.
+        marrow.WorldWrite.redstone_set(0i32, 2i32, 64i32, 2i32, 15u8)
+        let _: u64 = on_server_tick()
+        assert ult_sound_count(sim, MHK_ALARM_SOUND_ID) == 1u64
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.utilities[0u64].active && live.state.utilities[0u64].alarm_sounding
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        let t: u32 = 0u32
+        while t < 19u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        assert ult_sound_count(sim, MHK_ALARM_SOUND_ID) == 1u64
+        let _: u64 = on_server_tick()
+        assert ult_sound_count(sim, MHK_ALARM_SOUND_ID) == 2u64
+
+        // Drop redstone: silences and does not self-latch.
+        marrow.WorldWrite.redstone_set(0i32, 2i32, 64i32, 2i32, 0u8)
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert !live.state.utilities[0u64].active && !live.state.utilities[0u64].alarm_sounding
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        assert ult_sound_count(sim, MHK_ALARM_SOUND_ID) == 2u64
+
+        on_shutdown()
+    }
+}
+
+test "oredictionificator_live_tag_conversion_rejects_out_of_tag_target_and_drops_on_break" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let h_tag: u64 = prim.id_hash_full("c:ingots/iron")
+    let h_alt: u64 = prim.id_hash_full("examplemod:iron_ingot")
+    let h_mc: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let h_diam: u64 = prim.id_hash_full("minecraft:diamond")
+    marrow.sim_add_tag(sim, h_tag, resource.key_from_bits(h_alt))
+    marrow.sim_add_tag(sim, h_tag, resource.key_from_bits(h_mc))
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        let k_alt: resource.ResourceKey = mhk_port_to_res_key(h_alt, 0u32)
+        let k_mc: resource.ResourceKey = mhk_port_to_res_key(h_mc, 0u32)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "oredictionificator", 0i32, 0i32, 64i32, 0i32)
+            let .Some(oi) = mek_find_utility_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            mmh_seed_canonical_item_hashes(mut live.state)
+            mmh_record_canonical_item_hash(mut live.state.canonical_item_hashes, h_alt)
+            resource.Inventory.set(mut live.state.oredict_invs[oi], 0u64, resource.stack_new(k_alt, 3i64))
+            // Out-of-tag target (diamond) must be refused at conversion time.
+            assert mek_oredict_add_filter(mut live.state, oi, "#c:ingots/iron", h_diam)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert resource.Inventory.get(live.state.oredict_invs[0u64], 0u64).amount == 3i64
+            assert resource.Inventory.get(live.state.oredict_invs[0u64], 1u64).amount == 0i64
+            // Update filter to valid in-tag target minecraft:iron_ingot.
+            assert mek_oredict_add_filter(mut live.state, 0u64, "c:ingots/iron", h_mc)
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Two ticks convert 2 of the 3 ingots into minecraft:iron_ingot.
+        let _: u64 = on_server_tick()
+        let _: u64 = on_server_tick()
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.utilities[0u64].active
+            let s0: resource.ResourceStack = resource.Inventory.get(live.state.oredict_invs[0u64], 0u64)
+            let s1: resource.ResourceStack = resource.Inventory.get(live.state.oredict_invs[0u64], 1u64)
+            assert s0.key.bits == k_alt.bits && s0.amount == 1i64
+            assert s1.key.bits == k_mc.bits && s1.amount == 2i64
+
+            // Round-trip save/load preserves oredict inventory and filters.
+            let blob: Vec<u8> = mek_on_world_save(mut live.state)
+            let loaded: MekModState = MekModState.new()
+            assert mek_on_world_load(mut loaded, blob.view_of()) is .Ok(_)
+            assert loaded.oredict_filters[0u64].len() == 1u64
+            assert loaded.oredict_filters[0u64][0u64].tag == "c:ingots/iron"
+            assert loaded.oredict_filters[0u64][0u64].target_item_hash == h_mc
+            assert resource.Inventory.get(loaded.oredict_invs[0u64], 0u64).amount == 1i64
+            assert resource.Inventory.get(loaded.oredict_invs[0u64], 1u64).amount == 2i64
+
+            // Breaking drops the block plus remaining input (1) and output (2) stacks.
+            let drops: Vec<(u64, i64)> = mek_on_block_break(mut live.state, 0i32, 0i32, 64i32, 0i32)
+            let got_alt: i64 = 0i64
+            let got_mc: i64 = 0i64
+            let di: u64 = 0u64
+            while di < drops.len() {
+                let (kb, cnt): (u64, i64) = drops[di]
+                if kb == k_alt.bits { got_alt += cnt }
+                if kb == k_mc.bits { got_mc += cnt }
+                di += 1u64
+            }
+            assert got_alt == 1i64 && got_mc == 2i64
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}
+
+test "security_desk_live_owner_trusted_override_and_persistence" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+
+        // Player 7 places a SecurityDesk and an Oredictionificator.
+        let ev1: marrow.EventContext = marrow.event_context_empty()
+        ev1.hook_id = 1u16
+        ev1.player_id = 7u32
+        ev1.block_hash = content.id_hash(MEK_NS, "security_desk")
+        ev1.dim = 0i32; ev1.x = 0i32; ev1.y = 64i32; ev1.z = 0i32
+        marrow.sim_set_event_context(sim, ev1)
+        on_block_place()
+
+        let ev2: marrow.EventContext = marrow.event_context_empty()
+        ev2.hook_id = 1u16
+        ev2.player_id = 7u32
+        ev2.block_hash = content.id_hash(MEK_NS, "oredictionificator")
+        ev2.dim = 0i32; ev2.x = 2i32; ev2.y = 64i32; ev2.z = 0i32
+        marrow.sim_set_event_context(sim, ev2)
+        on_block_place()
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(si) = mek_find_utility_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            let .Some(oi) = mek_find_utility_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            assert live.state.utilities[si].owner_id == 7u64
+            assert live.state.utilities[oi].owner_id == 7u64
+
+            // Select desk handle for GUI actions.
+            let .Some((sh, _, _, _, _)) = mmh_lookup_world(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            live.state.selected_handle = sh
+            live.state.active_screen = .SecurityDesk
+
+            // Non-owner (player 9) cannot change mode, override, or trusted list.
+            let cyc: MekGuiSdkAction = MekGuiSdkAction.none()
+            cyc.kind = .CycleSecurity
+            cyc.value_u8 = MEK_SECURITY_TRUSTED
+            assert !mek_apply_gui_sdk_action(mut live, cyc, 9u32)
+            assert live.state.utilities[si].security_mode == MEK_SECURITY_PUBLIC
+
+            // Owner (player 7) sets TRUSTED, enables override, and trusts player 8.
+            assert mek_apply_gui_sdk_action(mut live, cyc, 7u32)
+            assert live.state.utilities[si].security_mode == MEK_SECURITY_TRUSTED
+
+            let ov_a: MekGuiSdkAction = MekGuiSdkAction.none()
+            ov_a.kind = .SecurityDeskAction
+            ov_a.index = 0u8
+            ov_a.value_u8 = 1u8
+            ov_a.flag = true
+            assert !mek_apply_gui_sdk_action(mut live, ov_a, 9u32)
+            assert mek_apply_gui_sdk_action(mut live, ov_a, 7u32)
+
+            let add_t: MekGuiSdkAction = MekGuiSdkAction.none()
+            add_t.kind = .SecurityDeskAction
+            add_t.index = 1u8
+            add_t.value_u32 = 8u32
+            assert mek_apply_gui_sdk_action(mut live, add_t, 7u32)
+
+            // Even though Oredictionificator is locally PUBLIC, desk override enforces TRUSTED.
+            assert mek_security_can_access(live.state, 7u64, MEK_SECURITY_PUBLIC, 7u64)
+            assert mek_security_can_access(live.state, 7u64, MEK_SECURITY_PUBLIC, 8u64)
+            assert !mek_security_can_access(live.state, 7u64, MEK_SECURITY_PUBLIC, 9u64)
+
+            // Persistence round-trip keeps override and trusted players.
+            let blob: Vec<u8> = mek_on_world_save(mut live.state)
+            let loaded: MekModState = MekModState.new()
+            assert mek_on_world_load(mut loaded, blob.view_of()) is .Ok(_)
+            assert loaded.security_desks[si].override_enabled
+            assert loaded.security_desks[si].trusted_players.contains(8u64)
+            assert !mek_security_can_access(loaded, 7u64, MEK_SECURITY_PUBLIC, 9u64)
+
+            // Remove trusted player 8.
+            let rm_t: MekGuiSdkAction = MekGuiSdkAction.none()
+            rm_t.kind = .SecurityDeskAction
+            rm_t.index = 2u8
+            rm_t.value_u32 = 8u32
+            assert mek_apply_gui_sdk_action(mut live, rm_t, 7u32)
+            assert !mek_security_can_access(live.state, 7u64, MEK_SECURITY_PUBLIC, 8u64)
+
+            // Legacy ui.UiContext render of both SecurityDesk and Oredictionificator emits real widgets.
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ctx.width = 400i32
+            ctx.height = 300i32
+            live.state.ui.active_player_id = 7u64
+            live.state.ui.can_reach = true
+            mek_on_hud_2d(mut live.state, mut ctx)
+            let .Some((oh, _, _, _, _)) = mmh_lookup_world(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; mhk_test_put_live(h_box, move live); return }
+            live.state.selected_handle = oh
+            live.state.active_screen = .Oredictionificator
+            mek_on_hud_2d(mut live.state, mut ctx)
+
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}

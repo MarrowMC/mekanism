@@ -5392,6 +5392,7 @@ pub struct MekLiveState {
     priv robit_owners: Map<u64, u32>,
     priv anchored_chunks: Vec<(i32, i32, i32)>,
     priv anchor_tickets_dirty: bool,
+    priv stabilizer_tickets: Map<world_pool.DimPos, u64>,
 }
 
 /// Creates a fresh empty `MekLiveState`.
@@ -5511,6 +5512,7 @@ pub fn MekLiveState.new() -> MekLiveState {
         robit_owners: Map.new<u64, u32>(),
         anchored_chunks: Vec.new<(i32, i32, i32)>(),
         anchor_tickets_dirty: true,
+        stabilizer_tickets: Map.new<world_pool.DimPos, u64>(),
     }
 }
 
@@ -7694,7 +7696,9 @@ priv fn mhk_sync_anchor_chunk_tickets(mut live: MekLiveState) needs { marrow.Wor
     let oi: u64 = 0u64
     while oi < live.anchored_chunks.len() {
         let (od, ocx, ocz): (i32, i32, i32) = live.anchored_chunks[oi]
-        if !mhk_chunk_list_contains(desired.view_of(), od, ocx, ocz) {
+        if !mhk_chunk_list_contains(desired.view_of(), od, ocx, ocz)
+            && !live.stabilizer_tickets.contains(world_pool.DimPos.new(od, ocx, 0i32, ocz))
+        {
             let _: bool = marrow.WorldWrite.chunk_ticket_ticking(od, ocx, ocz, 0u8, 0u32)
         }
         oi += 1u64
@@ -11520,6 +11524,7 @@ priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite
     live.cardboard_saved_states = Map.new<world_pool.DimPos, u32>()
     live.laser_dig = Map.new<world_pool.DimPos, MhkLaserDig>()
     live.laser_amp_rs_out = Map.new<world_pool.DimPos, u8>()
+    live.stabilizer_tickets = Map.new<world_pool.DimPos, u64>()
     live.gui_sdk.text_input_focused = false
     live.local_entity_id = marrow.LOCAL_PLAYER_ID.to_u64()
     live.last_break_mcp1_meta_id = 0u32
@@ -13050,6 +13055,11 @@ priv fn mhk_remap_state_ids(mut st: MekModState, remap: Map<u32, u32>, mut seen:
     while i < st.aux_machines.len() {
         mhk_remap_inv(remap, mut seen, mut st.aux_machines[i].input_inv)
         mhk_remap_inv(remap, mut seen, mut st.aux_machines[i].output_inv)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.oredict_invs.len() {
+        mhk_remap_inv(remap, mut seen, mut st.oredict_invs[i])
         i += 1u64
     }
     mhk_remap_filter_keys(st.canonical_item_hashes, remap, mut seen, mut st.qio_nodes.target_key)
@@ -15477,6 +15487,9 @@ priv fn mhk_sync_gui_variant(mut live: MekLiveState) -> Option<MekGuiSdkVariant>
         },
         .Oredictionificator => {
             live.gui_sdk.variant_override = .Oredictionificator
+            if mmh_selected_utility(live.state) is .Some((.Oredictionificator, pu)) {
+                mhk_sync_oredict_gui_labels(mut live, pu)
+            }
             .None
         },
         .SecurityDesk => {
@@ -16021,6 +16034,12 @@ pub fn mek_apply_gui_sdk_action(
                     return false
                 }
                 changed = mhk_handle_qio_craft_slot_click(mut live, player_id, act.slot_index, sa)
+            } else if live.state.active_screen == .Oredictionificator {
+                mhk_refresh_invalid_meta_from_host(mut live.state, player_id)
+                if mhk_sync_host_carried_invalid_meta(mut live.state, player_id) {
+                    return false
+                }
+                changed = mhk_handle_oredict_slot_click(mut live, player_id, act.slot_index, sa)
             } else {
             let resolved: i32 = if act.slot_index >= MHK_PLAYER_INV_SLOT_BASE
                 && act.slot_index < MHK_PLAYER_INV_SLOT_BASE + 36u16
@@ -16152,6 +16171,8 @@ pub fn mek_apply_gui_sdk_action(
         .CycleRedstone => {
             if live.state.active_screen == .Factory {
                 live.state.ui.factory_redstone_mode = act.value_u8 % kit_vanilla.REDSTONE_MODE_COUNT
+            } else if mmh_selected_utility(live.state) is .Some((_, pu)) {
+                live.state.utilities[pu].redstone_mode = act.value_u8 % kit_vanilla.REDSTONE_MODE_COUNT
             }
             changed = true
         },
@@ -16159,10 +16180,25 @@ pub fn mek_apply_gui_sdk_action(
             if mhk_selected_block_info(live.state) is .Some((bk, payload)) {
                 let pu: u64 = payload.to_u64()
                 if (bk == .SecurityDesk || bk == .Oredictionificator) && pu < live.state.utilities.len() {
-                    live.state.utilities[pu].security_mode = act.value_u8 % 3u8
+                    let actor: u64 = player_id.to_u64()
+                    let owner: u64 = live.state.utilities[pu].owner_id
+                    if owner == 0u64 || owner == actor {
+                        if owner == 0u64 && actor != 0u64 {
+                            live.state.utilities[pu].owner_id = actor
+                        }
+                        live.state.utilities[pu].security_mode = act.value_u8 % 3u8
+                        live.state.ui.machine_security_mode = live.state.utilities[pu].security_mode
+                        changed = true
+                    }
+                } else {
+                    changed = true
                 }
+            } else {
+                changed = true
             }
-            changed = true
+        },
+        .SecurityDeskAction => {
+            changed = mhk_apply_security_desk_action(mut live, act, player_id)
         },
         .DumpTank => {
             changed = mhk_apply_dump_tank_action(mut live.state, act)
@@ -16369,11 +16405,7 @@ pub fn mek_apply_gui_sdk_action(
             changed = true
         },
         .OredictionificatorAction => {
-            if act.index == 2u8 && act.value_i32 >= 0i32 {
-                let _: bool = mhk_remove_str_at(mut live.gui_sdk.oredict_filters, act.value_i32.to_u64())
-                live.gui_sdk.oredict_selected = -1i32
-            }
-            changed = true
+            changed = mhk_apply_oredict_action(mut live, act)
         },
         .HeaterSetTargetFe => {
             let clamped: i64 = if act.value_i64 < 0i64 { 0i64 } else { act.value_i64 }
@@ -17206,6 +17238,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
     let cube_changed: bool = mhk_step_energy_cubes_live(mut live)
     let miner_changed: bool = mhk_step_miners_live(mut live)
     let laser_changed: bool = mhk_step_lasers_live(mut live)
+    let util_changed: bool = mhk_step_utilities_live(mut live)
     let (robit_changed, robit_pad_spent): (bool, Vec<i64>) = mhk_step_robits_live(mut live)
     let pad_changed: bool = mhk_step_chargepads_players_live(mut live, robit_pad_spent.view_of())
     let tp_changed: bool = mhk_step_teleporters_live(mut live)
@@ -17236,6 +17269,7 @@ priv fn mhk_on_server_tick_body(mut live: MekLiveState) -> u64 needs { marrow.Co
         || cube_changed
         || miner_changed
         || laser_changed
+        || util_changed
         || robit_changed
         || pad_changed
         || tp_changed
@@ -17771,6 +17805,7 @@ priv fn mhk_on_block_place_body(mut live: MekLiveState, ev: marrow.EventContext)
             let placed: bool = MekLiveState.place_block(mut live, full_id, ev.dim, ev.x, ev.y, ev.z)
             if placed {
                 mhk_sync_placed_laser_facing(mut live.state, ev)
+                mhk_sync_placed_utility_owner(mut live.state, ev)
             }
             if placed && ev.meta_id != 0u32 {
                 if mhk_restore_place_mcp1(mut live, ev.dim, ev.x, ev.y, ev.z, ev.meta_id, full_id)
@@ -17828,6 +17863,7 @@ priv fn mhk_on_block_break_body(mut live: MekLiveState, ev: marrow.EventContext)
             let drops: Vec<(u64, i64)> = MekLiveState.break_block(mut live, ev.dim, ev.x, ev.y, ev.z)
             mhk_clear_qio_redstone_at(mut live, bpos)
             mhk_clear_laser_amp_rs_out(mut live, bpos)
+            mhk_reconcile_stabilizer_tickets_after_break(mut live)
             mhk_finish_post_break_screen_close(mut live, was_open, had_carried, screen_pid)
             let released: u32 = mhk_clear_block_port_bufs(mut live, bpos, .Discard)
             let (_, unreg): (u32, u32) = MekLiveState.sync_port_bus(mut live)
@@ -17887,6 +17923,7 @@ priv fn mhk_on_block_break_body(mut live: MekLiveState, ev: marrow.EventContext)
         let drops: Vec<(u64, i64)> = MekLiveState.break_block(mut live, ev.dim, ev.x, ev.y, ev.z)
         mhk_clear_qio_redstone_at(mut live, bpos)
         mhk_clear_laser_amp_rs_out(mut live, bpos)
+        mhk_reconcile_stabilizer_tickets_after_break(mut live)
         mhk_finish_post_break_screen_close(mut live, was_open, had_carried, screen_pid)
         let pos: marrow.Vec3d = marrow.Vec3d {
             x: ev.x.to_f64() + 0.5f64,
@@ -18289,6 +18326,7 @@ priv fn mhk_on_world_load_body(mut live: MekLiveState) -> bool needs { marrow.Co
             live.esc_tap_consumed_tick = 0u64
             live.laser_dig = Map.new<world_pool.DimPos, MhkLaserDig>()
             live.laser_amp_rs_out = Map.new<world_pool.DimPos, u8>()
+            live.stabilizer_tickets = Map.new<world_pool.DimPos, u64>()
             mhk_reset_player_state(mut live)
             mhk_sync_local_player_id(mut live, 0u64, false)
             mhk_drop_registered_ports_raw(mut live)

@@ -294,6 +294,8 @@ pub enum MekGuiSdkActionKind {
     ModStationAction,
     /// Triggered a Robit control (`index`: `0` tab, `1` follow, `2` drop, `3` go home, `4` pickup, `5` skin, `6` rename, `7` security).
     RobitAction,
+    /// Triggered a Security Desk control (`index`: `0` override, `1` add trusted, `2` remove trusted, `3` claim owner).
+    SecurityDeskAction,
 }
 
 /// Compact `@derive(Copy)` interaction result (`<= 64 B`) emitted by `gui_sdk` render calls.
@@ -3886,22 +3888,43 @@ priv fn mgs_render_machine_core(
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", pwr_key, pwr_amt, .Power, s_pwr, marrow.rect(ox + 135.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         },
         .Oredictionificator => {
-            act = mgs_pick(act, mgs_slot(th, "mgs.ored.in", snap.in_key, snap.in_amt, .Input, s_in, marrow.rect(ox + 10.0f32, oy + 22.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            let (o_in_k, o_in_a, o_out_k, o_out_a): (u64, i64, u64, i64) = match mmh_selected_utility(st) {
+                .Some((.Oredictionificator, pu)) => if pu < st.oredict_invs.len() {
+                    let s0: resource.ResourceStack = resource.Inventory.get(st.oredict_invs[pu], 0u64)
+                    let s1: resource.ResourceStack = resource.Inventory.get(st.oredict_invs[pu], 1u64)
+                    let k0: u64 = if s0.key.bits != 0u64 && s0.amount > 0i64 { mgs_display_res_key(st.canonical_item_hashes, s0.key) } else { 0u64 }
+                    let k1: u64 = if s1.key.bits != 0u64 && s1.amount > 0i64 { mgs_display_res_key(st.canonical_item_hashes, s1.key) } else { 0u64 }
+                    (k0, s0.amount, k1, s1.amount)
+                } else {
+                    (0u64, 0i64, 0u64, 0i64)
+                },
+                _ => (snap.in_key, snap.in_amt, snap.out_key, snap.out_amt),
+            }
+            act = mgs_pick(act, mgs_slot(th, "mgs.ored.in", o_in_k, o_in_a, .Input, 0u16, marrow.rect(ox + 10.0f32, oy + 22.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", 1.0f32, MEK_RECIPE_MACHINE_CRAFTING, ox + 10.0f32, oy + 42.0f32))
-            act = mgs_pick(act, mgs_slot(th, "mgs.ored.out", snap.out_key, snap.out_amt, .Output, s_out, marrow.rect(ox + 10.0f32, oy + 58.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+            act = mgs_pick(act, mgs_slot(th, "mgs.ored.out", o_out_k, o_out_a, .Output, 1u16, marrow.rect(ox + 10.0f32, oy + 58.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             let pfx: str = mgs_oredict_prefix(sdk.oredict_prefix_idx)
-            if mgs_button(th, "mgs.ored.prefix", pfx, true, marrow.rect(ox + 36.0f32, oy + 18.0f32, 84.0f32, 14.0f32)) {
+            if mgs_button(th, "mgs.ored.prefix", pfx, true, marrow.rect(ox + 36.0f32, oy + 18.0f32, 68.0f32, 14.0f32)) {
                 sdk.oredict_prefix_idx = ((sdk.oredict_prefix_idx % MEK_GUI_SDK_OREDICT_PREFIX_COUNT) + 1u8) % MEK_GUI_SDK_OREDICT_PREFIX_COUNT
                 let a: MekGuiSdkAction = mgs_act(.OredictionificatorAction)
                 a.index = 0u8
                 a.value_u8 = sdk.oredict_prefix_idx
                 act = mgs_pick(act, a)
             }
-            if mgs_button(th, "mgs.ored.add", "+Add", true, marrow.rect(ox + 124.0f32, oy + 18.0f32, 44.0f32, 14.0f32)) {
+            if mgs_button(th, "mgs.ored.add", "+Add", true, marrow.rect(ox + 106.0f32, oy + 18.0f32, 30.0f32, 14.0f32)) {
                 sdk.oredict_filters.push(mgs_cat2(pfx, "/iron"))
                 let a: MekGuiSdkAction = mgs_act(.OredictionificatorAction)
                 a.index = 1u8
                 act = mgs_pick(act, a)
+            }
+            let can_del: bool = sdk.oredict_selected >= 0i32 && sdk.oredict_selected.to_u64() < sdk.oredict_filters.len()
+            if mgs_button(th, "mgs.ored.del", "-Del", can_del, marrow.rect(ox + 138.0f32, oy + 18.0f32, 30.0f32, 14.0f32)) {
+                if can_del {
+                    let a: MekGuiSdkAction = mgs_act(.OredictionificatorAction)
+                    a.index = 2u8
+                    a.value_i32 = sdk.oredict_selected
+                    act = mgs_pick(act, a)
+                }
             }
             let wr: marrow.Rect = marrow.rect(ox + 36.0f32, oy + 34.0f32, 132.0f32, 40.0f32)
             mgs_recessed_well(th, wr)
@@ -3958,17 +3981,37 @@ priv fn mgs_render_machine_core(
         .SecurityDesk => {
             let owner_id: u64 = mgs_selected_owner_id(st)
             let can_sec: bool = mgs_can_cycle_security(st)
+            let (sec_mode, sec_ov, sec_trusted): (u8, bool, u64) = match mmh_selected_utility(st) {
+                .Some((.SecurityDesk, pu)) => {
+                    let ov_b: bool = if pu < st.security_desks.len() { st.security_desks[pu].override_enabled } else { false }
+                    let tr_n: u64 = if pu < st.security_desks.len() { st.security_desks[pu].trusted_players.len() } else { 0u64 }
+                    (st.utilities[pu].security_mode, ov_b, tr_n)
+                },
+                _ => (st.ui.machine_security_mode, false, 0u64),
+            }
             let owner_lbl: str = if owner_id != 0u64 { mgs_cat2("Owner: #", mgs_fmt_u64(owner_id)) } else { "Owner: Unassigned" }
+            let mode_lbl: str = "Mode: ${mek_gui_security_mode_name(sec_mode)}  T:${sec_trusted}"
             mgs_digital_screen(marrow.rect(ox + 10.0f32, oy + 19.0f32, 156.0f32, 30.0f32))
             mgs_label_dark("mgs.sec.owner", owner_lbl, ox + 14.0f32, oy + 24.0f32, MGS_COL_SCREEN_FG)
-            mgs_label_dark("mgs.sec.mode", mgs_cat2("Mode: ", mek_gui_security_mode_name(st.ui.machine_security_mode)), ox + 14.0f32, oy + 35.0f32, MGS_COL_SCREEN_DIM)
+            mgs_label_dark("mgs.sec.mode", mode_lbl, ox + 14.0f32, oy + 35.0f32, MGS_COL_SCREEN_DIM)
             act = mgs_pick(act, mgs_slot(th, "mgs.sec.lock", 0u64, 0i64, .Extra, 0u16, marrow.rect(ox + 10.0f32, oy + 54.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_slot(th, "mgs.sec.unlock", 0u64, 0i64, .Output, 1u16, marrow.rect(ox + 34.0f32, oy + 54.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            if mgs_button(th, "mgs.sec.cycle", "Cycle Mode", can_sec, marrow.rect(ox + 60.0f32, oy + 56.0f32, 106.0f32, 14.0f32)) {
+            if mgs_button(th, "mgs.sec.cycle", "Mode", can_sec, marrow.rect(ox + 56.0f32, oy + 56.0f32, 52.0f32, 14.0f32)) {
                 if can_sec {
-                    st.ui.machine_security_mode = mek_gui_next_security_mode(st.ui.machine_security_mode)
+                    let next_m: u8 = mek_gui_next_security_mode(sec_mode)
+                    st.ui.machine_security_mode = next_m
                     let a: MekGuiSdkAction = mgs_act(.CycleSecurity)
-                    a.value_u8 = st.ui.machine_security_mode
+                    a.value_u8 = next_m
+                    act = mgs_pick(act, a)
+                }
+            }
+            let ov_lbl: str = if sec_ov { "Ovr:ON" } else { "Ovr:OFF" }
+            if mgs_button(th, "mgs.sec.override", ov_lbl, can_sec, marrow.rect(ox + 112.0f32, oy + 56.0f32, 54.0f32, 14.0f32)) {
+                if can_sec {
+                    let a: MekGuiSdkAction = mgs_act(.SecurityDeskAction)
+                    a.index = 0u8
+                    a.flag = !sec_ov
+                    a.value_u8 = 1u8
                     act = mgs_pick(act, a)
                 }
             }

@@ -986,6 +986,12 @@ pub struct MekModState {
     pub aux_machines: Vec<MekAuxMachineState>,
     /// Placed utility block states indexed by `world_payload`.
     pub utilities: Vec<MekUtilityBlockState>,
+    /// 2-slot input/output inventories aligned with `utilities` (used by `Oredictionificator`).
+    pub oredict_invs: Vec<resource.Inventory>,
+    /// Per-block tag filter lists aligned with `utilities` (used by `Oredictionificator`).
+    pub oredict_filters: Vec<Vec<MekOredictFilter>>,
+    /// Per-desk override and trusted-player lists aligned with `utilities` (used by `SecurityDesk`).
+    pub security_desks: Vec<MekSecurityDeskState>,
     /// 27-slot output inventories aligned with `miners` for `step_mine`.
     pub miner_out_invs: Vec<resource.Inventory>,
     /// Optional override mined-item `ResourceKey.bits` aligned with `miners` (`0` = rolled block loot / cobblestone offline).
@@ -1898,6 +1904,9 @@ pub fn MekModState.new() -> MekModState {
         personal_storages: Vec.new<MekPersonalStorageState>(),
         aux_machines: Vec.new<MekAuxMachineState>(),
         utilities: Vec.new<MekUtilityBlockState>(),
+        oredict_invs: Vec.new<resource.Inventory>(),
+        oredict_filters: Vec.new<Vec<MekOredictFilter>>(),
+        security_desks: Vec.new<MekSecurityDeskState>(),
         miner_out_invs: Vec.new<resource.Inventory>(),
         miner_drop_keys: Vec.new<u64>(),
         miner_filters: Vec.new<Vec<MinerFilter>>(),
@@ -4287,8 +4296,12 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                 st.aux_machines.push(mmh_new_aux_machine(kind))
                 idx
             } else if mmh_is_utility_kind(kind) {
+                mmh_ensure_utility_buffers(mut st)
                 let idx: u32 = st.utilities.len().to_u32()
                 st.utilities.push(mmh_new_utility(kind))
+                st.oredict_invs.push(resource.Inventory.new(MEK_OREDICT_INV_SLOTS, 64i64))
+                st.oredict_filters.push(Vec.new<MekOredictFilter>())
+                st.security_desks.push(MekSecurityDeskState.new())
                 idx
             } else {
                 MEK_WORLD_PAYLOAD_NONE
@@ -4341,6 +4354,9 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                     let _: Option<MekAuxMachineState> = try { .Some(st.aux_machines.pop()?) } catch { std.NotFound { .. } => .None }
                 } else if mmh_is_utility_kind(kind) {
                     let _: Option<MekUtilityBlockState> = try { .Some(st.utilities.pop()?) } catch { std.NotFound { .. } => .None }
+                    let _: Option<resource.Inventory> = try { .Some(st.oredict_invs.pop()?) } catch { std.NotFound { .. } => .None }
+                    let _: Option<Vec<MekOredictFilter>> = try { .Some(st.oredict_filters.pop()?) } catch { std.NotFound { .. } => .None }
+                    let _: Option<MekSecurityDeskState> = try { .Some(st.security_desks.pop()?) } catch { std.NotFound { .. } => .None }
                 }
                 return false
             }
@@ -4606,6 +4622,15 @@ priv fn mmh_open_aux_utility_block(
     y: i32,
     z: i32,
 ) {
+    if mek_find_utility_at(st, dim, x, y, z) is .Some(upu) {
+        let uu: MekUtilityBlockState = st.utilities[upu]
+        if !mek_security_can_access(st, uu.owner_id, uu.security_mode, player_id) {
+            return
+        }
+        if player_id == st.ui.active_player_id {
+            st.ui.machine_security_mode = uu.security_mode
+        }
+    }
     let anchor: MekSessionAnchor = mmh_block_anchor(player_id, kind_id, dim, x, y, z)
     let .Some(_) = mmh_open_session_for(mut st, player_id, kind_id, dim, x, y, z, 0u64, anchor) else {
         return
@@ -5278,9 +5303,22 @@ pub fn mek_on_block_break(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32)
         .ModificationStation | .Oredictionificator | .DimensionalStabilizer | .SeismicVibrator | .SecurityDesk | .IndustrialAlarm => {
             mmh_push_drop(mut drops, mek_block_drop_key(bk, flags), 1i64)
             if pu < st.utilities.len() {
+                mmh_ensure_utility_buffers(mut st)
+                if bk == .Oredictionificator && pu < st.oredict_invs.len() {
+                    mmh_push_inventory_drops(mut drops, st.oredict_invs[pu])
+                }
                 let last: u64 = st.utilities.len() - 1u64
                 let moved_bk: MekBlockKind = st.utilities[last].kind
                 let _: Option<MekUtilityBlockState> = try { .Some(st.utilities.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
+                if pu < st.oredict_invs.len() {
+                    let _: Option<resource.Inventory> = try { .Some(st.oredict_invs.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
+                }
+                if pu < st.oredict_filters.len() {
+                    let _: Option<Vec<MekOredictFilter>> = try { .Some(st.oredict_filters.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
+                }
+                if pu < st.security_desks.len() {
+                    let _: Option<MekSecurityDeskState> = try { .Some(st.security_desks.swap_remove(pu)?) } catch { std.NotFound { .. } => .None }
+                }
                 if pu < last {
                     mmh_remap_payload_by_kind(mut st, moved_bk, last.to_u32(), payload)
                 }
@@ -7411,7 +7449,9 @@ priv fn mmh_on_server_tick_inner(mut st: MekModState, step_miners: bool, step_ro
         mmh_step_pumps(mut st)
     }
     mmh_step_aux_machines(mut st)
-    mmh_step_utilities(mut st)
+    if step_miners {
+        mmh_step_utilities(mut st)
+    }
 
     let ai_i: u64 = 0u64
     while ai_i < st.assemblicators.len() {
@@ -7860,12 +7900,10 @@ pub fn mek_on_hud_2d(mut st: MekModState, mut ctx: ui.UiContext) needs { marrow.
             std.sync.Shared.release_mutex<ui.UiContext>(move shared)
         },
         .SecurityDesk => {
-            let pr: marrow.Rect = mek_gui_center_rect(ctx.width, ctx.height, 176.0f32, 166.0f32)
-            kit_vanilla.container_panel(mut ctx, th, "mek_security_desk_panel", "Security Desk", pr)
+            mmh_render_security_desk_panel(mut st, mut ctx, th)
         },
         .Oredictionificator => {
-            let pr: marrow.Rect = mek_gui_center_rect(ctx.width, ctx.height, 176.0f32, 166.0f32)
-            kit_vanilla.container_panel(mut ctx, th, "mek_oredictionificator_panel", "Oredictionificator", pr)
+            mmh_render_oredict_panel(mut st, mut ctx, th)
         },
     }
     if st.ui.show_rad_hud {
@@ -10449,6 +10487,16 @@ priv fn mmh_resync_companion_pools_after_load(mut st: MekModState, from_mtlv: bo
     if !from_mtlv || st.utilities.len() == 0u64 {
         st.utilities.clear()
     }
+    if !from_mtlv || st.oredict_invs.len() == 0u64 {
+        st.oredict_invs.clear()
+    }
+    if !from_mtlv || st.oredict_filters.len() == 0u64 {
+        st.oredict_filters.clear()
+    }
+    if !from_mtlv || st.security_desks.len() == 0u64 {
+        st.security_desks.clear()
+    }
+    mmh_ensure_utility_buffers(mut st)
     if !from_mtlv || st.miner_out_invs.len() == 0u64 {
         st.miner_out_invs.clear()
     }
@@ -10623,6 +10671,7 @@ priv fn mmh_resync_companion_pools_after_load(mut st: MekModState, from_mtlv: bo
                 if !from_mtlv || pu >= st.utilities.len() {
                     st.world_payload[i] = st.utilities.len().to_u32()
                     st.utilities.push(mmh_new_utility(bk))
+                    mmh_ensure_utility_buffers(mut st)
                 }
             }
             // Backfill default ports for standalone energy sinks/sources loaded from older
