@@ -1253,6 +1253,66 @@ priv fn mpbr_arrival_spill_pos(gm: graph.GridManager, arr: TransitArrival) -> wo
     world_pool.DimPos.new(0i32, 0i32, 0i32, 0i32)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn mpbr_dense_powered(st: MekModState, d: u32) -> bool {
+    let du: u64 = d.to_u64()
+    du < st.live_redstone_power.len() && st.live_redstone_power[du] > 0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mpbr_tx_diversion_blocked(grid: TransmitterGrid, node: u32, face: u8) -> bool {
+    let nu: u64 = node.to_u64()
+    if face >= graph.DIR_COUNT || nu >= grid.node_flags.len() || nu >= grid.node_diversion_blocked.len() {
+        return false
+    }
+    tx_diversion_face_blocked(grid.node_flags[nu], grid.node_diversion_blocked[nu], face)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mpbr_is_item_container(bk: MekBlockKind) -> bool {
+    bk == .Bin || bk == .PersonalChest || bk == .PersonalBarrel || bk == .FormulaicAssemblicator
+}
+
+priv fn mpbr_insert_container_item(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    pu: u64,
+    rk: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 || rk.bits == 0u64 {
+        return 0i64
+    }
+    if bk == .Bin && pu < st.bins.len() {
+        let b: MekBinState = st.bins[pu]
+        let acc: i64 = mek_bin_insert(mut b, rk.bits, amount)
+        if !simulate && acc > 0i64 {
+            st.bins[pu] = b
+        }
+        return acc
+    }
+    if (bk == .PersonalChest || bk == .PersonalBarrel) && pu < st.personal_storages.len() {
+        return resource.Inventory.insert(mut st.personal_storages[pu].inv, rk, amount, simulate)
+    }
+    if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
+        return FormulaicAssemblicator.insert_input(mut st.assemblicators[pu], rk, amount, simulate)
+    }
+    0i64
+}
+
+priv fn mpbr_return_container_item(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    pu: u64,
+    rk: resource.ResourceKey,
+    amount: i64,
+) -> i64 {
+    if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
+        return resource.Inventory.insert(mut st.assemblicators[pu].outputs, rk, amount, false)
+    }
+    mpbr_insert_container_item(mut st, bk, pu, rk, amount, false)
+}
 priv fn mpbr_deliver_arrivals(mut st: MekModState) {
     let i: u64 = 0u64
     while i < st.transit_arrivals.len() {
@@ -1282,44 +1342,59 @@ priv fn mpbr_deliver_arrivals(mut st: MekModState) {
                             let du: u64 = d.to_u64()
                             if du < st.world_payload.len() {
                                 let bk_opt: Option<MekBlockKind> = mek_block_kind_from_u16(st.world_pool.dense_kind[du])
-                                if bk_opt == .Some(.Machine) || bk_opt == .Some(.QuantumEntangloporter) {
-                                    let pay: u32 = st.world_payload[du]
-                                    let midx: u64 = pay.to_u64()
-                                    if arr.kind == .Delivered {
-                                        let opp: u8 = graph.dir_opposite(face)
-                                        let dst_rs_ok: bool = world_pool.redstone_allows(
-                                            world_pool.SidePortTable.get_redstone_mode(st.ports, d, opp),
-                                            false,
-                                        )
-                                        let tx_rs_ok: bool = if world_pool.WorldPool.get_at(st.world_pool, tx_pos) is .Some(tx_h) {
-                                            if world_pool.WorldPool.dense_of(st.world_pool, tx_h) is .Some(tx_d) {
-                                                world_pool.redstone_allows(
-                                                    world_pool.SidePortTable.get_redstone_mode(st.ports, tx_d, face),
-                                                    false,
-                                                )
+                                if bk_opt is .Some(bk) {
+                                    let is_cont: bool = mpbr_is_item_container(bk)
+                                    if bk == .Machine || bk == .QuantumEntangloporter || is_cont {
+                                        let pay: u32 = st.world_payload[du]
+                                        let midx: u64 = pay.to_u64()
+                                        if arr.kind == .Delivered {
+                                            let opp: u8 = graph.dir_opposite(face)
+                                            let dst_rs_ok: bool = world_pool.redstone_allows(
+                                                world_pool.SidePortTable.get_redstone_mode(st.ports, d, opp),
+                                                mpbr_dense_powered(st, d),
+                                            )
+                                            let tx_rs_ok: bool = if world_pool.WorldPool.get_at(st.world_pool, tx_pos) is .Some(tx_h) {
+                                                if world_pool.WorldPool.dense_of(st.world_pool, tx_h) is .Some(tx_d) {
+                                                    world_pool.redstone_allows(
+                                                        world_pool.SidePortTable.get_redstone_mode(st.ports, tx_d, face),
+                                                        mpbr_dense_powered(st, tx_d),
+                                                    )
+                                                } else {
+                                                    true
+                                                }
                                             } else {
                                                 true
                                             }
-                                        } else {
-                                            true
-                                        }
-                                        if tx_rs_ok && dst_rs_ok {
-                                            if bk_opt == .Some(.Machine) {
-                                                if midx < st.machines.input_inv.len() {
-                                                    delivered = mmh_insert_machine_input(mut st, midx, arr.key, arr.amount, false)
+                                            let div_ok: bool = !mpbr_tx_diversion_blocked(st.transmitters, node, face)
+                                            if tx_rs_ok && dst_rs_ok && div_ok {
+                                                if bk == .Machine {
+                                                    if midx < st.machines.input_inv.len() {
+                                                        delivered = mmh_insert_machine_input(mut st, midx, arr.key, arr.amount, false)
+                                                    }
+                                                } else if is_cont {
+                                                    let dst_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, d, opp)
+                                                    let dst_km: u8 = world_pool.SidePortTable.get_kind_mask(st.ports, d, opp)
+                                                    let dst_ok: bool = !world_pool.SidePortTable.is_wrench_disabled(st.ports, d, opp)
+                                                        && (!mhk_block_has_explicit_port_cfg(st.ports, du)
+                                                            || (world_pool.PortMode.can_input(dst_pm) && (dst_km & MEK_PORT_MASK_ITEM) != 0u8))
+                                                    if dst_ok {
+                                                        delivered = mpbr_insert_container_item(mut st, bk, midx, arr.key, arr.amount, false)
+                                                    }
+                                                } else if !world_pool.SidePortTable.is_wrench_disabled(st.ports, d, opp)
+                                                    && mpbr_entangle_allows_in(st, pay, ENTANGLE_DOMAIN_ITEM, opp, .Transmitter, node, .InputOutput, face)
+                                                {
+                                                    delivered = mmh_entangle_insert_item(mut st, pay, arr.key, arr.amount, false)
                                                 }
-                                            } else if !world_pool.SidePortTable.is_wrench_disabled(st.ports, d, opp)
-                                                && mpbr_entangle_allows_in(st, pay, ENTANGLE_DOMAIN_ITEM, opp, .Transmitter, node, .InputOutput, face)
-                                            {
-                                                delivered = mmh_entangle_insert_item(mut st, pay, arr.key, arr.amount, false)
                                             }
+                                        } else if bk == .Machine {
+                                            if midx < st.machines.output_inv.len() {
+                                                delivered = resource.Inventory.insert(mut st.machines.output_inv[midx], arr.key, arr.amount, false)
+                                            }
+                                        } else if is_cont {
+                                            delivered = mpbr_return_container_item(mut st, bk, midx, arr.key, arr.amount)
+                                        } else {
+                                            delivered = mmh_entangle_insert_item(mut st, pay, arr.key, arr.amount, false)
                                         }
-                                    } else if bk_opt == .Some(.Machine) {
-                                        if midx < st.machines.output_inv.len() {
-                                            delivered = resource.Inventory.insert(mut st.machines.output_inv[midx], arr.key, arr.amount, false)
-                                        }
-                                    } else {
-                                        delivered = mmh_entangle_insert_item(mut st, pay, arr.key, arr.amount, false)
                                     }
                                 }
                             }
@@ -1538,7 +1613,34 @@ priv fn mpbr_try_route_item_into_transporter(
     want: i64,
     speed_q16: u32,
 ) -> (bool, i64) {
-    // Find the first reachable input-capable machine or QuantumEntangloporter on the same cluster.
+    mpbr_try_route_item_into_transporter_colored(
+        mut st, src_h, src_bk, src_p, src_node, origin_face, rk, want, speed_q16, TRANSIT_COLOR_NONE,
+    )
+}
+
+priv fn mpbr_try_route_item_into_transporter_colored(
+    mut st: MekModState,
+    src_h: world_pool.WorldHandle,
+    src_bk: MekBlockKind,
+    src_p: u32,
+    src_node: u32,
+    origin_face: u8,
+    rk: resource.ResourceKey,
+    want: i64,
+    speed_q16: u32,
+    color_override: u8,
+) -> (bool, i64) {
+    if mpbr_tx_diversion_blocked(st.transmitters, src_node, origin_face) {
+        return (false, 0i64)
+    }
+    let pkt_color: u8 = if color_override != TRANSIT_COLOR_NONE {
+        color_override
+    } else if src_node.to_u64() < st.transmitters.node_color.len() {
+        st.transmitters.node_color[src_node.to_u64()]
+    } else {
+        TRANSIT_COLOR_NONE
+    }
+    // Find the first reachable input-capable machine, item container, or QuantumEntangloporter on the same cluster.
     let pi: u64 = 0u64
     while pi < st.eject_pairs.len() {
         let (tx_h, sink_h, sink_face): (world_pool.WorldHandle, world_pool.WorldHandle, u8) = st.eject_pairs[pi]
@@ -1549,36 +1651,50 @@ priv fn mpbr_try_route_item_into_transporter(
                     let sdu: u64 = sd.to_u64()
                     if tdu < st.world_payload.len() && sdu < st.world_payload.len() {
                         let tbk: Option<MekBlockKind> = mek_block_kind_from_u16(st.world_pool.dense_kind[tdu])
-                        let sbk: Option<MekBlockKind> = mek_block_kind_from_u16(st.world_pool.dense_kind[sdu])
-                        if tbk == .Some(.Transmitter) && (sbk == .Some(.Machine) || sbk == .Some(.QuantumEntangloporter)) {
+                        let sbk_opt: Option<MekBlockKind> = mek_block_kind_from_u16(st.world_pool.dense_kind[sdu])
+                        let sink_kind_ok: bool = match sbk_opt {
+                            .Some(k) => k == .Machine || k == .QuantumEntangloporter || mpbr_is_item_container(k),
+                            .None => false,
+                        }
+                        if tbk == .Some(.Transmitter) && sink_kind_ok {
+                            let sbk: MekBlockKind = sbk_opt ?? .Machine
                             let dst_node: u32 = st.world_payload[tdu]
                             if mpbr_tx_kind(st.transmitters, dst_node) == .Some(.LogisticalTransporter) {
                                 let connected: bool = graph.GridManager.is_node_loaded(st.transmitters.gm, dst_node)
                                     && (src_node == dst_node
                                         || TransmitterGrid.same_cluster(st.transmitters, src_node, dst_node))
+                                let dst_col: u8 = if dst_node.to_u64() < st.transmitters.node_color.len() {
+                                    st.transmitters.node_color[dst_node.to_u64()]
+                                } else {
+                                    TRANSIT_COLOR_NONE
+                                }
+                                let col_ok: bool = pkt_color == TRANSIT_COLOR_NONE || dst_col == TRANSIT_COLOR_NONE || dst_col == pkt_color
                                 let sink_fmode: u8 = TransmitterGrid.face_mode(st.transmitters, dst_node, sink_face)
                                 let s_opp: u8 = graph.dir_opposite(sink_face)
                                 let item_ok: bool = sink_fmode != TX_FACE_PULL
                                     && sink_fmode != TX_FACE_NONE
+                                    && !mpbr_tx_diversion_blocked(st.transmitters, dst_node, sink_face)
                                     && (world_pool.SidePortTable.get_kind_mask(st.ports, td, sink_face)
                                     & world_pool.SidePortTable.get_kind_mask(st.ports, sd, s_opp)
                                     & MEK_PORT_MASK_ITEM) != 0u8
                                 let rs_ok: bool = world_pool.redstone_allows(
                                     world_pool.SidePortTable.get_redstone_mode(st.ports, td, sink_face),
-                                    false,
+                                    mpbr_dense_powered(st, td),
                                 ) && world_pool.redstone_allows(
                                     world_pool.SidePortTable.get_redstone_mode(st.ports, sd, s_opp),
-                                    false,
+                                    mpbr_dense_powered(st, sd),
                                 )
-                                if connected && item_ok && rs_ok {
+                                if connected && col_ok && item_ok && rs_ok {
                                     let sink_p: u32 = st.world_payload[sdu]
-                                    let can: i64 = if sbk == .Some(.Machine) {
+                                    let can: i64 = if sbk == .Machine {
                                         let sink_m: u64 = sink_p.to_u64()
                                         if sink_m < st.machines.input_inv.len() {
                                             mmh_insert_machine_input(mut st, sink_m, rk, want, true)
                                         } else {
                                             0i64
                                         }
+                                    } else if mpbr_is_item_container(sbk) {
+                                        mpbr_insert_container_item(mut st, sbk, sink_p.to_u64(), rk, want, true)
                                     } else if !(src_bk == .QuantumEntangloporter && mmh_entangle_same_freq(st, src_p, sink_p))
                                         && mpbr_entangle_allows_in(st, sink_p, ENTANGLE_DOMAIN_ITEM, s_opp, .Transmitter, dst_node, .InputOutput, sink_face)
                                     {
@@ -1587,11 +1703,7 @@ priv fn mpbr_try_route_item_into_transporter(
                                         0i64
                                     }
                                     if can > 0i64 {
-                                        let color: u8 = if src_node.to_u64() < st.transmitters.node_color.len() {
-                                            st.transmitters.node_color[src_node.to_u64()]
-                                        } else {
-                                            TRANSIT_COLOR_NONE
-                                        }
+                                        let color: u8 = pkt_color
                                         if TransitRing.spawn_packet_from(
                                             mut st.transit,
                                             rk,
@@ -1701,6 +1813,93 @@ priv fn mpbr_step_entangle_item_into_transporter(
     }
 }
 
+priv fn mpbr_step_container_item_into_transporter(
+    mut st: MekModState,
+    src_h: world_pool.WorldHandle,
+    src_bk: MekBlockKind,
+    src_p: u32,
+    src_node: u32,
+    origin_face: u8,
+) {
+    if st.transit.capacity == 0u32
+        || !graph.GridManager.is_node_loaded(st.transmitters.gm, src_node)
+        || mpbr_tx_diversion_blocked(st.transmitters, src_node, origin_face)
+    {
+        return
+    }
+    let pu: u64 = src_p.to_u64()
+    let tier: TxTier = mpbr_tx_tier(st.transmitters, src_node)
+    let pull_max: i64 = tx_transporter_pull_stack(tier)
+    if pull_max <= 0i64 {
+        return
+    }
+    let speed_q16: u32 = tx_transporter_speed_q16(tier)
+    if src_bk == .Bin {
+        if pu >= st.bins.len() {
+            return
+        }
+        let b: MekBinState = st.bins[pu]
+        if b.item_key == 0u64 || (b.count <= 0i64 && b.tier < 4u8) {
+            return
+        }
+        let avail: i64 = if b.tier >= 4u8 { pull_max } else { b.count }
+        let want: i64 = mpbr_min_i64(avail, pull_max)
+        let rk: resource.ResourceKey = resource.key_from_bits(b.item_key)
+        let (_, sent): (bool, i64) = mpbr_try_route_item_into_transporter(
+            mut st, src_h, src_bk, src_p, src_node, origin_face, rk, want, speed_q16,
+        )
+        if sent > 0i64 {
+            let b2: MekBinState = st.bins[pu]
+            let _: (u64, i64) = mek_bin_extract(mut b2, sent)
+            st.bins[pu] = b2
+        }
+        return
+    }
+    if src_bk == .PersonalChest || src_bk == .PersonalBarrel {
+        if pu >= st.personal_storages.len() {
+            return
+        }
+        let slots: u64 = resource.Inventory.slot_count(st.personal_storages[pu].inv)
+        let s: u64 = 0u64
+        while s < slots {
+            let stk: resource.ResourceStack = resource.Inventory.get(st.personal_storages[pu].inv, s)
+            if !resource.stack_is_empty(stk) {
+                let want: i64 = mpbr_min_i64(stk.amount, pull_max)
+                let (matched, sent): (bool, i64) = mpbr_try_route_item_into_transporter(
+                    mut st, src_h, src_bk, src_p, src_node, origin_face, stk.key, want, speed_q16,
+                )
+                if sent > 0i64 {
+                    let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.personal_storages[pu].inv, s, sent, false)
+                }
+                if matched {
+                    return
+                }
+            }
+            s += 1u64
+        }
+        return
+    }
+    if src_bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
+        let slots: u64 = resource.Inventory.slot_count(st.assemblicators[pu].outputs)
+        let s: u64 = 0u64
+        while s < slots {
+            let stk: resource.ResourceStack = resource.Inventory.get(st.assemblicators[pu].outputs, s)
+            if !resource.stack_is_empty(stk) {
+                let want: i64 = mpbr_min_i64(stk.amount, pull_max)
+                let (matched, sent): (bool, i64) = mpbr_try_route_item_into_transporter(
+                    mut st, src_h, src_bk, src_p, src_node, origin_face, stk.key, want, speed_q16,
+                )
+                if sent > 0i64 {
+                    let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.assemblicators[pu].outputs, s, sent, false)
+                }
+                if matched {
+                    return
+                }
+            }
+            s += 1u64
+        }
+    }
+}
 /// Bridges `world_pool.SidePortTable.auto_eject_pairs` between placed machines, Energy Cubes,
 /// standalone energy sinks/sources, Quantum Entangloporters, formed multiblock valves/ports, and
 /// `TransmitterGrid` / `TransitRing` with zero heap allocations once `st.eject_pairs` and active
@@ -1729,7 +1928,7 @@ pub fn mek_step_port_transfers(mut st: MekModState) {
                 if sdu < st.world_payload.len() && ddu < st.world_payload.len() {
                     let src_rs: u8 = world_pool.SidePortTable.get_redstone_mode(st.ports, src_d, face)
                     let dst_rs: u8 = world_pool.SidePortTable.get_redstone_mode(st.ports, dst_d, opp)
-                    if world_pool.redstone_allows(src_rs, false) && world_pool.redstone_allows(dst_rs, false) {
+                    if world_pool.redstone_allows(src_rs, mpbr_dense_powered(st, src_d)) && world_pool.redstone_allows(dst_rs, mpbr_dense_powered(st, dst_d)) {
                         let .Some(src_bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[sdu]) else {
                             i += 1u64
                             continue
@@ -1817,14 +2016,30 @@ pub fn mek_step_port_transfers(mut st: MekModState) {
                                     {
                                         mpbr_step_entangle_item_into_transporter(mut st, src_h, src_p, dst_p, opp)
                                     }
-                                } else if src_bk == .Transmitter && dst_bk == .Machine {
+                                } else if mpbr_is_item_container(src_bk) && dst_bk == .Transmitter {
+                                    if mpbr_tx_kind(st.transmitters, dst_p) == .Some(.LogisticalTransporter) {
+                                        let tx_fm: u8 = TransmitterGrid.face_mode(st.transmitters, dst_p, opp)
+                                        let allow_pull: bool = if src_bk == .FormulaicAssemblicator {
+                                            tx_fm != TX_FACE_PUSH && tx_fm != TX_FACE_NONE
+                                        } else {
+                                            tx_fm == TX_FACE_PULL
+                                        }
+                                        if allow_pull {
+                                            mpbr_step_container_item_into_transporter(mut st, src_h, src_bk, src_p, dst_p, opp)
+                                        }
+                                    }
+                                } else if src_bk == .Transmitter && (dst_bk == .Machine || mpbr_is_item_container(dst_bk)) {
                                     if mpbr_tx_kind(st.transmitters, src_p) == .Some(.LogisticalTransporter)
                                         && TransmitterGrid.face_mode(st.transmitters, src_p, face) == TX_FACE_PULL
                                     {
                                         let rev_handled: bool = world_pool.PortMode.can_output(world_pool.SidePortTable.get_mode(st.ports, dst_d, opp))
                                             && world_pool.PortMode.can_input(src_pm)
                                         if !rev_handled {
-                                            mpbr_step_item_into_transporter(mut st, dst_h, dst_p.to_u64(), src_p, face)
+                                            if dst_bk == .Machine {
+                                                mpbr_step_item_into_transporter(mut st, dst_h, dst_p.to_u64(), src_p, face)
+                                            } else {
+                                                mpbr_step_container_item_into_transporter(mut st, dst_h, dst_bk, dst_p, src_p, face)
+                                            }
                                         }
                                     }
                                 }

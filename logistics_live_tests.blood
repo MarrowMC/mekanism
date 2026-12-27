@@ -1,0 +1,368 @@
+namespace mekanism
+
+// Live SimHost integration tests for Logistical Sorter filters/fuzzy/redstone/PortBus,
+// Logistical Transporter routing/delivery targets/diversion/redstone, and
+// Formulaic Assemblicator Fill button and PortBus I/O (#46).
+
+priv fn llt_inv_count(inv: resource.Inventory, key: resource.ResourceKey) -> i64 {
+    let total: i64 = 0i64
+    let n: u64 = resource.Inventory.slot_count(inv)
+    let i: u64 = 0u64
+    while i < n {
+        let sk: resource.ResourceStack = resource.Inventory.get(inv, i)
+        if !resource.stack_is_empty(sk) && sk.key.bits == key.bits {
+            total += sk.amount
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn llt_step_ticks(count: u32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let i: u32 = 0u32
+    while i < count {
+        let _: u64 = on_server_tick()
+        i += 1u32
+    }
+}
+
+test "sorter_live_tag_mod_fuzzy_and_redstone" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+
+    let h_cobble: u64 = prim.id_hash_full("minecraft:cobblestone")
+    let h_iron: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let h_osmium: u64 = prim.id_hash_full("mekanism:ingot_osmium")
+    let h_pick: u64 = prim.id_hash_full("minecraft:iron_pickaxe")
+    let h_tag_ingots: u64 = prim.id_hash_full("c:ingots")
+    let h_mod_mek: u64 = prim.id_hash_full("mekanism")
+
+    let rk_cobble: resource.ResourceKey = mhk_port_to_res_key(h_cobble, 0u32)
+    let rk_iron: resource.ResourceKey = mhk_port_to_res_key(h_iron, 0u32)
+    let rk_osmium: resource.ResourceKey = mhk_port_to_res_key(h_osmium, 0u32)
+    let rk_pick_clean: resource.ResourceKey = mhk_port_to_res_key(h_pick, 0u32)
+    let rk_pick_dmg: resource.ResourceKey = mhk_port_to_res_key(h_pick, 7u32)
+
+    marrow.sim_add_tag(sim, h_tag_ingots, resource.key_from_bits(h_iron))
+    let reg_ids: [str; 4] = [
+        "minecraft:cobblestone",
+        "minecraft:iron_ingot",
+        "mekanism:ingot_osmium",
+        "minecraft:iron_pickaxe",
+    ]
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), reg_ids)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mek_on_block_place(mut live.state, "personal_chest", 0i32, 0i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "logistical_sorter", 0i32, 1i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "personal_barrel", 0i32, 2i32, 64i32, 0i32)
+
+            // Bind canonical hashes for items placed directly in the test chest.
+            let _: bool = mmh_state_try_bind_item(mut live.state, h_cobble, 0u32)
+            let _: bool = mmh_state_try_bind_item(mut live.state, h_iron, 0u32)
+            let _: bool = mmh_state_try_bind_item(mut live.state, h_osmium, 0u32)
+            let _: bool = mmh_state_try_bind_item(mut live.state, h_pick, 7u32)
+
+            // Slot 0 is unmatched cobblestone so the sorter must scan past it.
+            assert resource.Inventory.insert_at(mut live.state.personal_storages[0u64].inv, 0u64, rk_cobble, 8i64, false) == 8i64
+            assert resource.Inventory.insert_at(mut live.state.personal_storages[0u64].inv, 1u64, rk_iron, 4i64, false) == 4i64
+            assert resource.Inventory.insert_at(mut live.state.personal_storages[0u64].inv, 2u64, rk_osmium, 3i64, false) == 3i64
+            assert resource.Inventory.insert_at(mut live.state.personal_storages[0u64].inv, 3u64, rk_pick_dmg, 1i64, false) == 1i64
+
+            // Restrict sorter WEST=Input, EAST=Output and require HIGH redstone.
+            assert set_block_port_mode(mut live.state, 0i32, 1i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .Input)
+            assert set_block_port_mode(mut live.state, 0i32, 1i32, 64i32, 0i32, world_pool.FACE_EAST, MEK_PORT_MASK_ITEM, .Output)
+            live.state.sorters[0u64].redstone_mode = world_pool.REDSTONE_HIGH
+            assert LogisticalSorterState.add_filter(mut live.state.sorters[0u64], .Tag, h_tag_ingots, "c:ingots", TRANSIT_COLOR_NONE).is_some()
+            assert LogisticalSorterState.add_filter(mut live.state.sorters[0u64], .ModId, h_mod_mek, "mekanism", TRANSIT_COLOR_NONE).is_some()
+            assert LogisticalSorterState.add_filter(mut live.state.sorters[0u64], .ItemStack, rk_pick_clean.bits, "pick", TRANSIT_COLOR_NONE).is_some()
+            mhk_test_put_live(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // Unpowered: REDSTONE_HIGH blocks sorting.
+        llt_step_ticks(2u32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert llt_inv_count(live.state.personal_storages[1u64].inv, rk_iron) == 0i64
+            assert llt_inv_count(live.state.personal_storages[1u64].inv, rk_osmium) == 0i64
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Powered: moves iron (Tag) and osmium (ModId), skips cobblestone and damaged pickaxe (fuzzy=false).
+        marrow.WorldWrite.redstone_set(0i32, 1i32, 64i32, 0i32, 15u8)
+        llt_step_ticks(3u32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert llt_inv_count(live.state.personal_storages[1u64].inv, rk_iron) == 4i64
+            assert llt_inv_count(live.state.personal_storages[1u64].inv, rk_osmium) == 3i64
+            assert llt_inv_count(live.state.personal_storages[1u64].inv, rk_pick_dmg) == 0i64
+            assert llt_inv_count(live.state.personal_storages[0u64].inv, rk_cobble) == 8i64
+
+            // Enable fuzzy mode via .SorterAction (index == 2u8) and verify MTLV roundtrip.
+            live.state.selected_id = 0u32
+            let fz: MekGuiSdkAction = MekGuiSdkAction.none()
+            fz.kind = .SorterAction
+            fz.index = 2u8
+            fz.flag = true
+            assert mek_apply_gui_sdk_action(mut live, fz, 1u32)
+            assert live.state.sorters[0u64].fuzzy
+            assert live.gui_sdk.sorter_fuzzy
+            let raw: Vec<u8> = LogisticalSorterState.encode_mtlv(live.state.sorters[0u64])
+            let .Some(dec) = LogisticalSorterState.decode_mtlv(raw.view_of()) else { assert false; return }
+            assert dec.fuzzy
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Now damaged pickaxe matches via fuzzy mode; cobblestone remains untouched.
+        llt_step_ticks(2u32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert llt_inv_count(live.state.personal_storages[1u64].inv, rk_pick_dmg) == 1i64
+            assert llt_inv_count(live.state.personal_storages[0u64].inv, rk_pick_dmg) == 0i64
+            assert llt_inv_count(live.state.personal_storages[0u64].inv, rk_cobble) == 8i64
+            mhk_test_put_live(h_box, move live)
+        }
+    }
+}
+
+test "sorter_routes_through_transporter_and_portbus" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+
+    let h_iron: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let rk_iron: resource.ResourceKey = mhk_port_to_res_key(h_iron, 0u32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            // Bin(0) -> Sorter(1) -> Transporter(2) -> Transporter(3) -> Bin(4)
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 0i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "logistical_sorter", 0i32, 1i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "basic_logistical_transporter", 0i32, 2i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "basic_logistical_transporter", 0i32, 3i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 4i32, 64i32, 0i32)
+            let b0: MekBinState = live.state.bins[0u64]
+            assert mek_bin_insert(mut b0, rk_iron.bits, 10i64) == 10i64
+            live.state.bins[0u64] = b0
+            assert set_block_port_mode(mut live.state, 0i32, 1i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .Input)
+            assert set_block_port_mode(mut live.state, 0i32, 1i32, 64i32, 0i32, world_pool.FACE_EAST, MEK_PORT_MASK_ITEM, .Output)
+            live.state.sorters[0u64].auto_eject = true
+
+            // Second sorter at (1, 64, 4) receives an external PortBus push on WEST and forwards to Bin(2, 64, 4).
+            assert mek_on_block_place(mut live.state, "logistical_sorter", 0i32, 1i32, 64i32, 4i32)
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 2i32, 64i32, 4i32)
+            live.state.sorters[1u64].auto_eject = true
+            let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // External mod pushes 6 iron ingots into sorter(1, 64, 4)'s WEST PortBus endpoint.
+        marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
+        assert marrow.WorldWrite.port_insert(0i32, 1i32, 64i32, 4i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM, h_iron, 0u32, 6i64, false) == 6i64
+        marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+
+        llt_step_ticks(12u32)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.bins[0u64].count == 0i64
+            assert live.state.bins[1u64].count == 10i64
+            assert live.state.bins[2u64].count == 6i64
+            assert live.state.transmitters.pending_spilled.len() == 0u64
+            mhk_test_put_live(h_box, move live)
+        }
+    }
+}
+
+test "transporter_delivers_to_all_containers_and_obeys_diversion_and_redstone" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+
+    let h_iron: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let rk_iron: resource.ResourceKey = mhk_port_to_res_key(h_iron, 0u32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            // Row z=0: Bin -> Transporter(PULL W) -> Bin
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 0i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "basic_logistical_transporter", 0i32, 1i32, 64i32, 0i32)
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 2i32, 64i32, 0i32)
+
+            // Row z=2: Bin -> Transporter(PULL W) -> PersonalChest
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 0i32, 64i32, 2i32)
+            assert mek_on_block_place(mut live.state, "basic_logistical_transporter", 0i32, 1i32, 64i32, 2i32)
+            assert mek_on_block_place(mut live.state, "personal_chest", 0i32, 2i32, 64i32, 2i32)
+
+            // Row z=4: Bin -> Transporter(PULL W) -> PersonalBarrel
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 0i32, 64i32, 4i32)
+            assert mek_on_block_place(mut live.state, "basic_logistical_transporter", 0i32, 1i32, 64i32, 4i32)
+            assert mek_on_block_place(mut live.state, "personal_barrel", 0i32, 2i32, 64i32, 4i32)
+
+            // Row z=6: Bin -> Transporter(PULL W) -> FormulaicAssemblicator
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 0i32, 64i32, 6i32)
+            assert mek_on_block_place(mut live.state, "basic_logistical_transporter", 0i32, 1i32, 64i32, 6i32)
+            assert mek_on_block_place(mut live.state, "formulaic_assemblicator", 0i32, 2i32, 64i32, 6i32)
+
+            // Row z=8: Bin -> DiversionTransporter(PULL W, EAST=HIGH) -> Bin
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 0i32, 64i32, 8i32)
+            assert mek_on_block_place(mut live.state, "diversion_transporter", 0i32, 1i32, 64i32, 8i32)
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 2i32, 64i32, 8i32)
+
+            // Row z=10: Bin -> Transporter(PULL W, SidePortTable EAST=REDSTONE_HIGH) -> Bin
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 0i32, 64i32, 10i32)
+            assert mek_on_block_place(mut live.state, "basic_logistical_transporter", 0i32, 1i32, 64i32, 10i32)
+            assert mek_on_block_place(mut live.state, "basic_bin", 0i32, 2i32, 64i32, 10i32)
+
+            let zs: [i32; 6] = [0i32, 2i32, 4i32, 6i32, 8i32, 10i32]
+            let ri: u64 = 0u64
+            while ri < 6u64 {
+                let z: i32 = zs[ri]
+                let .Some(bi) = mek_find_bin_at(live.state, 0i32, 0i32, 64i32, z) else { assert false; return }
+                let b: MekBinState = live.state.bins[bi]
+                assert mek_bin_insert(mut b, rk_iron.bits, 5i64) == 5i64
+                live.state.bins[bi] = b
+                let .Some(tn) = TransmitterGrid.node_at(live.state.transmitters, 0i32, graph.pack_pos(1i32, 64i32, z)) else { assert false; return }
+                assert TransmitterGrid.set_face_mode(mut live.state.transmitters, tn, graph.DIR_WEST, TX_FACE_PULL)
+                ri += 1u64
+            }
+
+            let .Some(div_n) = TransmitterGrid.node_at(live.state.transmitters, 0i32, graph.pack_pos(1i32, 64i32, 8i32)) else { assert false; return }
+            assert TransmitterGrid.set_diversion_face_mode(mut live.state.transmitters, div_n, graph.DIR_EAST, TX_DIVERSION_HIGH)
+
+            let .Some((_, rs_h)) = find_block_at(live.state, 0i32, 1i32, 64i32, 10i32) else { assert false; return }
+            let .Some(rs_d) = world_pool.WorldPool.dense_of(live.state.world_pool, rs_h) else { assert false; return }
+            assert world_pool.SidePortTable.set_redstone_mode(mut live.state.ports, rs_d, world_pool.FACE_EAST, world_pool.REDSTONE_HIGH)
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Unpowered ticks: rows 0, 2, 4, 6 deliver; rows 8 (diversion) and 10 (SidePortTable RS) stay blocked.
+        llt_step_ticks(12u32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(b_dst0) = mek_find_bin_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+            let .Some(b_dst8) = mek_find_bin_at(live.state, 0i32, 2i32, 64i32, 8i32) else { assert false; return }
+            let .Some(b_dst10) = mek_find_bin_at(live.state, 0i32, 2i32, 64i32, 10i32) else { assert false; return }
+            assert live.state.bins[b_dst0].count == 5i64
+            assert llt_inv_count(live.state.personal_storages[0u64].inv, rk_iron) == 5i64
+            assert llt_inv_count(live.state.personal_storages[1u64].inv, rk_iron) == 5i64
+            assert llt_inv_count(live.state.assemblicators[0u64].inputs, rk_iron) == 5i64
+            assert live.state.bins[b_dst8].count == 0i64
+            assert live.state.bins[b_dst10].count == 0i64
+            assert live.state.transmitters.pending_spilled.len() == 0u64
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Power EAST neighbor of diversion transporter (2, 64, 8) and transporter (1, 64, 10).
+        marrow.WorldWrite.redstone_set(0i32, 2i32, 64i32, 8i32, 15u8)
+        marrow.WorldWrite.redstone_set(0i32, 1i32, 64i32, 10i32, 15u8)
+        llt_step_ticks(12u32)
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let .Some(b_dst8) = mek_find_bin_at(live.state, 0i32, 2i32, 64i32, 8i32) else { assert false; return }
+            let .Some(b_dst10) = mek_find_bin_at(live.state, 0i32, 2i32, 64i32, 10i32) else { assert false; return }
+            assert live.state.bins[b_dst8].count == 5i64
+            assert live.state.bins[b_dst10].count == 5i64
+            assert live.state.transmitters.pending_spilled.len() == 0u64
+            mhk_test_put_live(h_box, move live)
+        }
+    }
+}
+
+test "assemblicator_fill_button_and_portbus_io" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 1.5f64 })
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+
+    let h_plank: u64 = prim.id_hash_full("minecraft:oak_planks")
+    let h_dirt: u64 = prim.id_hash_full("minecraft:dirt")
+    let h_stick: u64 = prim.id_hash_full("minecraft:stick")
+    let rk_plank: resource.ResourceKey = mhk_port_to_res_key(h_plank, 0u32)
+    let rk_dirt: resource.ResourceKey = mhk_port_to_res_key(h_dirt, 0u32)
+    let rk_stick: resource.ResourceKey = mhk_port_to_res_key(h_stick, 0u32)
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+
+        mhvt_place_ev(sim, MEK_NS, "formulaic_assemblicator", 0i32, 4i32, 64i32, 0i32, 0u32)
+        mhvt_interact_ev(sim, 0i32, 4i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            let _: bool = mmh_state_try_bind_item(mut live.state, h_stick, 0u32)
+            live.state.assemblicators[0u64].has_formula = true
+            live.state.assemblicators[0u64].formula_grid[0u64] = rk_plank.bits
+            live.state.assemblicators[0u64].formula_grid[3u64] = rk_plank.bits
+            assert resource.Inventory.insert_at(mut live.state.assemblicators[0u64].inputs, 0u64, rk_dirt, 2i64, false) == 2i64
+            assert resource.Inventory.insert_at(mut live.state.assemblicators[0u64].inputs, 12u64, rk_plank, 5i64, false) == 5i64
+
+            let fill_a: MekGuiSdkAction = MekGuiSdkAction.none()
+            fill_a.kind = .AssemblicatorAction
+            fill_a.index = 1u8
+            assert mek_apply_gui_sdk_action(mut live, fill_a, 1u32)
+
+            // Formula-aligned slots 0 and 3 hold 1 plank each; dirt moved out; exact totals conserved.
+            assert resource.Inventory.get(live.state.assemblicators[0u64].inputs, 0u64).key.bits == rk_plank.bits
+            assert resource.Inventory.get(live.state.assemblicators[0u64].inputs, 0u64).amount == 1i64
+            assert resource.Inventory.get(live.state.assemblicators[0u64].inputs, 3u64).key.bits == rk_plank.bits
+            assert resource.Inventory.get(live.state.assemblicators[0u64].inputs, 3u64).amount == 1i64
+            assert llt_inv_count(live.state.assemblicators[0u64].inputs, rk_plank) == 5i64
+            assert llt_inv_count(live.state.assemblicators[0u64].inputs, rk_dirt) == 2i64
+
+            // Session 3x3 grid slots reflect the encoded formula.
+            assert storage.ContainerSession.get_slot(live.state.ui.active_session, MSE_ASM_SLOT_GRID_START).item_hash == rk_plank.bits
+            assert storage.ContainerSession.get_slot(live.state.ui.active_session, MSE_ASM_SLOT_GRID_START + 3u16).item_hash == rk_plank.bits
+
+            // Seed 4 sticks in outputs to verify PortBus push to an external neighbor sink.
+            assert resource.Inventory.insert(mut live.state.assemblicators[0u64].outputs, rk_stick, 4i64, false) == 4i64
+            let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+            mhk_test_put_live(h_box, move live)
+        }
+
+        // Register external sink at (5, 64, 0) WEST and push 3 planks into assemblicator WEST inbox.
+        marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
+        assert marrow.WorldWrite.port_register(0i32, 5i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_INSERT, 64i64)
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM, h_plank, 0u32, 3i64, false) == 3i64
+        marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+
+        let _: u64 = on_server_tick()
+
+        if mhk_test_claim_live(h_box) is .Some(value) {
+            let live: MekLiveState = move value
+            assert llt_inv_count(live.state.assemblicators[0u64].inputs, rk_plank) == 8i64
+            assert llt_inv_count(live.state.assemblicators[0u64].outputs, rk_stick) == 0i64
+            mhk_test_put_live(h_box, move live)
+        }
+        let sink_v: marrow.PortView = mpbt_expect_port(sim, 0i32, 5i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+        assert sink_v.amount == 4i64 && sink_v.resource_hash == h_stick
+    }
+}
