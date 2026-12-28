@@ -181,16 +181,16 @@ test "mek_issue45_aux_external_portbus_and_food_validation" {
     assert marrow.sim_port_register_full(sim, k_fl_sink, nb_slot, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 1_000_000i64, 0u32)
     // - Chemical sink next to PigmentExtractor.
     let k_pe_sink = marrow.port_endpoint_key(0i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
-    assert marrow.sim_port_register_full(sim, k_pe_sink, nb_slot, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_pe_sink, nb_slot, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64 * MHK_DROPLETS_PER_MB, 0u32)
     // - Two distinct chemical sources next to PigmentMixer.
     let k_pm_a = marrow.port_endpoint_key(0i32, 19i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL)
     let k_pm_b = marrow.port_endpoint_key(0i32, 21i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
-    assert marrow.sim_port_register_full(sim, k_pm_a, nb_slot, marrow.PORT_ACCESS_EXTRACT, pig_a, 0u32, 100i64, 10_000i64, 0u32)
-    assert marrow.sim_port_register_full(sim, k_pm_b, nb_slot, marrow.PORT_ACCESS_EXTRACT, pig_b, 0u32, 100i64, 10_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_pm_a, nb_slot, marrow.PORT_ACCESS_EXTRACT, pig_a, 0u32, 100i64 * MHK_DROPLETS_PER_MB, 10_000i64 * MHK_DROPLETS_PER_MB, 0u32)
+    assert marrow.sim_port_register_full(sim, k_pm_b, nb_slot, marrow.PORT_ACCESS_EXTRACT, pig_b, 0u32, 100i64 * MHK_DROPLETS_PER_MB, 10_000i64 * MHK_DROPLETS_PER_MB, 0u32)
     // - Antimatter source + item sink next to AntiprotonicNucleosynthesizer.
     let k_an_chem = marrow.port_endpoint_key(0i32, 39i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL)
     let k_an_item = marrow.port_endpoint_key(0i32, 41i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
-    assert marrow.sim_port_register_full(sim, k_an_chem, nb_slot, marrow.PORT_ACCESS_EXTRACT, anti_k, 0u32, 40i64, 10_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_an_chem, nb_slot, marrow.PORT_ACCESS_EXTRACT, anti_k, 0u32, 40i64 * MHK_DROPLETS_PER_MB, 10_000i64 * MHK_DROPLETS_PER_MB, 0u32)
     assert marrow.sim_port_register_full(sim, k_an_item, nb_slot, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 64i64, 0u32)
 
     live.state.aux_machines[0u64].energy = 10_000i64

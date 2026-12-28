@@ -1108,7 +1108,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_key, 0u32, 5_000i64, false) == 5_000i64
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, ore.bits, 5u32, 12i64, false) == 12i64
         assert marrow.WorldWrite.port_insert(0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, 100i64, false) == 100i64
-        assert marrow.WorldWrite.port_insert(0i32, 20i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL, steam.bits, 0u32, 250i64, false) == 250i64
+        assert marrow.WorldWrite.port_insert(0i32, 20i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL, steam.bits, 0u32, 250i64 * MHK_DROPLETS_PER_MB, false) == 250i64 * MHK_DROPLETS_PER_MB
     }
 
     // One on_server_tick drains all 4 insert-only buffers via owner-only port_sync_state with 0 stranded loss.
