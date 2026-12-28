@@ -456,7 +456,7 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
         0u64,
         0u32,
         0i64,
-        2_000i64,
+        2_000i64 * MPBT_DROPLETS_PER_MB,
         0u32,
     )
     assert MekLiveState.place_block(mut live, "mekanism:electrolytic_separator", 0i32, 10i32, 64i32, 40i32)
@@ -473,7 +473,7 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
         polonium.bits,
         0u32,
         0i64,
-        1_000i64,
+        1_000i64 * MPBT_DROPLETS_PER_MB,
         marrow.PORT_FLAG_FILTERED,
     )
     assert MekLiveState.place_block(mut live, "mekanism:basic_pressurized_tube", 0i32, 20i32, 64i32, 40i32)
@@ -486,8 +486,8 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
         marrow.PORT_ACCESS_EXTRACT,
         steam.bits,
         0u32,
-        900i64,
-        4_000i64,
+        900i64 * MPBT_DROPLETS_PER_MB,
+        4_000i64 * MPBT_DROPLETS_PER_MB,
         0u32,
     )
     assert marrow.sim_port_register_full(
@@ -498,7 +498,7 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
         0u64,
         0u32,
         0i64,
-        4_000i64,
+        4_000i64 * MPBT_DROPLETS_PER_MB,
         0u32,
     )
 
@@ -599,11 +599,11 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
 
     // Verify CHEMICAL tank (capped at neighbor 2_000, 500 remaining in tank).
     let ct_nb: marrow.PortView = mpbt_expect_port(sim, 0i32, 1i32, 64i32, 40i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
-    assert ct_nb.amount == 2_000i64 && live.state.standalone_tanks[1u64].amount_mb == 500i64
+    assert ct_nb.amount == 2_000i64 * MPBT_DROPLETS_PER_MB && live.state.standalone_tanks[1u64].amount_mb == 500i64
 
     // Verify ElectrolyticSeparator bypassed chem_out (steam) and ejected chem_out2 (polonium) into filtered sink.
     let sep_nb: marrow.PortView = mpbt_expect_port(sim, 0i32, 11i32, 64i32, 40i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
-    assert sep_nb.amount == 400i64 && sep_nb.resource_hash == polonium.bits
+    assert sep_nb.amount == 400i64 * MPBT_DROPLETS_PER_MB && sep_nb.resource_hash == polonium.bits
     assert live.state.machines.chem_out_mb[1u64] == 500i64
     assert live.state.machines.chem_out2_mb[1u64] == 0i64
 
@@ -615,7 +615,7 @@ test "mek_portbus_item_fluid_chemical_cross_mod_conservation" {
         .None => 0i64,
     }
     assert cp_dst > 0i64
-    assert (cp_src + cp_dst) * MPBT_DROPLETS_PER_MB + cp_buf == 900i64 * MPBT_DROPLETS_PER_MB
+    assert cp_src + cp_dst + cp_buf == 900i64 * MPBT_DROPLETS_PER_MB
 
     // Verify wrong-domain and locked neighbor remained untouched.
     assert mpbt_expect_port(sim, 0i32, -1i32, 64i32, 60i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM).amount == 5i64
@@ -1162,7 +1162,7 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
                 } else {
                     marrow.PORT_ACCESS_INSERT
                 }
-                assert cpv.access == want_cacc && cpv.capacity == MMH_AUX_MACHINE_TANK_CAP
+                assert cpv.access == want_cacc && cpv.capacity == mhk_mb_to_units_sat(MMH_AUX_MACHINE_TANK_CAP)
             } else {
                 assert mpbt_port_absent(sim, 0i32, x, 64i32, 0i32, f, marrow.PORT_DOMAIN_CHEMICAL)
             }
@@ -1927,7 +1927,7 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
     let qe_e_ch: marrow.PortView = mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL)
     assert qe_e_en.access == marrow.PORT_ACCESS_INSERT && qe_e_en.capacity == ENTANGLE_ENERGY_CAP_FE
     assert qe_e_fl.access == marrow.PORT_ACCESS_EXTRACT && qe_e_fl.capacity == ENTANGLE_FLUID_CAP_MB * MPBT_DROPLETS_PER_MB
-    assert qe_e_ch.access == marrow.PORT_ACCESS_BOTH && qe_e_ch.capacity == ENTANGLE_CHEM_CAP_MB
+    assert qe_e_ch.access == marrow.PORT_ACCESS_BOTH && qe_e_ch.capacity == ENTANGLE_CHEM_CAP_MB * MPBT_DROPLETS_PER_MB
     assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ITEM).capacity == ENTANGLE_ITEM_CAP
 
     // Push into q_in inboxes (energy > 1M to test rate limit, fluid with 17-droplet remainder)
@@ -1944,13 +1944,13 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, fluid_push_u, false) == fluid_push_u
     }
     assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 64i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, steel_raw, 13u32, 20i64, 64i64, 0u32)
-    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, steam.bits, 0u32, 1_500i64, 10_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, steam.bits, 0u32, 1_500i64 * MPBT_DROPLETS_PER_MB, 10_000i64 * MPBT_DROPLETS_PER_MB, 0u32)
 
     // Sinks on dim -1 east of q_out and q_priv.
     assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000_000i64, 0u32)
     assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 64i64, 0u32)
     assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64 * MPBT_DROPLETS_PER_MB, 0u32)
-    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000i64 * MPBT_DROPLETS_PER_MB, 0u32)
     assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(-1i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 10_000_000i64, 0u32)
 
     // Tick 1: q_out has auto_eject = false, so q_in absorbs (rate-limited) while q_out pushes nothing.
@@ -1965,7 +1965,7 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
     assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID).amount == 17i64
     assert live.state.entangle_net.channels[ci].item.amount == 20i64
     assert live.state.entangle_net.channels[ci].chem_mb == MHK_PORT_MAX_CHEM_MB
-    assert mpbt_expect_port(sim, 0i32, 0i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_CHEMICAL).amount == 500i64
+    assert mpbt_expect_port(sim, 0i32, 0i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_CHEMICAL).amount == 500i64 * MPBT_DROPLETS_PER_MB
     assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
     assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM).amount == 0i64
     assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount == 0i64
@@ -1974,7 +1974,7 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
     // Mismatched chemical pushed into q_in EAST stays in inbox untouched.
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
     provide { marrow.SimHost(sim) } {
-        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL, polonium.bits, 0u32, 77i64, false) == 77i64
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL, polonium.bits, 0u32, 77i64 * MPBT_DROPLETS_PER_MB, false) == 77i64 * MPBT_DROPLETS_PER_MB
     }
 
     // Enable auto_eject on q_out, gated by REDSTONE_HIGH (unpowered first, then powered).
@@ -1987,7 +1987,7 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
     provide { marrow.SimHost(sim) } {
         let _: u32 = MekLiveState.step_port_bus(mut live)
         assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
-        assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL).amount == 77i64
+        assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL).amount == 77i64 * MPBT_DROPLETS_PER_MB
 
         // Power q_out and drain remaining energy inbox uncapped + step 3 ticks to flush all 4 domains.
         assert mhk_drain_block_ports(mut live, world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32), true)
@@ -2004,7 +2004,7 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
     assert out_item.amount == 20i64 && out_item.resource_hash == steel_raw && out_item.meta_id == 13u32
     assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount == 600i64 * MPBT_DROPLETS_PER_MB
     assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID).amount == 17i64
-    assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 1_500i64
+    assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 1_500i64 * MPBT_DROPLETS_PER_MB
     assert mpbt_expect_port(sim, -1i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
     assert live.state.entangle_net.channels[ci].energy == 0i64
     assert live.state.entangle_net.channels[ci].fluid_mb == 0i64
@@ -2052,7 +2052,7 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
         assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, rx[ri], 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 600i64, 0u32)
         assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, rx[ri], 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 6i64, 0u32)
         assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, rx[ri], 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 300i64 * MPBT_DROPLETS_PER_MB, 0u32)
-        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, rx[ri], 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 300i64, 0u32)
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, rx[ri], 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 300i64 * MPBT_DROPLETS_PER_MB, 0u32)
         ri += 1u64
     }
     provide { marrow.SimHost(sim) } {
@@ -2066,7 +2066,7 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
     assert mpbt_expect_port(sim, 0i32, 51i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount
         + mpbt_expect_port(sim, 0i32, 61i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID).amount == 500i64 * MPBT_DROPLETS_PER_MB
     assert mpbt_expect_port(sim, 0i32, 51i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount
-        + mpbt_expect_port(sim, 0i32, 61i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 500i64
+        + mpbt_expect_port(sim, 0i32, 61i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 500i64 * MPBT_DROPLETS_PER_MB
     assert live.state.entangle_net.channels[rci].energy == 0i64
     assert resource.stack_is_empty(live.state.entangle_net.channels[rci].item)
 
@@ -2692,4 +2692,105 @@ test "mek_portbus_heat_domain_conductor_heaters_and_entangloporter" {
         let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
     }
     assert mpbt_port_absent(sim, 0i32, 30i32, 64i32, 0i32, mesh.FACE_WEST, hdom)
+}
+
+test "mek_portbus_62_chem_droplets_heat_caps_energy_hash_and_gui_reclaim" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+
+    let steam: resource.ResourceKey = chemical_key(CHEM_STEAM)
+    let en_hash: u64 = marrow.channel_hash("marrow:energy")
+
+    provide { marrow.SimHost(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h: u64 = mhk_load_handle()
+        if mhk_test_claim_live(h) is .Some(value) {
+            let live: MekLiveState = move value
+            // 1. ChemicalTank at (0, 64, 0): < 81 droplet remainder conservation + GUI-open reclaim.
+            assert MekLiveState.place_block(mut live, "mekanism:basic_chemical_tank", 0i32, 0i32, 64i32, 0i32)
+            // 2. PressurizedTube at (4, 64, 0): droplet-native, accepts exact < 81 droplets without rounding.
+            assert MekLiveState.place_block(mut live, "mekanism:basic_pressurized_tube", 0i32, 4i32, 64i32, 0i32)
+            // 3. Creative EnergyCube at (8, 64, 0): pushes canonical marrow:energy hash to empty sink.
+            assert MekLiveState.place_block(mut live, "mekanism:creative_energy_cube", 0i32, 8i32, 64i32, 0i32)
+            // 4. Formed 3x4x3 Boiler at x=20..22: PORT_DOMAIN_HEAT capacity is Joules above ambient, not J/K.
+            assert MekLiveState.place_block(mut live, "mekanism:superheating_element", 0i32, 21i32, 65i32, 1i32)
+            assert MekLiveState.place_block(mut live, "mekanism:pressure_disperser", 0i32, 21i32, 66i32, 1i32)
+            p0t_build_shell(mut live.state, 0i32, 20i32, 64i32, 0i32, 3i32, 4i32, 3i32, "boiler_casing", "boiler_valve", "boiler_valve", "", -1i32, -1i32, -1i32, false, false)
+            assert live.state.multiblocks.boilers.len() == 1u64
+            let _: bool = TransmitterGrid.rebuild_if_dirty(mut live.state.transmitters)
+            let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+
+            // Verify overflow-safe capacity scaling and exact Boiler Joule capacity.
+            assert mhk_mb_to_units_sat(resource.I64_MAX) == resource.I64_MAX
+            let ct_pv: marrow.PortView = mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
+            assert ct_pv.capacity == mhk_mb_to_units_sat(live.state.standalone_tanks[0u64].capacity_mb)
+            let pt_pv: marrow.PortView = mpbt_expect_port(sim, 0i32, 4i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
+            assert pt_pv.capacity == tx_capacity(.PressurizedTube, .Basic)
+
+            let b_cap_jk: i64 = mhk_max_i64(1i64, live.state.multiblocks.boilers[0u64].inner.heat_capacity)
+            let want_b_j: i64 = thermo.mul_div_i64(thermo.TEMP_MAX_MK - thermo.TEMP_AMBIENT_MK, b_cap_jk, 1_000i64)
+            let bh_pv: marrow.PortView = mpbt_expect_port(sim, 0i32, 21i32, 65i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_HEAT)
+            assert bh_pv.capacity == want_b_j
+
+            // Overflow-safe mhk_insert_block_chem with I64_MAX on a basic chemical tank.
+            let max_sim: i64 = mhk_insert_block_chem(mut live.state, .ChemicalTank, 0u32, world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32), steam, resource.I64_MAX, true, true)
+            assert max_sim == mhk_mb_to_units_sat(live.state.standalone_tanks[0u64].capacity_mb)
+
+            mhk_test_put_live(h, move live)
+        } else {
+            assert false
+        }
+
+        // External mod pushes 2 mB + 40 droplets (202 units) into ChemicalTank WEST inbox,
+        // 40 droplets into PressurizedTube WEST inbox, and registers an empty ENERGY sink east of cube.
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 9i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 100_000i64, 0u32)
+        marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL, steam.bits, 0u32, 2i64 * MPBT_DROPLETS_PER_MB + 40i64, false) == 2i64 * MPBT_DROPLETS_PER_MB + 40i64
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL, steam.bits, 0u32, 40i64, false) == 40i64
+        marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+
+        // Normal GUI open (NO server tick yet!) reclaims the 2 whole mB and leaves the 40-droplet remainder intact.
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.hook_id = 22u16
+        ev.player_id = 1u32
+        ev.dim = 0i32
+        ev.x = 0i32
+        ev.y = 64i32
+        ev.z = 0i32
+        ev.face = mesh.FACE_NORTH
+        marrow.sim_set_event_context(sim, ev)
+        on_block_interact()
+        assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 40i64
+        if mhk_test_claim_live(h) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.standalone_tanks[0u64].amount_mb == 2i64
+            mhk_test_put_live(h, move live)
+        }
+
+        // One server tick drains exact 40 droplets into PressurizedTube and pushes marrow:energy to empty sink.
+        let _: u64 = on_server_tick()
+        assert mpbt_expect_port(sim, 0i32, 4i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 0i64
+        if mhk_test_claim_live(h) is .Some(value) {
+            let live: MekLiveState = move value
+            assert mpbt_tx_stored(live.state, 0i32, 4i32, 64i32, 0i32) == 40i64
+            mhk_test_put_live(h, move live)
+        }
+        let en_sink: marrow.PortView = mpbt_expect_port(sim, 0i32, 9i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+        assert en_sink.amount > 0i64 && en_sink.resource_hash == en_hash
+
+        // Sub-mB neighbor sink (50 droplets) must NOT cause ChemicalTank to extract or lose a whole mB.
+        assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 50i64, 0u32)
+        let _: u64 = on_server_tick()
+        assert mpbt_expect_port(sim, 0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL).amount == 0i64
+        if mhk_test_claim_live(h) is .Some(value) {
+            let live: MekLiveState = move value
+            assert live.state.standalone_tanks[0u64].amount_mb == 2i64
+            mhk_test_put_live(h, move live)
+        }
+
+        on_shutdown()
+    }
 }
