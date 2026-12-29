@@ -597,7 +597,8 @@ priv fn mst_build_populated_state() -> (MekModState, u32, u32) {
     // Initial radiation chunks and entities.
     thermo.RadiationField.emit(mut st.radiation, 0i32, 0i32, 0i32, 50_000i64)
     thermo.RadiationField.emit(mut st.radiation, 0i32, 2i32, 0i32, 20_000i64)
-    let _exp0: i64 = thermo.RadiationField.expose_entity(mut st.radiation, 101u64, 0i32, 0i32, 0i32, 20u32)
+    // 72 ticks give whole nSv: the sub-nSv remainder is private to `thermo` and not in the save.
+    let _exp0: i64 = thermo.RadiationField.expose_entity(mut st.radiation, 101u64, 0i32, 0i32, 0i32, 72u32)
 
     (move st, t0, t2)
 }
@@ -865,7 +866,8 @@ priv fn mst_run_500(reload_in_place: bool) -> mst_RunReport {
             let delta: i64 = mst_next_range_u64(mut rng, 5_000u64).to_i64()
             let cx: i32 = mst_next_i32_range(mut rng, 0i32, 2i32)
             thermo.RadiationField.emit(mut st.radiation, 0i32, cx, 0i32, delta)
-            let _ed: i64 = thermo.RadiationField.expose_entity(mut st.radiation, 101u64, 0i32, cx, 0i32, 5u32)
+            // 72 ticks give whole nSv: the sub-nSv remainder is private to `thermo` and not in the save.
+            let _ed: i64 = thermo.RadiationField.expose_entity(mut st.radiation, 101u64, 0i32, cx, 0i32, 72u32)
         }
 
         // Advance one unified server tick (transit_arrivals is cleared after delivery).
