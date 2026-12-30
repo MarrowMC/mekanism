@@ -796,3 +796,25 @@ test "mek_f5_heat_gen_solid_fuel_lava_bucket_and_raw_xxh64_inputs" {
     let enr_out: resource.ResourceStack = resource.Inventory.get(pool.output_inv[enr], 0u64)
     assert enr_out.key.bits == recipe_mek_key("enriched_carbon") && enr_out.amount == 1i64
 }
+
+test "machine_base_energy_per_tick_matches_upstream_10_7_19_usage_config" {
+    // Upstream Mekanism v1.21.1-10.7.19.85 UsageConfig.java converted at 1 FE = 2.5 J.
+    assert machine_base_energy_per_tick(.EnergizedSmelter) == 20i64        // 50 J/t
+    assert machine_base_energy_per_tick(.EnrichmentChamber) == 20i64       // 50 J/t
+    assert machine_base_energy_per_tick(.Crusher) == 20i64                 // 50 J/t
+    assert machine_base_energy_per_tick(.MetallurgicInfuser) == 20i64      // 50 J/t
+    assert machine_base_energy_per_tick(.PurificationChamber) == 80i64     // 200 J/t
+    assert machine_base_energy_per_tick(.OsmiumCompressor) == 40i64        // 100 J/t
+    assert machine_base_energy_per_tick(.ChemicalInjectionChamber) == 160i64 // 400 J/t
+    assert machine_base_energy_per_tick(.Combiner) == 20i64                // 50 J/t
+    assert machine_base_energy_per_tick(.PrecisionSawmill) == 20i64        // 50 J/t
+    assert machine_base_energy_per_tick(.RotaryCondensentrator) == 20i64   // 50 J/t
+    assert machine_base_energy_per_tick(.ChemicalOxidizer) == 80i64        // 200 J/t
+    assert machine_base_energy_per_tick(.ChemicalInfuser) == 80i64         // 200 J/t
+    assert machine_base_energy_per_tick(.ChemicalDissolution) == 160i64    // 400 J/t
+    assert machine_base_energy_per_tick(.ChemicalWasher) == 80i64          // 200 J/t
+    assert machine_base_energy_per_tick(.ChemicalCrystallizer) == 160i64   // 400 J/t
+    assert machine_base_energy_per_tick(.PressurizedReaction) == 2i64      // 5 J/t
+    assert machine_base_energy_per_tick(.IsotopicCentrifuge) == 80i64      // 200 J/t
+    assert machine_base_energy_per_tick(.SolarNeutronActivator) == 0i64
+}
