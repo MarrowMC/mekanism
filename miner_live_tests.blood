@@ -239,8 +239,20 @@ test "miner_live_silk_touch_and_item_mod_mat_filters_add_remove" {
             mhk_test_put_live(h_box, move live)
         }
 
+        // With 8 speed + 8 energy + Silk Touch, cost is 48,000 FE/t * 8 t = 384,000 FE,
+        // exceeding the 200,000 FE internal buffer, so top up each tick like a live cable.
+        let silk_fed: i64 = 0i64
         let t: u32 = 0u32
         while t < 10u32 {
+            if mhk_test_claim_live(h_box) is .Some(value) {
+                let live: MekLiveState = move value
+                let need: i64 = 200_000i64 - live.state.miners[0u64].energy
+                if need > 0i64 {
+                    live.state.miners[0u64].energy += need
+                    silk_fed += need
+                }
+                mhk_test_put_live(h_box, move live)
+            }
             let _: u64 = on_server_tick()
             t += 1u32
         }
@@ -249,7 +261,8 @@ test "miner_live_silk_touch_and_item_mod_mat_filters_add_remove" {
 
         if mhk_test_claim_live(h_box) is .Some(value) {
             let live: MekLiveState = move value
-            assert live.state.miners[0u64].energy == 200_000i64 - silk_cost
+            assert (200_000i64 + silk_fed) - live.state.miners[0u64].energy == silk_cost
+            live.state.miners[0u64].energy = 200_000i64
             assert resource.Inventory.count_of(live.state.miner_out_invs[0u64], mlt_item_key("minecraft:iron_ore"), false) == 1i64
             assert resource.Inventory.count_of(live.state.miner_out_invs[0u64], mlt_item_key("minecraft:raw_iron"), false) == 0i64
 
@@ -440,12 +453,16 @@ test "miner_live_full_buffer_unloaded_chunk_reset_and_budget" {
             assert live.state.miners[0u64].mined_count == 0u64
             let delay: u32 = miner_ticks_per_block(live.state.miners[0u64].upgrades)
             assert live.state.miners[0u64].tick_acc < delay
-            // Free slot 0 -> next tick mines (12, 64, 4).
+            // Free slot 0 -> completes one full mining cycle (8 ticks at 8 speed) to mine (12, 64, 4).
             resource.Inventory.set(mut live.state.miner_out_invs[0u64], 0u64, resource.stack_empty())
             mhk_test_put_live(h_box, move live)
         }
 
-        let _: u64 = on_server_tick()
+        t = 0u32
+        while t < 8u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
         assert marrow.WorldRead.get_block(0i32, 12i32, 64i32, 4i32) == 0u32
 
         // Load chunk (1, 0), Reset, and restart -> finds and mines (18, 64, 4).

@@ -9006,6 +9006,22 @@ priv fn mhk_miner_find_key_slot(inv: resource.Inventory, key: resource.ResourceK
     .None
 }
 
+priv fn mhk_miner_inv_has_any_room(inv: resource.Inventory, consume_repl: bool) -> bool {
+    if consume_repl {
+        return true
+    }
+    let n: u64 = resource.Inventory.slot_count(inv)
+    let i: u64 = 0u64
+    while i < n {
+        let sk: resource.ResourceStack = resource.Inventory.get(inv, i)
+        if resource.stack_is_empty(sk) || sk.amount < resource.Inventory.get_slot_limit(inv, i) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn mhk_miner_can_record_raw_hash(canon: Map<u32, u64>, raw_hash: u64, meta_id: u32) -> bool {
     if !mmh_is_raw_canonical_hash(raw_hash, meta_id) {
         return true
@@ -9288,7 +9304,7 @@ priv fn mhk_miner_extract_tick(
     if st.miners[di].found_queue.is_empty() {
         return false
     }
-    let cost: i64 = miner_energy_per_block(st.miners[di].config, st.miners[di].upgrades)
+    let cost: i64 = miner_energy_per_tick(st.miners[di].config, st.miners[di].upgrades)
     if st.miners[di].energy < cost {
         return false
     }
@@ -9358,8 +9374,12 @@ priv fn mhk_miner_extract_tick(
 
     let delay: u32 = miner_ticks_per_block(st.miners[di].upgrades)
     if st.miners[di].tick_acc + 1u32 < delay {
+        if !mhk_miner_inv_has_any_room(st.miner_out_invs[di], consume_repl) {
+            return changed
+        }
+        st.miners[di].energy -= cost
         st.miners[di].tick_acc += 1u32
-        return changed
+        return true
     }
 
     // Roll drops using a synthetic netherite pickaxe (with Silk Touch I when configured).

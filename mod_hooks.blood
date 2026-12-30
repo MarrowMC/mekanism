@@ -2119,7 +2119,7 @@ priv fn mmh_build_miner_view(st: MekModState, idx: u64) -> MekMinerView {
         auto_eject: st.miners[idx].config.auto_eject,
         energy: st.miners[idx].energy,
         energy_cap: st.miners[idx].energy_cap,
-        energy_per_tick: miner_energy_per_block(st.miners[idx].config, st.miners[idx].upgrades),
+        energy_per_tick: miner_energy_per_tick(st.miners[idx].config, st.miners[idx].upgrades),
         redstone_mode: st.ui.miner_redstone_mode,
         filter_scroll_y: st.ui.miner_filter_scroll_y,
         selected_filter: st.ui.miner_selected_filter,

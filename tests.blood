@@ -366,11 +366,13 @@ test "digital_miner_palette_skip_budget_and_zero_idle_drain" {
     assert ro.executed && !ro.skipped_by_palette && ro.queued == 2u32
     assert st.found_queue.len() == 2u64
 
-    // Fast upgrades (8 speed, 8 energy -> 8 ticks, 4,000 FE/block).
+    // Fast upgrades (8 speed, 8 energy -> 8 ticks, 4,000 FE/t, 32,000 FE/block).
     st.upgrades.speed = 8u8
     st.upgrades.energy = 8u8
+    let normal_rate: i64 = miner_energy_per_tick(st.config, st.upgrades)
     let normal_cost: i64 = miner_energy_per_block(st.config, st.upgrades)
-    assert normal_cost == 4_000i64
+    assert normal_rate == 4_000i64
+    assert normal_cost == 32_000i64
 
     // Base capacity = 20,000 FE and Silk Touch multiplier = 12x (upstream 10.7.19).
     assert MINER_BASE_CAP_FE == MINER_UPSTREAM_BASE_CAP_FE
@@ -378,6 +380,7 @@ test "digital_miner_palette_skip_budget_and_zero_idle_drain" {
     assert st.energy_cap == 20_000i64
     let silk_cfg: MinerConfig = MinerConfig.default()
     silk_cfg.silk_touch = true
+    assert miner_energy_per_tick(silk_cfg, st.upgrades) == normal_rate * 12i64
     assert miner_energy_per_block(silk_cfg, st.upgrades) == normal_cost * 12i64
     assert miner_energy_per_block(silk_cfg, st.upgrades) == miner_energy_per_block_upstream(silk_cfg, st.upgrades)
 
@@ -393,17 +396,19 @@ test "digital_miner_palette_skip_budget_and_zero_idle_drain" {
     assert st.energy == 10_000i64
     assert st.mined_count == 0u64
 
-    // With replacement present, mines 1 block after 8 ticks.
+    // With replacement present, deducts 4,000 FE on every active tick and mines 1 block on tick 8.
+    st.energy = 40_000i64
     let mined: Option<u64> = .None
     t = 0u32
     while t < 8u32 {
         mined = step_mine(mut st, true, mut out_inv, ore_key)
         t += 1u32
+        assert st.energy == 40_000i64 - normal_rate * t.to_i64()
     }
     let .Some(pos_word) = mined else { assert false; return }
     let (mx, my, mz): (i32, i32, i32) = unpack_block_pos(pos_word)
     assert mx == -31i32 && my == 18i32 && mz == -13i32
-    assert st.energy == 6_000i64
+    assert st.energy == 8_000i64
     assert st.mined_count == 1u64
 
     // Output inventory is now full (limit 1): zero idle energy drain across 20 ticks!
@@ -412,7 +417,7 @@ test "digital_miner_palette_skip_budget_and_zero_idle_drain" {
         assert step_mine(mut st, true, mut out_inv, ore_key) is .None
         t += 1u32
     }
-    assert st.energy == 6_000i64
+    assert st.energy == 8_000i64
     assert st.mined_count == 1u64
 
     // Coordinate sign round-trip and raw ASCII parser (#8608).
@@ -635,4 +640,37 @@ test "zero_alloc_hot_path_budget" {
     assert drawn > 0i64
     assert rad == 50_000u32
     assert resource.Inventory.total_amount(inv) == 112i64
+}
+
+test "issue_69_digital_miner_charges_400_fe_per_tick_at_base_speed" {
+    let cfg: MinerConfig = MinerConfig.default()
+    let st: MinerState = MinerState.new(move cfg)
+    assert miner_energy_per_tick(st.config, st.upgrades) == 400i64
+    assert miner_ticks_per_block(st.upgrades) == 80u32
+    assert miner_energy_per_block(st.config, st.upgrades) == 32_000i64
+
+    st.running = true
+    st.energy = MINER_BASE_CAP_FE // 20,000 FE (< 32,000 FE full cycle)
+    st.found_queue.push(pack_block_pos(5i32, 64i32, -3i32))
+    let out_inv: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+    let ore_key: u64 = item_key(777u32).bits
+
+    // Runs 50 active ticks (50 * 400 = 20,000 FE), then stalls cleanly with 0 FE and 0 mined.
+    let t: u32 = 0u32
+    while t < 60u32 {
+        assert step_mine(mut st, true, mut out_inv, ore_key) is .None
+        t += 1u32
+    }
+    assert st.energy == 0i64 && st.tick_acc == 50u32 && st.mined_count == 0u64
+
+    // Refill 20,000 FE: remaining 30 ticks consume 12,000 FE and complete the block (32,000 FE total).
+    st.energy = MINER_BASE_CAP_FE
+    t = 0u32
+    while t < 29u32 {
+        assert step_mine(mut st, true, mut out_inv, ore_key) is .None
+        t += 1u32
+    }
+    assert st.energy == 8_400i64 && st.tick_acc == 79u32
+    assert step_mine(mut st, true, mut out_inv, ore_key) is .Some(_)
+    assert st.energy == 8_000i64 && st.tick_acc == 0u32 && st.mined_count == 1u64
 }
