@@ -17,8 +17,11 @@ namespace mekanism
 /// 64-bit `save.BlobFrame` schema fingerprint for unified Mekanism saves (`"MKSV1\0\0\0"`).
 pub const MEK_SAVE_SCHEMA_HASH: u64 = 0x4D4B_5356_3100_0000u64
 
+/// Legacy `MKSV1` schema version (without per-entity sub-nSv radiation dose remainders).
+priv const MSN_SAVE_SCHEMA_VERSION_V1: u32 = 1u32
+
 /// Schema version embedded in both the outer `save.BlobFrame` and inner `MKSV1` headers.
-pub const MEK_SAVE_SCHEMA_VERSION: u32 = 1u32
+pub const MEK_SAVE_SCHEMA_VERSION: u32 = 2u32
 
 /// `MTLV` v1 inner schema version for `encode_mek_mtlv` / `decode_mek_mtlv`.
 pub const MEK_MTLV_SCHEMA_VERSION: u16 = 2u16
@@ -1614,6 +1617,8 @@ pub fn encode_mek_mod_save(st: MekModState) -> Vec<u8> {
         out.push_u64_le(st.radiation.entity_id[rei])
         let dose: i64 = st.radiation.entity_dose_nsv[rei]
         out.push_u64_le(if dose < 0i64 { 0u64 } else { dose.to_u64() })
+        let rem: i64 = thermo.RadiationField.entity_dose_rem_at(st.radiation, rei)
+        out.push_byte(if rem < 0i64 || rem >= thermo.RAD_DOSE_DENOM { 0u8 } else { rem.to_u8() })
         rei += 1u64
     }
 
@@ -1634,7 +1639,7 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
     if blob.schema_hash != MEK_SAVE_SCHEMA_HASH {
         return .Err("bad schema hash")
     }
-    if blob.schema_version != MEK_SAVE_SCHEMA_VERSION {
+    if blob.schema_version != MSN_SAVE_SCHEMA_VERSION_V1 && blob.schema_version != MEK_SAVE_SCHEMA_VERSION {
         return .Err("unsupported version")
     }
 
@@ -1662,7 +1667,7 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         return .Err("invalid rain pct")
     }
     let inner_ver: u32 = wire.get_u32_le(buf, 8u64)
-    if inner_ver != MEK_SAVE_SCHEMA_VERSION {
+    if inner_ver != blob.schema_version {
         return .Err("unsupported version")
     }
     let selected_id: u32 = wire.get_u32_le(buf, 12u64)
@@ -1956,15 +1961,24 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
             .Ok { value } => value,
             .Err { error } => return .Err(error),
         }
+        let rem: i64 = if inner_ver >= 2u32 {
+            match msn_read_u8(buf, mut pos) {
+                .Ok { value } => value.to_i64(),
+                .Err { error } => return .Err(error),
+            }
+        } else {
+            0i64
+        }
         if dose < 0i64 {
             return .Err("negative dose")
         }
         if seen_rad_ents.contains(eid) {
             return .Err("duplicate rad entity")
         }
+        if !thermo.RadiationField.restore_entity_dose(mut radiation, eid, dose, rem) {
+            return .Err("bad rad dose rem")
+        }
         let _: bool = seen_rad_ents.insert(eid)
-        radiation.entity_id.push(eid)
-        radiation.entity_dose_nsv.push(dose)
         rei += 1u32
     }
 
@@ -3399,6 +3413,10 @@ priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
         save.SaveWriter.put_u64(mut w, 1u16, st.radiation.entity_id[i])
         let dose: i64 = st.radiation.entity_dose_nsv[i]
         save.SaveWriter.put_u64(mut w, 2u16, if dose < 0i64 { 0u64 } else { dose.to_u64() })
+        let rem: i64 = thermo.RadiationField.entity_dose_rem_at(st.radiation, i)
+        if rem > 0i64 && rem < thermo.RAD_DOSE_DENOM {
+            save.SaveWriter.put_u64(mut w, 3u16, rem.to_u64())
+        }
         save.SaveWriter.end_nested(mut w)
         i += 1u64
     }
@@ -5692,6 +5710,7 @@ priv fn msn_decode_mek_mtlv(
                     let has_dose: bool = false
                     let eid: u64 = 0u64
                     let dv: u64 = 0u64
+                    let rem_v: u64 = 0u64
                     loop {
                         let .Some(rf) = save.SaveReader.next_field(mut er) else { break }
                         if rf.tag == 1u16 {
@@ -5702,16 +5721,21 @@ priv fn msn_decode_mek_mtlv(
                             let .Some(v) = save.SaveReader.read_u64(er, rf) else { return .Err("bad rad dose") }
                             dv = v
                             has_dose = true
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_u64(er, rf) else { return .Err("bad rad dose rem") }
+                            rem_v = v
                         } else {
                             save.SaveReader.skip_field(mut er, rf)
                         }
                     }
                     if !has_eid || !has_dose { return .Err("bad rad entity") }
                     if dv > MSN_I64_MAX_U64 { return .Err("negative dose") }
+                    if rem_v > MSN_I64_MAX_U64 { return .Err("bad rad dose rem") }
                     if seen_rad_ents.contains(eid) { return .Err("duplicate rad entity") }
+                    if !thermo.RadiationField.restore_entity_dose(mut tmp.radiation, eid, dv.to_i64(), rem_v.to_i64()) {
+                        return .Err("bad rad dose rem")
+                    }
                     let _: bool = seen_rad_ents.insert(eid)
-                    tmp.radiation.entity_id.push(eid)
-                    tmp.radiation.entity_dose_nsv.push(dv.to_i64())
                 } else {
                     save.SaveReader.skip_field(mut rr, ef)
                 }
