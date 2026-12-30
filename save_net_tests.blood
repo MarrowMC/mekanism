@@ -72,7 +72,7 @@ test "mek_save_net_empty_and_demo_roundtrip" {
         assert false
         return
     }
-    assert es.schema_version == 1u32
+    assert es.schema_version == MEK_SAVE_SCHEMA_VERSION
     assert es.tick == 0u64
     assert es.active_screen == .None
     assert es.machine_count == 0u32
@@ -202,8 +202,12 @@ test "mek_save_net_rejects_tamper_truncation_and_bad_versions" {
     let wrong_hash: Vec<u8> = save.encode_blob(MEK_POOL_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, inner, false)
     assert decode_mek_mod_save(wrong_hash.view_of()) is .Err(_)
 
-    let wrong_ver: Vec<u8> = save.encode_blob(MEK_SAVE_SCHEMA_HASH, 2u32, inner, false)
+    let wrong_ver: Vec<u8> = save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION + 1u32, inner, false)
     assert decode_mek_mod_save(wrong_ver.view_of()) is .Err(_)
+    let zero_ver: Vec<u8> = save.encode_blob(MEK_SAVE_SCHEMA_HASH, 0u32, inner, false)
+    assert decode_mek_mod_save(zero_ver.view_of()) is .Err(_)
+    let mismatch_ver: Vec<u8> = save.encode_blob(MEK_SAVE_SCHEMA_HASH, 1u32, inner, false)
+    assert decode_mek_mod_save(mismatch_ver.view_of()) is .Err(_)
 
     let bad_magic_in: Vec<u8> = msn_test_copy_vec(inner)
     bad_magic_in[4u64] = 0x32u8
@@ -1754,5 +1758,100 @@ test "mek_mtlv_nested_limits_miner_surplus_encode_and_orphan_solar" {
             assert o_dst.tick == 55u64 && o_dst.advanced_solars.len() == 0u64
         }
         o_case += 1u32
+    }
+}
+
+test "mek_save_net_radiation_dose_rem_roundtrip_legacy_and_rejections" {
+    // 1. MKSV1 v2 and MTLV round-trip preserve exact sub-nSv remainders (including 0-nSv entities).
+    let src: MekModState = MekModState.new()
+    thermo.RadiationField.emit(mut src.radiation, 0i32, 0i32, 0i32, 36i64)
+    assert thermo.RadiationField.restore_entity_dose(mut src.radiation, 101u64, 500i64, 36i64)
+    assert thermo.RadiationField.restore_entity_dose(mut src.radiation, 102u64, 0i64, 71i64)
+
+    let raw_v2: Vec<u8> = encode_mek_mod_save(src)
+    let dst_v2: MekModState = MekModState.new()
+    let .Ok(sum_v2) = load_mek_mod_save(raw_v2.view_of(), mut dst_v2) else { assert false; return }
+    assert sum_v2.schema_version == MEK_SAVE_SCHEMA_VERSION && sum_v2.rad_entity_count == 2u32
+    assert thermo.RadiationField.entity_dose(dst_v2.radiation, 101u64) == 500i64
+    assert thermo.RadiationField.entity_dose_rem(dst_v2.radiation, 101u64) == 36i64
+    assert thermo.RadiationField.entity_dose(dst_v2.radiation, 102u64) == 0i64
+    assert thermo.RadiationField.entity_dose_rem(dst_v2.radiation, 102u64) == 71i64
+    // One more tick at 36 uSv/hr carries 36/72 + 36/72 -> +1 nSv.
+    assert thermo.RadiationField.expose_entity(mut dst_v2.radiation, 101u64, 0i32, 0i32, 0i32, 1u32) == 501i64
+    assert thermo.RadiationField.entity_dose_rem(dst_v2.radiation, 101u64) == 0i64
+
+    let raw_tlv: Vec<u8> = encode_mek_mtlv(src)
+    let dst_tlv: MekModState = MekModState.new()
+    let .Ok(sum_tlv) = decode_mek_mtlv(raw_tlv.view_of(), mut dst_tlv) else { assert false; return }
+    assert sum_tlv.rad_entity_count == 2u32
+    assert thermo.RadiationField.entity_dose(dst_tlv.radiation, 101u64) == 500i64
+    assert thermo.RadiationField.entity_dose_rem(dst_tlv.radiation, 101u64) == 36i64
+    assert thermo.RadiationField.entity_dose(dst_tlv.radiation, 102u64) == 0i64
+    assert thermo.RadiationField.entity_dose_rem(dst_tlv.radiation, 102u64) == 71i64
+
+    // 2. MKSV1 v2 rejects out-of-range remainder (>= 72), and legacy MKSV1 v1 loads with rem = 0.
+    let one: MekModState = MekModState.new()
+    thermo.RadiationField.emit(mut one.radiation, 0i32, 0i32, 0i32, 36i64)
+    assert thermo.RadiationField.restore_entity_dose(mut one.radiation, 77u64, 10i64, 36i64)
+    let one_raw: Vec<u8> = encode_mek_mod_save(one)
+    let .Ok(one_dec) = (try save.decode_blob(one_raw.view_of(), MEK_SAVE_MAX_RAW_BYTES)) else { assert false; return }
+    let inner: [u8] = one_dec.payload.view_of()
+    // Trailing 8 bytes are the two empty UI label list counts (u32 each).
+    let rem_pos: u64 = inner.len() - 9u64
+    assert inner[rem_pos] == 36u8
+
+    let bad_v2_in: Vec<u8> = msn_test_copy_vec(inner)
+    bad_v2_in[rem_pos] = 72u8
+    let bad_v2: Vec<u8> = save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, bad_v2_in.view_of(), false)
+    assert decode_mek_mod_save(bad_v2.view_of()) is .Err(_)
+
+    // Strip the single v2 remainder byte and downgrade outer + inner version to v1.
+    let v1_in: Vec<u8> = Vec.with_capacity<u8>(inner.len() - 1u64)
+    let bi: u64 = 0u64
+    while bi < inner.len() {
+        if bi != rem_pos { v1_in.push(inner[bi]) }
+        bi += 1u64
+    }
+    wire.put_u32_le(mut v1_in, 8u64, 1u32)
+    let v1_raw: Vec<u8> = save.encode_blob(MEK_SAVE_SCHEMA_HASH, 1u32, v1_in.view_of(), false)
+    let dst_v1: MekModState = MekModState.new()
+    let .Ok(sum_v1) = load_mek_mod_save(v1_raw.view_of(), mut dst_v1) else { assert false; return }
+    assert sum_v1.schema_version == 1u32
+    assert thermo.RadiationField.entity_dose(dst_v1.radiation, 77u64) == 10i64
+    assert thermo.RadiationField.entity_dose_rem(dst_v1.radiation, 77u64) == 0i64
+    assert thermo.RadiationField.expose_entity(mut dst_v1.radiation, 77u64, 0i32, 0i32, 0i32, 1u32) == 10i64
+    assert thermo.RadiationField.entity_dose_rem(dst_v1.radiation, 77u64) == 36i64
+
+    // 3. Legacy MTLV without tag 3 defaults rem to 0; out-of-range tag 3 fails closed atomically.
+    let wl: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut wl, 20u16)
+    save.SaveWriter.begin_nested(mut wl, 2u16)
+    save.SaveWriter.put_u64(mut wl, 1u16, 88u64)
+    save.SaveWriter.put_u64(mut wl, 2u16, 25i64.to_u64())
+    save.SaveWriter.end_nested(mut wl)
+    save.SaveWriter.end_nested(mut wl)
+    let wl_raw: Vec<u8> = save.SaveWriter.finish(move wl)
+    let dst_wl: MekModState = MekModState.new()
+    assert decode_mek_mtlv(wl_raw.view_of(), mut dst_wl) is .Ok(_)
+    assert thermo.RadiationField.entity_dose(dst_wl.radiation, 88u64) == 25i64
+    assert thermo.RadiationField.entity_dose_rem(dst_wl.radiation, 88u64) == 0i64
+
+    let bad_rems: [u64; 2] = [72u64, 0x8000_0000_0000_0000u64]
+    let ri: u64 = 0u64
+    while ri < 2u64 {
+        let wb: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+        save.SaveWriter.begin_nested(mut wb, 20u16)
+        save.SaveWriter.begin_nested(mut wb, 2u16)
+        save.SaveWriter.put_u64(mut wb, 1u16, 88u64)
+        save.SaveWriter.put_u64(mut wb, 2u16, 25u64)
+        save.SaveWriter.put_u64(mut wb, 3u16, bad_rems[ri])
+        save.SaveWriter.end_nested(mut wb)
+        save.SaveWriter.end_nested(mut wb)
+        let wb_raw: Vec<u8> = save.SaveWriter.finish(move wb)
+        let dst_wb: MekModState = MekModState.new()
+        dst_wb.tick = 999u64
+        assert decode_mek_mtlv(wb_raw.view_of(), mut dst_wb) is .Err(_)
+        assert dst_wb.tick == 999u64 && dst_wb.radiation.entity_id.is_empty()
+        ri += 1u64
     }
 }
