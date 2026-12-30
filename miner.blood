@@ -15,7 +15,8 @@ pub const MINER_MAX_SECTIONS_PER_TICK: u8 = 4u8
 /// Number of voxels in one `16x16x16` Minecraft chunk section (`4,096`).
 pub const SECTION_VOXEL_COUNT: u64 = 4096u64
 
-/// Base FE consumed per mined block before silk-touch and upgrade multipliers (`400 FE`).
+/// Base FE consumed per active mining tick before silk-touch and upgrade multipliers (`400 FE/t`,
+/// matching upstream Mekanism 10.7.19 `UsageConfig.digitalMiner = 1,000 J/t` at `1 FE = 2.5 J`).
 pub const MINER_BASE_ENERGY_FE: i64 = 400i64
 
 /// Default Digital Miner internal energy buffer capacity in FE (`20,000 FE`, aligned with upstream
@@ -184,17 +185,23 @@ pub fn unpack_block_pos(packed: u64) -> (i32, i32, i32) {
     (bp.x, bp.y, bp.z)
 }
 
-/// Computes the FE required to mine one block under `cfg` and `u`.
+/// Computes the FE consumed per active mining tick under `cfg` and `u`.
 ///
 /// Applies `MINER_SILK_TOUCH_MULT` (`12x`) when `cfg.silk_touch` is `true` and scales via
 /// `upgrade_energy_per_tick` (`10^((2 * speed - energy) / 8)`).
-pub fn miner_energy_per_block(cfg: MinerConfig, u: UpgradeCounts) -> i64 {
+pub fn miner_energy_per_tick(cfg: MinerConfig, u: UpgradeCounts) -> i64 {
     let base: i64 = if cfg.silk_touch {
         MINER_BASE_ENERGY_FE * MINER_SILK_TOUCH_MULT
     } else {
         MINER_BASE_ENERGY_FE
     }
     upgrade_energy_per_tick(base, u)
+}
+
+/// Computes the total FE consumed across a full `miner_ticks_per_block(u)` mining cycle for one
+/// block under `cfg` and `u` (`miner_energy_per_tick * miner_ticks_per_block`, saturating).
+pub fn miner_energy_per_block(cfg: MinerConfig, u: UpgradeCounts) -> i64 {
+    thermo.sat_mul_i64(miner_energy_per_tick(cfg, u), miner_ticks_per_block(u).to_i64())
 }
 
 /// Computes the ticks required between mined blocks under `u` (`>= 1`).
@@ -334,7 +341,7 @@ pub fn scan_section_palette(
 /// - `st.found_queue` is empty,
 /// - `st.config.replace_state != 0 && !has_replacement` (upstream `#7185`),
 /// - `out_inv` cannot accept `1` unit of `mined_key`, or
-/// - `st.energy` is below `miner_energy_per_block(st.config, st.upgrades)`.
+/// - `st.energy` is below `miner_energy_per_tick(st.config, st.upgrades)`.
 pub fn step_mine(
     mut st: MinerState,
     has_replacement: bool,
@@ -355,10 +362,11 @@ pub fn step_mine(
     if can_fit < 1i64 {
         return .None
     }
-    let cost: i64 = miner_energy_per_block(st.config, st.upgrades)
+    let cost: i64 = miner_energy_per_tick(st.config, st.upgrades)
     if st.energy < cost {
         return .None
     }
+    st.energy = st.energy - cost
     let delay: u32 = miner_ticks_per_block(st.upgrades)
     if st.tick_acc < std.u32.MAX {
         st.tick_acc = st.tick_acc + 1u32
@@ -368,7 +376,6 @@ pub fn step_mine(
     }
     let popped: u64 = try { st.found_queue.pop()? } catch { std.NotFound { .. } => 0u64 }
     let _ins: i64 = resource.Inventory.insert(mut out_inv, rk, 1i64, false)
-    st.energy = st.energy - cost
     st.mined_count = prim.sat_add_u64(st.mined_count, 1u64)
     st.tick_acc = 0u32
     .Some(popped)
@@ -1105,15 +1112,10 @@ pub const MINER_UPSTREAM_BASE_CAP_FE: i64 = 20_000i64
 /// Upstream Mekanism 10.7.19 Silk Touch energy multiplier (`12x`).
 pub const MINER_UPSTREAM_SILK_TOUCH_MULT: i64 = 12i64
 
-/// Computes the upstream Mekanism 10.7.19 FE required per mined block (`400 FE`, `12x` with Silk Touch),
-/// scaled via `upgrade_energy_per_tick`.
+/// Computes the upstream Mekanism 10.7.19 total FE required across a full mining cycle for one block
+/// (`400 FE/t * 80 t = 32,000 FE` at base, `12x` with Silk Touch, scaled by upgrades).
 pub fn miner_energy_per_block_upstream(cfg: MinerConfig, u: UpgradeCounts) -> i64 {
-    let base: i64 = if cfg.silk_touch {
-        MINER_BASE_ENERGY_FE * MINER_UPSTREAM_SILK_TOUCH_MULT
-    } else {
-        MINER_BASE_ENERGY_FE
-    }
-    upgrade_energy_per_tick(base, u)
+    miner_energy_per_block(cfg, u)
 }
 
 /// Applies `u` (clamped) to `st`, updating `energy_cap` and clamping stored `energy`.

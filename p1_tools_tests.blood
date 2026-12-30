@@ -609,7 +609,8 @@ test "p1_miner_filters_stone_gen_and_sorter_material" {
     cfg.min_y = 0i16
     cfg.max_y = 64i16
     cfg.silk_touch = true
-    assert miner_energy_per_block_upstream(cfg, UpgradeCounts.none()) == MINER_BASE_ENERGY_FE * MINER_UPSTREAM_SILK_TOUCH_MULT
+    assert miner_energy_per_tick(cfg, UpgradeCounts.none()) == MINER_BASE_ENERGY_FE * MINER_UPSTREAM_SILK_TOUCH_MULT
+    assert miner_energy_per_block_upstream(cfg, UpgradeCounts.none()) == MINER_BASE_ENERGY_FE * MINER_UPSTREAM_SILK_TOUCH_MULT * MINER_BASE_TICKS.to_i64()
 
     cfg.silk_touch = false
     cfg.replace_state = 1u32
