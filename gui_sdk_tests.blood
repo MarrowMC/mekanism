@@ -1249,3 +1249,92 @@ test "mek_gui_sdk_side_tabs_and_drawers_register_hud_exclusions" {
         }
     })
 }
+
+test "issue_76_mgs_text_box_no_duplicate_glyph_run_and_inset_rect" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mgst_set_viewport(sim, 320i32, 240i32)
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let outer: marrow.Rect = marrow.rect(10.0f32, 20.0f32, 126.0f32, 14.0f32)
+
+    // 1. Empty, unfocused, pointer outside: zero manual glyph_run calls, exact inset Input node,
+    //    recessed well + dark fill preserved, no mouse capture.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pointer_x = 0.0f32
+        s.pointer_y = 0.0f32
+        s.mouse_captured = false
+    })
+    let ir0: marrow.InputResult = provide { marrow.SimHost(sim) } {
+        mgs_text_box(th, "mgs.miner.filter_input", "", "c:ores / id", 64u32, outer)
+    }
+    assert !ir0.focused && !ir0.changed && ir0.value == ""
+    let unfoc_surfaces: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        assert s.glyphs.len() == 0u64
+        assert !s.mouse_captured
+        assert s.tree.len() == 1u64
+        let n: marrow.UiNode = s.tree[0u64]
+        assert n.id == "mgs.miner.filter_input"
+        assert n.role == marrow.UiRole.Input
+        assert n.bounds.x == 13.0f32 && n.bounds.y == 21.0f32
+        assert n.bounds.w == 120.0f32 && n.bounds.h == 12.0f32
+        assert s.surfaces.len() > 0u64
+        let cnt: u64 = s.surfaces.len()
+        s.tree.clear()
+        s.surfaces.clear()
+        s.glyphs.clear()
+        cnt
+    })
+
+    // 2. Empty, focused: still zero manual glyph_run calls (no placeholder drawn over caret),
+    //    and emits the extra 1 px focus frame on the outer rect.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.focused_id = "mgs.miner.filter_input"
+    })
+    let ir1: marrow.InputResult = provide { marrow.SimHost(sim) } {
+        mgs_text_box(th, "mgs.miner.filter_input", "", "c:ores / id", 64u32, outer)
+    }
+    assert ir1.focused && ir1.value == ""
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.glyphs.len() == 0u64
+        assert s.surfaces.len() == unfoc_surfaces + 1u64
+        s.tree.clear()
+        s.surfaces.clear()
+        s.glyphs.clear()
+    })
+
+    // 3. Non-empty, focused with injected edit + pointer in the 3 px left padding strip
+    //    (inside outer well, outside inset text_edit rect): captures mouse, zero manual glyphs.
+    mgst_set_input(sim, "mgs.miner.filter_input", "c:ores/osmium")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pointer_x = 11.0f32
+        s.pointer_y = 25.0f32
+        s.mouse_captured = false
+    })
+    let ir2: marrow.InputResult = provide { marrow.SimHost(sim) } {
+        mgs_text_box(th, "mgs.miner.filter_input", "c:ores", "c:ores / id", 64u32, outer)
+    }
+    assert ir2.focused && ir2.changed && ir2.value == "c:ores/osmium"
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.glyphs.len() == 0u64
+        assert s.mouse_captured
+        assert s.tree.len() == 1u64 && s.tree[0u64].label == "c:ores/osmium"
+        s.tree.clear()
+        s.surfaces.clear()
+        s.glyphs.clear()
+        s.focused_id = ""
+        s.pointer_x = 0.0f32
+        s.pointer_y = 0.0f32
+        s.mouse_captured = false
+    })
+
+    // 4. Non-empty, unfocused, and degenerate tiny rect: zero manual glyphs, non-negative inner size.
+    let ir3: marrow.InputResult = provide { marrow.SimHost(sim) } {
+        mgs_text_box(th, "mgs.tiny", "abc", "ph", 8u32, marrow.rect(5.0f32, 6.0f32, 4.0f32, 1.0f32))
+    }
+    assert !ir3.focused && ir3.value == "abc"
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.glyphs.len() == 0u64
+        assert s.tree.len() == 1u64
+        assert s.tree[0u64].bounds.w == 0.0f32 && s.tree[0u64].bounds.h == 0.0f32
+    })
+}
