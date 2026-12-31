@@ -2320,25 +2320,26 @@ priv fn mgs_text_box(
 ) -> marrow.InputResult needs { marrow.Ui } {
     let sr: marrow.Rect = kit_vanilla.snap_rect(r)
     mgs_recessed_well(th, sr)
-    mgs_fill(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, sr.h - 2.0f32), MGS_COL_DARK_WELL)
-    let ir: marrow.InputResult = marrow.Ui.text_edit(id, val, placeholder, max_bytes, sr, marrow.EDIT_FLAG_BORDERLESS)
+    mgs_fill(
+        marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, mgs_max_f32(sr.w - 2.0f32, 0.0f32), mgs_max_f32(sr.h - 2.0f32, 0.0f32)),
+        MGS_COL_DARK_WELL,
+    )
+    // `Ui.text_edit` with `EDIT_FLAG_BORDERLESS` draws the value, unfocused placeholder,
+    // selection highlight, horizontal scroll, clip, and blinking caret itself with zero
+    // horizontal padding; inset inside the 1 px recessed well for 3 px side padding.
+    let inner: marrow.Rect = marrow.rect(
+        sr.x + 3.0f32,
+        sr.y + 1.0f32,
+        mgs_max_f32(sr.w - 6.0f32, 0.0f32),
+        mgs_max_f32(sr.h - 2.0f32, 0.0f32),
+    )
+    let ir: marrow.InputResult = marrow.Ui.text_edit(id, val, placeholder, max_bytes, inner, marrow.EDIT_FLAG_BORDERLESS)
+    if ir.hovered || marrow.Ui.hit_test(sr) {
+        marrow.Ui.capture_mouse()
+    }
     if ir.focused {
         mgs_frame_1px(sr, MGS_COL_ENERGY)
     }
-    let shown: str = if ir.value.len() > 0u64 { ir.value } else { placeholder }
-    let col: u32 = if ir.value.len() > 0u64 { text.COLOR_WHITE } else { text.COLOR_GRAY }
-    marrow.Ui.push_clip(marrow.rect(sr.x + 2.0f32, sr.y + 1.0f32, sr.w - 4.0f32, sr.h - 2.0f32))
-    marrow.Ui.glyph_run(
-        "",
-        shown,
-        sr.x + 3.0f32,
-        kit_vanilla.snap_px(sr.y + (sr.h - 8.0f32) * 0.5f32),
-        0u8,
-        1.0f32,
-        col,
-        marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE,
-    )
-    marrow.Ui.pop_clip()
     ir
 }
 
