@@ -423,6 +423,10 @@ pub struct MekRegisteredPort {
     pub capacity: i64,
     /// Last mark-and-sweep sync epoch during which this endpoint stayed desired.
     pub seen_epoch: u64,
+    /// `true` when registered with `PORT_FLAG_DYNAMIC` (I/O routes through `.PortIo`).
+    pub dynamic: bool = false,
+    /// Last live energy amount mirrored via `port_sync_state` (`-1` when unsynced).
+    pub mirrored_amount: i64 = -1i64,
 }
 
 @derive(Copy, Eq)
@@ -706,7 +710,7 @@ priv fn mhk_restore_saved_bufs_for_key(
     }
     let pos: world_pool.DimPos = world_pool.DimPos { dim: key.dim, x: key.x, y: key.y, z: key.z }
     let cur: marrow.PortView = mhk_query_self_port(pos, key.face, key.domain)
-    if !cur.present {
+    if !cur.present || (cur.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 {
         return
     }
     let cur_amt: i64 = cur.amount
@@ -759,10 +763,14 @@ priv fn mhk_port_want(
         }
         let prev: marrow.PortView = mhk_query_self_port(pos, face, domain)
         if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, face, domain, access, capacity) {
+            let dyn_ok: bool = domain == marrow.PORT_DOMAIN_ENERGY
+                && marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, face, domain, marrow.PORT_FLAG_DYNAMIC)
             live.port_registered[du].access = access
             live.port_registered[du].capacity = capacity
+            live.port_registered[du].dynamic = dyn_ok
+            live.port_registered[du].mirrored_amount = -1i64
             live.port_register_calls = live.port_register_calls + 1u64
-            if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+            if prev.present && (prev.flags & marrow.PORT_FLAG_DYNAMIC) == 0u32 && prev.amount > 0i64 && prev.resource_hash != 0u64 {
                 let absorbed: i64 = mhk_reclaim_into_block_at(
                     mut live.state,
                     pos,
@@ -778,16 +786,20 @@ priv fn mhk_port_want(
                 }
                 let rem: i64 = prev.amount - absorbed
                 if rem > 0i64 {
-                    let keep: i64 = mhk_min_i64(rem, capacity)
-                    if keep > 0i64 && mhk_sync_self_port_amount(key, prev.resource_hash, prev.meta_id, keep) {
-                        rem = rem - keep
+                    if !dyn_ok {
+                        let keep: i64 = mhk_min_i64(rem, capacity)
+                        if keep > 0i64 && mhk_sync_self_port_amount(key, prev.resource_hash, prev.meta_id, keep) {
+                            rem = rem - keep
+                        }
                     }
                     if rem > 0i64 {
                         mhk_buf_list_push(mut live.port_saved_bufs, key, prev.resource_hash, prev.meta_id, rem)
                     }
                 }
             }
-            mhk_restore_saved_bufs_for_key(mut live, key, capacity)
+            if !dyn_ok {
+                mhk_restore_saved_bufs_for_key(mut live, key, capacity)
+            }
             return 1u32
         }
         return 0u32
@@ -795,6 +807,8 @@ priv fn mhk_port_want(
     if !marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, face, domain, access, capacity) {
         return 0u32
     }
+    let dyn_ok: bool = domain == marrow.PORT_DOMAIN_ENERGY
+        && marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, face, domain, marrow.PORT_FLAG_DYNAMIC)
     mhk_port_ensure_cap(mut live)
     let du: u64 = live.port_registered.len()
     live.port_registered.push(MekRegisteredPort {
@@ -803,6 +817,8 @@ priv fn mhk_port_want(
         pad0: 0u8,
         capacity: capacity,
         seen_epoch: epoch,
+        dynamic: dyn_ok,
+        mirrored_amount: -1i64,
     })
     let mask: u64 = live.port_bucket_mask
     let idx: u64 = mhk_port_hash_key(key) & mask
@@ -811,7 +827,9 @@ priv fn mhk_port_want(
     }
     live.port_buckets[idx] = MhkPortBucket { key: key, occupied: 1u8, dense_idx: du.to_u32() }
     live.port_register_calls = live.port_register_calls + 1u64
-    mhk_restore_saved_bufs_for_key(mut live, key, capacity)
+    if !dyn_ok {
+        mhk_restore_saved_bufs_for_key(mut live, key, capacity)
+    }
     1u32
 }
 
@@ -1726,7 +1744,7 @@ pub fn MekLiveState.sync_port_bus(mut live: MekLiveState) -> (u32, u32) needs { 
             let k: marrow.PortEndpointKey = live.port_registered[i].key
             let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
             let prev: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
-            if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+            if prev.present && (prev.flags & marrow.PORT_FLAG_DYNAMIC) == 0u32 && prev.amount > 0i64 && prev.resource_hash != 0u64 {
                 mhk_preserve_or_release_port_buf(mut live, k, prev.resource_hash, prev.meta_id, prev.amount)
             }
             let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
@@ -1739,6 +1757,7 @@ pub fn MekLiveState.sync_port_bus(mut live: MekLiveState) -> (u32, u32) needs { 
     }
     let _: u32 = mhk_release_orphan_saved_bufs(mut live)
     mhk_refresh_tx_ext_masks(mut live)
+    mhk_mirror_energy_ports(mut live)
     (registered, unregistered)
 }
 
@@ -1751,7 +1770,7 @@ pub fn MekLiveState.unregister_all_ports(mut live: MekLiveState) -> u32 needs { 
         let k: marrow.PortEndpointKey = live.port_registered[last].key
         let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
         let prev: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
-        if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+        if prev.present && (prev.flags & marrow.PORT_FLAG_DYNAMIC) == 0u32 && prev.amount > 0i64 && prev.resource_hash != 0u64 {
             mhk_preserve_or_release_port_buf(mut live, k, prev.resource_hash, prev.meta_id, prev.amount)
         }
         let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
@@ -4299,7 +4318,7 @@ priv fn mhk_drain_self_port(
     uncapped: bool,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let self_v: marrow.PortView = mhk_query_self_port(pos, face, domain)
-    if !self_v.present || self_v.amount <= 0i64 || self_v.resource_hash == 0u64 {
+    if !self_v.present || (self_v.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 || self_v.amount <= 0i64 || self_v.resource_hash == 0u64 {
         return false
     }
     if domain == marrow.PORT_DOMAIN_ITEM && bk == .Transmitter && mhk_tx_kind_of(st.transmitters, payload) == .Some(.LogisticalTransporter) {
@@ -4456,7 +4475,7 @@ priv fn mhk_clear_block_port_bufs(
             let key: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, dom)
             if mhk_port_find_bucket(live.port_buckets.view_of(), live.port_bucket_mask, key).is_some() {
                 let prev: marrow.PortView = mhk_query_self_port(pos, face, dom)
-                if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+                if prev.present && (prev.flags & marrow.PORT_FLAG_DYNAMIC) == 0u32 && prev.amount > 0i64 && prev.resource_hash != 0u64 {
                     if mode == .Discard {
                         released += 1u32
                     } else if mhk_return_or_drop_orphan_buf(mut live.state, mut live.pending_item_drops, key, prev.resource_hash, prev.meta_id, prev.amount) {
@@ -4486,7 +4505,7 @@ priv fn mhk_reclaim_all_ports_in_place(mut live: MekLiveState) -> bool needs { m
         let k: marrow.PortEndpointKey = live.port_registered[i].key
         let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
         let prev: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
-        if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+        if prev.present && (prev.flags & marrow.PORT_FLAG_DYNAMIC) == 0u32 && prev.amount > 0i64 && prev.resource_hash != 0u64 {
             let absorbed: i64 = mhk_reclaim_into_block_at(
                 mut live.state,
                 pos,
@@ -4514,7 +4533,7 @@ priv fn mhk_harvest_remaining_ports_into_saved(mut live: MekLiveState) needs { m
         let k: marrow.PortEndpointKey = live.port_registered[i].key
         let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
         let prev: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
-        if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+        if prev.present && (prev.flags & marrow.PORT_FLAG_DYNAMIC) == 0u32 && prev.amount > 0i64 && prev.resource_hash != 0u64 {
             mhk_buf_list_push(mut live.port_saved_bufs, k, prev.resource_hash, prev.meta_id, prev.amount)
             let _: bool = mhk_sync_self_port_amount(k, 0u64, 0u32, 0i64)
         }
@@ -4535,7 +4554,7 @@ priv fn mhk_snapshot_all_port_bufs(live: MekLiveState) -> Vec<MhkPortBufEntry> n
         let k: marrow.PortEndpointKey = live.port_registered[i].key
         let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
         let cur: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
-        if cur.present && cur.amount > 0i64 && cur.resource_hash != 0u64 {
+        if cur.present && (cur.flags & marrow.PORT_FLAG_DYNAMIC) == 0u32 && cur.amount > 0i64 && cur.resource_hash != 0u64 {
             mhk_buf_list_push(mut out, k, cur.resource_hash, cur.meta_id, cur.amount)
         }
         i += 1u64
@@ -4693,7 +4712,315 @@ pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.
         }
         du += 1u64
     }
+    mhk_mirror_energy_ports(mut live)
     moved_ops
+}
+
+/// Returns `(stored_fe, capacity_fe)` for a Mekanism block's live internal energy buffer.
+priv fn mhk_block_energy_state(
+    st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+) -> (i64, i64) {
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.energy.len() && pu < st.machines.energy_cap.len() {
+        return (st.machines.energy[pu], st.machines.energy_cap[pu])
+    }
+    if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
+        let cube: EnergyCube = st.energy_cubes.cubes[pu]
+        return (cube.energy, cube.capacity)
+    }
+    if bk == .QuantumEntangloporter {
+        return (mmh_entangle_probe_energy(st, payload), ENTANGLE_ENERGY_CAP_FE)
+    }
+    if bk == .Transmitter && mhk_tx_kind_of(st.transmitters, payload) == .Some(.UniversalCable) {
+        if TransmitterGrid.cluster_of(st.transmitters, payload) is .Some(cb) {
+            return (cb.stored, cb.total_cap)
+        }
+        return (0i64, tx_capacity(.UniversalCable, mhk_tx_tier_of(st.transmitters, payload)))
+    }
+    if mek_block_is_mb_port(bk) {
+        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
+            return match mk {
+                .InductionMatrix => if pidx < st.multiblocks.matrices.len() { (st.multiblocks.matrices[pidx].energy, st.multiblocks.matrices[pidx].energy_cap) } else { (0i64, 0i64) },
+                .Turbine => if pidx < st.multiblocks.turbines.len() { (st.multiblocks.turbines[pidx].stored_energy, st.multiblocks.turbines[pidx].energy_cap) } else { (0i64, 0i64) },
+                .FusionReactor => if pidx < st.multiblocks.fusions.len() { (st.multiblocks.fusions[pidx].energy, st.multiblocks.fusions[pidx].energy_cap) } else { (0i64, 0i64) },
+                .Sps => if pidx < st.multiblocks.sps_list.len() { (st.multiblocks.sps_list[pidx].energy, st.multiblocks.sps_list[pidx].energy_cap) } else { (0i64, 0i64) },
+                _ => (0i64, 0i64),
+            }
+        }
+        return (0i64, 0i64)
+    }
+    let (sk_cur, sk_cap): (i64, i64) = mmh_standalone_energy_sink_state(st, bk, payload)
+    if sk_cap > 0i64 {
+        return (sk_cur, sk_cap)
+    }
+    mmh_standalone_energy_source_state(st, bk, payload)
+}
+
+/// Extracts up to `max_amount` FE from a Mekanism block's live internal energy buffer,
+/// respecting per-block transfer rate caps and `simulate`.
+priv fn mhk_extract_block_energy(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    max_amount: i64,
+    simulate: bool,
+) -> i64 {
+    if max_amount <= 0i64 {
+        return 0i64
+    }
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.energy.len() {
+        let want: i64 = mhk_min_i64(max_amount, mhk_min_i64(st.machines.energy[pu], MHK_PORT_MAX_ENERGY_FE))
+        if want <= 0i64 || simulate { return if want > 0i64 { want } else { 0i64 } }
+        return MekMachinePool.extract_energy(mut st.machines, pu, want)
+    }
+    if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
+        let cube: EnergyCube = st.energy_cubes.cubes[pu]
+        let t: i64 = EnergyCube.extract(mut cube, mhk_min_i64(max_amount, cube.max_rate), simulate)
+        if !simulate && t > 0i64 {
+            st.energy_cubes.cubes[pu] = cube
+        }
+        return t
+    }
+    if bk == .AdvancedSolarGenerator {
+        return mmh_standalone_energy_source_extract(mut st, bk, payload, mhk_min_i64(max_amount, MHK_PORT_MAX_ENERGY_FE), simulate)
+    }
+    if bk == .QuantumEntangloporter {
+        let avail: i64 = mhk_min_i64(mmh_entangle_probe_energy(st, payload), MHK_PORT_MAX_ENERGY_FE)
+        let want: i64 = mhk_min_i64(max_amount, avail)
+        if want <= 0i64 || simulate { return if want > 0i64 { want } else { 0i64 } }
+        return mmh_entangle_extract_energy(mut st, payload, want)
+    }
+    if bk == .Transmitter && mhk_tx_kind_of(st.transmitters, payload) == .Some(.UniversalCable) {
+        let rate: i64 = tx_pull_rate(.UniversalCable, mhk_tx_tier_of(st.transmitters, payload))
+        let want: i64 = mhk_min_i64(max_amount, rate)
+        if want <= 0i64 { return 0i64 }
+        return TransmitterGrid.extract(mut st.transmitters, payload, tx_energy_key(), want, simulate)
+    }
+    if mek_block_is_mb_port(bk) {
+        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
+            return match mk {
+                .InductionMatrix => if pidx < st.multiblocks.matrices.len() && MbRecord.can_tick(st.multiblocks.matrices[pidx].record) {
+                    let m: InductionMatrix = st.multiblocks.matrices[pidx]
+                    let rem: i64 = if m.transfer_cap > m.last_output { m.transfer_cap - m.last_output } else { 0i64 }
+                    let want: i64 = mhk_min_i64(max_amount, mhk_min_i64(m.energy, rem))
+                    if want <= 0i64 || simulate {
+                        if want > 0i64 { want } else { 0i64 }
+                    } else {
+                        let t: i64 = InductionMatrix.extract(mut m, want)
+                        st.multiblocks.matrices[pidx] = m
+                        t
+                    }
+                } else { 0i64 },
+                .Turbine => if pidx < st.multiblocks.turbines.len() && MbRecord.can_tick(st.multiblocks.turbines[pidx].record) {
+                    let tw: TurbineWrap = st.multiblocks.turbines[pidx]
+                    let want: i64 = mhk_min_i64(max_amount, mhk_min_i64(tw.stored_energy, MHK_PORT_MAX_ENERGY_FE))
+                    if want <= 0i64 || simulate {
+                        if want > 0i64 { want } else { 0i64 }
+                    } else {
+                        let t: i64 = TurbineWrap.extract_energy(mut tw, want)
+                        st.multiblocks.turbines[pidx] = tw
+                        t
+                    }
+                } else { 0i64 },
+                .FusionReactor => if pidx < st.multiblocks.fusions.len() && MbRecord.can_tick(st.multiblocks.fusions[pidx].record) {
+                    let f: FusionReactor = st.multiblocks.fusions[pidx]
+                    let want: i64 = mhk_min_i64(max_amount, mhk_min_i64(f.energy, MHK_PORT_MAX_ENERGY_FE))
+                    if want <= 0i64 || simulate {
+                        if want > 0i64 { want } else { 0i64 }
+                    } else {
+                        let t: i64 = FusionReactor.extract_energy(mut f, want)
+                        st.multiblocks.fusions[pidx] = f
+                        t
+                    }
+                } else { 0i64 },
+                _ => 0i64,
+            }
+        }
+    }
+    0i64
+}
+
+/// Publishes the live stored FE snapshot onto every registered `PORT_FLAG_DYNAMIC` energy face
+/// of `pos` (read-only to external `port_insert`/`port_extract`, which route through `.PortIo`).
+priv fn mhk_mirror_block_energy_ports(
+    mut live: MekLiveState,
+    pos: world_pool.DimPos,
+    bk: MekBlockKind,
+    payload: u32,
+) needs { marrow.WorldWrite } {
+    let (stored, _): (i64, i64) = mhk_block_energy_state(live.state, bk, payload, pos)
+    let face: u8 = 0u8
+    while face < world_pool.FACE_COUNT {
+        let key: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ENERGY)
+        if mhk_port_find_bucket(live.port_buckets.view_of(), live.port_bucket_mask, key) is .Some(bi) {
+            let ri: u64 = live.port_buckets[bi].dense_idx.to_u64()
+            if live.port_registered[ri].dynamic {
+                let cap: i64 = live.port_registered[ri].capacity
+                let clamped: i64 = if stored <= 0i64 { 0i64 } else if stored > cap { cap } else { stored }
+                if live.port_registered[ri].mirrored_amount != clamped {
+                    if mhk_sync_self_port_amount(key, marrow.PORT_ENERGY_RESOURCE_HASH, 0u32, clamped) {
+                        live.port_registered[ri].mirrored_amount = clamped
+                    }
+                }
+            }
+        }
+        face += 1u8
+    }
+}
+
+/// Refreshes read-only `PortView.amount` snapshots on all changed `PORT_FLAG_DYNAMIC` energy
+/// endpoints so `port_query_neighbor` callers (such as HUD probes) see live stored FE.
+priv fn mhk_mirror_energy_ports(mut live: MekLiveState) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < live.port_registered.len() {
+        let reg: MekRegisteredPort = live.port_registered[i]
+        if reg.dynamic && reg.key.domain == marrow.PORT_DOMAIN_ENERGY {
+            let pos: world_pool.DimPos = world_pool.DimPos { dim: reg.key.dim, x: reg.key.x, y: reg.key.y, z: reg.key.z }
+            let stored: i64 = if world_pool.WorldPool.get_at(live.state.world_pool, pos) is .Some(h) {
+                if world_pool.WorldPool.dense_of(live.state.world_pool, h) is .Some(d32) {
+                    let du: u64 = d32.to_u64()
+                    if du < live.state.world_pool.dense_kind.len() && du < live.state.world_payload.len() {
+                        if mek_block_kind_from_u16(live.state.world_pool.dense_kind[du]) is .Some(bk) {
+                            let (cur, _): (i64, i64) = mhk_block_energy_state(live.state, bk, live.state.world_payload[du], pos)
+                            cur
+                        } else { 0i64 }
+                    } else { 0i64 }
+                } else { 0i64 }
+            } else { 0i64 }
+            let clamped: i64 = if stored <= 0i64 { 0i64 } else if stored > reg.capacity { reg.capacity } else { stored }
+            if reg.mirrored_amount != clamped {
+                if mhk_sync_self_port_amount(reg.key, marrow.PORT_ENERGY_RESOURCE_HASH, 0u32, clamped) {
+                    live.port_registered[i].mirrored_amount = clamped
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Handles one synchronous `.PortIo` request for a Mekanism `PORT_FLAG_DYNAMIC` endpoint.
+/// Returns `(total_slots, slot_view)` for `PORT_IO_OP_QUERY` and `(moved, .None)` for
+/// `PORT_IO_OP_INSERT` / `PORT_IO_OP_EXTRACT`.
+pub fn MekLiveState.handle_port_io(
+    mut live: MekLiveState,
+    req: marrow.PortIoRequest,
+) -> (i64, Option<marrow.PortSlotView>) needs { marrow.WorldWrite } {
+    if req.domain != marrow.PORT_DOMAIN_ENERGY || req.face >= world_pool.FACE_COUNT {
+        return (0i64, .None)
+    }
+    let pos: world_pool.DimPos = world_pool.DimPos { dim: req.dim, x: req.x, y: req.y, z: req.z }
+    let .Some(h) = world_pool.WorldPool.get_at(live.state.world_pool, pos) else {
+        return (0i64, .None)
+    }
+    let .Some(d32) = world_pool.WorldPool.dense_of(live.state.world_pool, h) else {
+        return (0i64, .None)
+    }
+    let du: u64 = d32.to_u64()
+    if du >= live.state.world_pool.dense_kind.len() || du >= live.state.world_payload.len() {
+        return (0i64, .None)
+    }
+    let .Some(bk) = mek_block_kind_from_u16(live.state.world_pool.dense_kind[du]) else {
+        return (0i64, .None)
+    }
+    let payload: u32 = live.state.world_payload[du]
+    let (acc, cap): (u8, i64) = mhk_desired_endpoint(live.state, du, bk, payload, pos, req.face, marrow.PORT_DOMAIN_ENERGY)
+    if acc == marrow.PORT_ACCESS_NONE || cap <= 0i64 {
+        return (0i64, .None)
+    }
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        if req.slot_start > 0u32 {
+            return (1i64, .None)
+        }
+        let (stored, cur_cap): (i64, i64) = mhk_block_energy_state(live.state, bk, payload, pos)
+        let eff_cap: i64 = if cur_cap > 0i64 { cur_cap } else { cap }
+        let eff_amt: i64 = if stored <= 0i64 { 0i64 } else if stored > eff_cap { eff_cap } else { stored }
+        return (1i64, .Some(marrow.PortSlotView {
+            resource_hash: marrow.PORT_ENERGY_RESOURCE_HASH,
+            amount: eff_amt,
+            capacity: eff_cap,
+            meta_id: 0u32,
+            flags: marrow.PORT_FLAG_DYNAMIC,
+        }))
+    }
+    if req.amount <= 0i64 || req.resource_hash == 0u64 {
+        return (0i64, .None)
+    }
+    let mb_frozen: bool = if mek_block_is_mb_port(bk) {
+        match mhk_lookup_formed_mb(live.state, pos) {
+            .Some((rec_id, _, _)) => match MekMbPool.get(live.state.mb_pool, rec_id) {
+                .Some(rec) => !MbRecord.can_tick(rec),
+                .None => true,
+            },
+            .None => true,
+        }
+    } else {
+        false
+    }
+    if mb_frozen {
+        return (0i64, .None)
+    }
+    if req.op == marrow.PORT_IO_OP_INSERT {
+        if (acc & marrow.PORT_ACCESS_INSERT) == 0u8 {
+            return (0i64, .None)
+        }
+        let moved: i64 = mhk_insert_block_energy(mut live.state, bk, payload, pos, req.amount, req.simulate, false)
+        if !req.simulate && moved > 0i64 {
+            live.dirty = true
+            mhk_mirror_block_energy_ports(mut live, pos, bk, payload)
+        }
+        return (moved, .None)
+    }
+    if req.op == marrow.PORT_IO_OP_EXTRACT {
+        if (acc & marrow.PORT_ACCESS_EXTRACT) == 0u8 {
+            return (0i64, .None)
+        }
+        let moved: i64 = mhk_extract_block_energy(mut live.state, bk, payload, pos, req.amount, req.simulate)
+        if !req.simulate && moved > 0i64 {
+            live.dirty = true
+            mhk_mirror_block_energy_ports(mut live, pos, bk, payload)
+        }
+        return (moved, .None)
+    }
+    (0i64, .None)
+}
+
+/// Synchronous server-side `.PortIo` hook servicing `PORT_FLAG_DYNAMIC` Mekanism energy endpoints.
+pub fn on_port_io() needs { marrow.WorldWrite, marrow.Save } {
+    let .Some(req) = marrow.WorldWrite.port_io_request() else {
+        return
+    }
+    let empty: [marrow.PortSlotView; 0] = []
+    if mhk_load_handle() == 0u64 {
+        let _: bool = if req.op == marrow.PORT_IO_OP_QUERY { marrow.port_io_reply_slots(0u32, empty) } else { marrow.port_io_reply_amount(0i64) }
+        return
+    }
+    match mhk_acquire_live_state() {
+        .Busy => {
+            let _: bool = if req.op == marrow.PORT_IO_OP_QUERY { marrow.port_io_reply_slots(0u32, empty) } else { marrow.port_io_reply_amount(0i64) }
+        },
+        .Ready { handle, persisted, state } => {
+            let bx: std.Box<MekLiveState> = move state
+            defer mhk_release_live_state(handle, persisted, move bx)
+            let sl: [MekLiveState] = std.Box.view_of_mut<MekLiveState>(mut bx)
+            let (val, slot_opt): (i64, Option<marrow.PortSlotView>) = MekLiveState.handle_port_io(mut sl[0u64], req)
+            if req.op == marrow.PORT_IO_OP_QUERY {
+                let tot: u32 = if val <= 0i64 { 0u32 } else { val.to_u32() }
+                if slot_opt is .Some(sv) {
+                    let one: [marrow.PortSlotView; 1] = [sv]
+                    let _: bool = marrow.port_io_reply_slots(tot, one)
+                } else {
+                    let _: bool = marrow.port_io_reply_slots(tot, empty)
+                }
+            } else {
+                let _: bool = marrow.port_io_reply_amount(val)
+            }
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------

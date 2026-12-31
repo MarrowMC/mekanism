@@ -1198,17 +1198,28 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
         sf += 1u8
     }
 
-    // Slot 9 pushes into each sink's SOUTH inbox AND exposes an EXTRACT source on the EAST neighbor.
-    let fe_hash: u64 = 0x4645_0001u64
+    // External push enters each sink's dynamic SOUTH endpoint via `.PortIo`, and slot 9 exposes an EXTRACT source on EAST.
+    let fe_hash: u64 = marrow.PORT_ENERGY_RESOURCE_HASH
     let push_amt: i64 = 5_000i64
     let src_amt: i64 = 25_000i64
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        i = 0u64
+        while i < MPBT_STANDALONE_SINK_COUNT {
+            let x: i32 = (i * 4u64).to_i32()
+            let pv: marrow.PortView = mpbt_expect_port(sim, 0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY)
+            assert (pv.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32
+            assert mpbt_dyn_energy_io(mut live, marrow.PORT_IO_OP_INSERT, 0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, fe_hash, push_amt, false) == push_amt
+            // Insert-only endpoint must reject external extraction (both dynamic and static).
+            assert mpbt_dyn_energy_io(mut live, marrow.PORT_IO_OP_EXTRACT, 0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, fe_hash, 1_000i64, false) == 0i64
+            i += 1u64
+        }
+    }
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
     provide { marrow.SimHost(sim) } {
         i = 0u64
         while i < MPBT_STANDALONE_SINK_COUNT {
             let x: i32 = (i * 4u64).to_i32()
-            assert marrow.WorldWrite.port_insert(0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, push_amt, false) == push_amt
-            // Insert-only endpoint must reject external extraction.
             assert marrow.WorldWrite.port_extract(0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 1_000i64, false) == 0i64
             i += 1u64
         }
@@ -1233,21 +1244,21 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
     provide { marrow.SimHost(sim) } {
         let moved: u32 = MekLiveState.step_port_bus(mut live)
-        assert moved == (MPBT_STANDALONE_SINK_COUNT * 2u64).to_u32()
+        assert moved == MPBT_STANDALONE_SINK_COUNT.to_u32()
     }
 
-    // Verify exact conservation and capacity clamping for all 16 sinks.
+    // Verify exact conservation, capacity clamping, and live mirrored PortView.amount for all 16 sinks.
     let total_in: i64 = push_amt + src_amt
     i = 0u64
     while i < MPBT_STANDALONE_SINK_COUNT {
         let x: i32 = (i * 4u64).to_i32()
         let (en, cap): (i64, i64) = mpbt_read_sink_energy_at(live.state, 0i32, x, 64i32, 0i32)
-        let inbox: i64 = mpbt_expect_port(sim, 0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).amount
+        let south_v: marrow.PortView = mpbt_expect_port(sim, 0i32, x, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY)
         let nb_rem: i64 = mpbt_expect_port(sim, 0i32, x + 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount
         let want_en: i64 = if total_in < cap { total_in } else { cap }
         assert en == want_en
-        assert inbox == 0i64
-        assert en + inbox + nb_rem == total_in
+        assert south_v.amount == want_en && south_v.resource_hash == marrow.PORT_ENERGY_RESOURCE_HASH
+        assert en + nb_rem == total_in
         i += 1u64
     }
 
@@ -1255,28 +1266,26 @@ test "mek_portbus_all_standalone_energy_sinks_pull_push_and_conservation" {
     let mv: MekMinerView = mmh_build_miner_view(live.state, 0u64)
     assert mv.energy == MINER_BASE_CAP_FE && mv.energy_cap == MINER_BASE_CAP_FE
 
-    // Excess pushed into a full Digital Miner stays in the owned inbox buffer without voiding.
-    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
-    provide { marrow.SimHost(sim) } {
-        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 7_500i64, false) == 7_500i64
-        // Large-buffer rate limit check: push 2,500,000 FE into Teleporter (idx 3, x = 12, currently 30,000 FE).
-        assert marrow.WorldWrite.port_insert(0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 2_500_000i64, false) == 2_500_000i64
-    }
+    // Excess pushed into a full Digital Miner is rejected synchronously (no phantom inbox overfill),
+    // and Teleporter (idx 3, x = 12, currently 30,000 FE) enforces MHK_PORT_MAX_ENERGY_FE per insert.
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
     provide { marrow.SimHost(sim) } {
+        assert mpbt_dyn_energy_io(mut live, marrow.PORT_IO_OP_INSERT, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, fe_hash, 7_500i64, false) == 0i64
+        assert mpbt_dyn_energy_io(mut live, marrow.PORT_IO_OP_INSERT, 0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, fe_hash, 2_500_000i64, false) == MHK_PORT_MAX_ENERGY_FE
         let _: u32 = MekLiveState.step_port_bus(mut live)
     }
     assert live.state.miners[0u64].energy == MINER_BASE_CAP_FE
-    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).amount == 7_500i64
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).amount == MINER_BASE_CAP_FE
     assert live.state.tp_blocks[0u64].energy == 30_000i64 + MHK_PORT_MAX_ENERGY_FE
-    assert mpbt_expect_port(sim, 0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).amount == 2_500_000i64 - MHK_PORT_MAX_ENERGY_FE
+    assert mpbt_expect_port(sim, 0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).amount == 30_000i64 + MHK_PORT_MAX_ENERGY_FE
 
-    // Uncapped drain (used on save/break/reconfig) absorbs the remaining 1,500,000 FE in one pass.
+    // Subsequent inserts accept the remaining 1,500,000 FE and keep the mirrored snapshot in sync.
     provide { marrow.SimHost(sim) } {
-        assert mhk_drain_block_ports(mut live, world_pool.DimPos.new(0i32, 12i32, 64i32, 0i32), true)
+        assert mpbt_dyn_energy_io(mut live, marrow.PORT_IO_OP_INSERT, 0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, fe_hash, 1_500_000i64, false) == MHK_PORT_MAX_ENERGY_FE
+        assert mpbt_dyn_energy_io(mut live, marrow.PORT_IO_OP_INSERT, 0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, fe_hash, 500_000i64, false) == 500_000i64
     }
     assert live.state.tp_blocks[0u64].energy == 2_530_000i64
-    assert mpbt_expect_port(sim, 0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
+    assert mpbt_expect_port(sim, 0i32, 12i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).amount == 2_530_000i64
 }
 
 test "mek_port_bridge_all_standalone_energy_sinks_cube_and_cable_conservation" {
@@ -1938,9 +1947,12 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
     let polonium: resource.ResourceKey = chemical_key(CHEM_POLONIUM)
     let steel_raw: u64 = content.id_hash(MEK_NS, "ingot_steel")
     let fluid_push_u: i64 = 600i64 * MPBT_DROPLETS_PER_MB + 17i64
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        assert mpbt_dyn_energy_io(mut live, marrow.PORT_IO_OP_INSERT, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, fe_hash, 2_500_000i64, false) == MHK_PORT_MAX_ENERGY_FE
+    }
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
     provide { marrow.SimHost(sim) } {
-        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 2_500_000i64, false) == 2_500_000i64
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, fluid_push_u, false) == fluid_push_u
     }
     assert marrow.sim_port_register_full(sim, marrow.port_endpoint_key(0i32, 0i32, 64i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ITEM), MPBT_SLOT_NEIGHBOR, marrow.PORT_ACCESS_EXTRACT, steel_raw, 13u32, 20i64, 64i64, 0u32)
@@ -1960,7 +1972,7 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
     }
     let .Some(ci) = EntangloporterNetwork.find(live.state.entangle_net, f_main) else { assert false; return }
     assert live.state.entangle_net.channels[ci].energy == MHK_PORT_MAX_ENERGY_FE
-    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 1_500_000i64
+    assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == MHK_PORT_MAX_ENERGY_FE
     assert live.state.entangle_net.channels[ci].fluid_mb == 600i64
     assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID).amount == 17i64
     assert live.state.entangle_net.channels[ci].item.amount == 20i64
@@ -1989,8 +2001,9 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
         assert mpbt_expect_port(sim, -1i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
         assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL).amount == 77i64 * MPBT_DROPLETS_PER_MB
 
-        // Power q_out and drain remaining energy inbox uncapped + step 3 ticks to flush all 4 domains.
-        assert mhk_drain_block_ports(mut live, world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32), true)
+        // Push the remaining 1,500,000 FE via dynamic `.PortIo`, then power q_out and step 3 ticks to flush all 4 domains.
+        assert mpbt_dyn_energy_io(mut live, marrow.PORT_IO_OP_INSERT, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, fe_hash, 1_500_000i64, false) == MHK_PORT_MAX_ENERGY_FE
+        assert mpbt_dyn_energy_io(mut live, marrow.PORT_IO_OP_INSERT, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, fe_hash, 500_000i64, false) == 500_000i64
         assert live.state.entangle_net.channels[ci].energy == 2_500_000i64
         marrow.WorldWrite.redstone_set(-1i32, 0i32, 64i32, 0i32, 15u8)
         let stp: u64 = 0u64
@@ -2116,12 +2129,9 @@ test "mek_entangloporter_portbus_four_domains_and_shared_freq_no_dupe" {
         assert mpbt_expect_port(sim, 0i32, 81i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 1_000i64
     }
 
-    // 5. Unbinding preserves buffered inbox in port_saved_bufs and drains cleanly on rebind.
+    // 5. Unbinding preserves any legacy port_saved_bufs energy and drains cleanly on rebind.
     mpbt_qe_set_eject(mut live.state, qpp, ENTANGLE_DOMAIN_ENERGY, false)
-    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_NEIGHBOR)
-    provide { marrow.SimHost(sim) } {
-        assert marrow.WorldWrite.port_insert(0i32, 80i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY, fe_hash, 0u32, 750i64, false) == 750i64
-    }
+    mhk_buf_list_push(mut live.port_saved_bufs, marrow.port_endpoint_key(0i32, 80i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY), fe_hash, 0u32, 750i64)
     live.state.entangle_nodes[qpp].has_freq = false
     marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
     provide { marrow.SimHost(sim) } {
@@ -2790,6 +2800,164 @@ test "mek_portbus_62_chem_droplets_heat_caps_energy_hash_and_gui_reclaim" {
             assert live.state.standalone_tanks[0u64].amount_mb == 2i64
             mhk_test_put_live(h, move live)
         }
+
+        on_shutdown()
+    }
+}
+priv fn mpbt_dyn_energy_io(
+    mut live: MekLiveState,
+    op: u8,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    resource_hash: u64,
+    amount: i64,
+    simulate: bool,
+) -> i64 needs { marrow.WorldWrite } {
+    let req: marrow.PortIoRequest = marrow.PortIoRequest {
+        op: op,
+        face: face,
+        simulate: simulate,
+        query_face: face,
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        domain: marrow.PORT_DOMAIN_ENERGY,
+        resource_hash: resource_hash,
+        meta_id: 0u32,
+        slot_start: 0u32,
+        amount: amount,
+    }
+    let (moved, _): (i64, Option<marrow.PortSlotView>) = MekLiveState.handle_port_io(mut live, req)
+    moved
+}
+
+test "mek_portbus_dynamic_energy_live_query_and_mirror_no_dupe" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let h: u64 = mhk_load_handle()
+        assert h != 0u64
+        if mhk_test_claim_live(h) is .Some(value) {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:digital_miner", 0i32, 0i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:enrichment_chamber", 0i32, 4i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:basic_energy_cube", 0i32, 8i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanismgenerators:advanced_solar_generator", 0i32, 12i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanism:basic_universal_cable", 0i32, 16i32, 64i32, 0i32)
+            live.state.miners[0u64].energy = 15_000i64
+            live.state.machines.energy[0u64] = 3_200i64
+            live.state.energy_cubes.cubes[0u64].energy = 1_000i64
+            assert set_block_port_mode(mut live.state, 0i32, 8i32, 64i32, 0i32, world_pool.FACE_SOUTH, MEK_PORT_MASK_ENERGY, .Output)
+            assert set_block_port_mode(mut live.state, 0i32, 8i32, 64i32, 0i32, world_pool.FACE_NORTH, MEK_PORT_MASK_ENERGY, .Output)
+            live.state.advanced_solars[0u64].energy = 4_500i64
+            let _: bool = TransmitterGrid.rebuild_if_dirty(mut live.state.transmitters)
+            assert TransmitterGrid.insert(mut live.state.transmitters, 0u32, tx_energy_key(), 900i64, false) == 900i64
+
+            let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+            let _: u32 = MekLiveState.step_port_bus(mut live)
+            let _: u32 = MekLiveState.step_port_bus(mut live)
+
+            // Mirrored dynamic energy is never treated as a buffered inbox on save/snapshot.
+            assert mhk_snapshot_all_port_bufs(live).is_empty()
+            mhk_test_put_live(h, move live)
+        } else {
+            assert false
+            return
+        }
+
+        // Every Digital Miner face mirrors 15,000 / 20,000 FE with PORT_FLAG_DYNAMIC and stays insert-only.
+        let f: u8 = 0u8
+        while f < 6u8 {
+            let pv: marrow.PortView = mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, f, marrow.PORT_DOMAIN_ENERGY)
+            assert (pv.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32
+            assert pv.access == marrow.PORT_ACCESS_INSERT
+            assert pv.resource_hash == marrow.PORT_ENERGY_RESOURCE_HASH
+            assert pv.amount == 15_000i64 && pv.capacity == MINER_BASE_CAP_FE
+            f += 1u8
+        }
+
+        // on_port_io PORT_IO_OP_QUERY returns live FE for Digital Miner and sibling blocks.
+        let qreq: marrow.PortIoRequest = marrow.PortIoRequest {
+            op: marrow.PORT_IO_OP_QUERY,
+            face: mesh.FACE_NORTH,
+            simulate: true,
+            query_face: mesh.FACE_NORTH,
+            dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            domain: marrow.PORT_DOMAIN_ENERGY,
+            resource_hash: 0u64,
+            meta_id: 0u32,
+            slot_start: 0u32,
+            amount: 16i64,
+        }
+        marrow.sim_set_port_io_request(sim, .Some(qreq))
+        on_port_io()
+        let .Some(qrep) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert qrep.amount_or_total == 1i64 && qrep.slots.len() == 1u64
+        assert qrep.slots[0u64].resource_hash == marrow.PORT_ENERGY_RESOURCE_HASH
+        assert qrep.slots[0u64].amount == 15_000i64 && qrep.slots[0u64].capacity == MINER_BASE_CAP_FE
+
+        assert mpbt_expect_port(sim, 0i32, 4i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY).amount == 3_200i64
+        assert mpbt_expect_port(sim, 0i32, 8i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).amount == 1_000i64
+        assert mpbt_expect_port(sim, 0i32, 12i32, 64i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ENERGY).amount == 4_500i64
+        assert mpbt_expect_port(sim, 0i32, 16i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY).amount == 900i64
+
+        // Simulate-then-commit insert into Digital Miner via on_port_io clamps to remaining 5,000 FE.
+        let ireq: marrow.PortIoRequest = marrow.PortIoRequest {
+            op: marrow.PORT_IO_OP_INSERT,
+            face: mesh.FACE_SOUTH,
+            simulate: true,
+            query_face: mesh.FACE_SOUTH,
+            dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            domain: marrow.PORT_DOMAIN_ENERGY,
+            resource_hash: marrow.PORT_ENERGY_RESOURCE_HASH,
+            meta_id: 0u32,
+            slot_start: 0u32,
+            amount: 8_000i64,
+        }
+        marrow.sim_set_port_io_request(sim, .Some(ireq))
+        on_port_io()
+        let .Some(srep) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert srep.amount_or_total == 5_000i64
+        assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).amount == 15_000i64
+
+        ireq.simulate = false
+        marrow.sim_set_port_io_request(sim, .Some(ireq))
+        on_port_io()
+        let .Some(crep) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert crep.amount_or_total == 5_000i64
+        assert mpbt_expect_port(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).amount == 20_000i64
+
+        // Extracting across two output faces of an EnergyCube in the same tick cannot dupe FE.
+        let ereq: marrow.PortIoRequest = marrow.PortIoRequest {
+            op: marrow.PORT_IO_OP_EXTRACT,
+            face: mesh.FACE_SOUTH,
+            simulate: false,
+            query_face: mesh.FACE_SOUTH,
+            dim: 0i32, x: 8i32, y: 64i32, z: 0i32,
+            domain: marrow.PORT_DOMAIN_ENERGY,
+            resource_hash: marrow.PORT_ENERGY_RESOURCE_HASH,
+            meta_id: 0u32,
+            slot_start: 0u32,
+            amount: 1_000i64,
+        }
+        marrow.sim_set_port_io_request(sim, .Some(ereq))
+        on_port_io()
+        let .Some(e1) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        ereq.face = mesh.FACE_NORTH
+        ereq.query_face = mesh.FACE_NORTH
+        marrow.sim_set_port_io_request(sim, .Some(ereq))
+        on_port_io()
+        let .Some(e2) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert e1.amount_or_total + e2.amount_or_total == 1_000i64
+        assert mpbt_expect_port(sim, 0i32, 8i32, 64i32, 0i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
+        assert mpbt_expect_port(sim, 0i32, 8i32, 64i32, 0i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY).amount == 0i64
 
         on_shutdown()
     }
