@@ -18258,18 +18258,24 @@ priv fn mhk_gen_chunk_salt(
     if cx < -134_217_728i32 || cx > 134_217_727i32 || cz < -134_217_728i32 || cz > 134_217_727i32 {
         return 0u32
     }
+    let mask: [u64; 68] = [0u64; 68]
+    if mek_chunk_salt_mask(seed, cx, cz, mut mask) == 0u32 {
+        return 0u32
+    }
     let placed: u32 = 0u32
     let base_x: i32 = cx * 16i32
     let base_z: i32 = cz * 16i32
-    let wy: i32 = MHK_SALT_MIN_Y
-    while wy <= MHK_SALT_MAX_Y {
-        let dz: i32 = 0i32
-        while dz < 16i32 {
-            let wz: i32 = base_z + dz
-            let dx: i32 = 0i32
-            while dx < 16i32 {
-                let wx: i32 = base_x + dx
-                if sample_mek_ore_at(seed, wx, wy, wz) == MEK_ORE_SALT {
+    let wi: u64 = 0u64
+    while wi < MEK_SALT_MASK_WORDS {
+        let word: u64 = mask[wi]
+        if word != 0u64 {
+            let bi: u64 = 0u64
+            while bi < 64u64 {
+                if (word & (1u64 << bi)) != 0u64 {
+                    let idx: u64 = (wi << 6u64) | bi
+                    let wy: i32 = MHK_SALT_MIN_Y + (idx >> 8u64).to_i32()
+                    let wz: i32 = base_z + ((idx >> 4u64) & 15u64).to_i32()
+                    let wx: i32 = base_x + (idx & 15u64).to_i32()
                     let host: u32 = marrow.WorldRead.get_block(dim, wx, wy, wz)
                     let role: u8 = mhk_classify_gen_host(host, mut cache)
                     if role == MHK_GEN_HOST_STONE || role == MHK_GEN_HOST_SALT_ONLY {
@@ -18277,11 +18283,10 @@ priv fn mhk_gen_chunk_salt(
                         placed += 1u32
                     }
                 }
-                dx += 1i32
+                bi += 1u64
             }
-            dz += 1i32
         }
-        wy += 1i32
+        wi += 1u64
     }
     placed
 }
