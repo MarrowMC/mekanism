@@ -568,6 +568,135 @@ pub fn sample_mek_ore_at(seed: u64, x: i32, y: i32, z: i32) -> u16 {
     MEK_ORE_NONE
 }
 
+/// Number of `u64` words in a chunk's `Y = 48..=64` salt voxel bitmask (`17 * 16 * 16 / 64 = 68`).
+pub const MEK_SALT_MASK_WORDS: u64 = 68u64
+
+/// Lowest Overworld Y coordinate covered by `mek_chunk_salt_mask`.
+pub const MEK_SALT_MASK_MIN_Y: i32 = 48i32
+
+/// Highest Overworld Y coordinate covered by `mek_chunk_salt_mask`.
+pub const MEK_SALT_MASK_MAX_Y: i32 = 64i32
+
+@budget(max_heap_allocs: 0)
+priv fn mwc_higher_rule_claims(seed: u64, before_idx: u64, x: i32, y: i32, z: i32) -> bool {
+    let i: u64 = 0u64
+    while i < before_idx {
+        let rule: MekOreRule = MEK_ORE_RULES[i]
+        if mwc_rule_hits_voxel(seed, rule, x, y, z) {
+            return mwc_resolve_variant(seed, x, y, z, rule) != MEK_ORE_SALT
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Computes the exact `Y = 48..=64` salt-voxel bitmask for chunk `(cx, cz)` by enumerating only
+/// the 3x3 neighbor chunks' deterministic salt disks (18 candidates total) instead of calling
+/// `sample_mek_ore_at` on all 4,352 voxels.
+///
+/// Bit `((y - 48) << 8) | ((z & 15) << 4) | (x & 15)` is set in `out` if and only if
+/// `sample_mek_ore_at(seed, x, y, z) == MEK_ORE_SALT` (including higher-priority ore rule
+/// precedence and `i32` boundary chunks). Returns the count of unique salt voxels set, or `0`
+/// when `cx`/`cz` lies outside `[-134_217_728, 134_217_727]`.
+@budget(max_heap_allocs: 0)
+pub fn mek_chunk_salt_mask(seed: u64, cx: i32, cz: i32, mut out: [u64; 68]) -> u32 {
+    let zi: u64 = 0u64
+    while zi < MEK_SALT_MASK_WORDS {
+        out[zi] = 0u64
+        zi += 1u64
+    }
+    if cx < -134_217_728i32 || cx > 134_217_727i32 || cz < -134_217_728i32 || cz > 134_217_727i32 {
+        return 0u32
+    }
+    let seen: [u64; 68] = [0u64; 68]
+    let cxi: i64 = cx.to_i64()
+    let czi: i64 = cz.to_i64()
+    let base_x: i64 = cxi * 16i64
+    let base_z: i64 = czi * 16i64
+    let max_x: i64 = base_x + 15i64
+    let max_z: i64 = base_z + 15i64
+    let rad_y: i64 = MEK_SALT_HALF_HEIGHT.to_i64()
+    let r_span: u64 = (MEK_SALT_MAX_RADIUS - MEK_SALT_MIN_RADIUS).to_u64() + 1u64
+    let count: u32 = 0u32
+
+    let ri: u64 = 0u64
+    while ri < MEK_ORE_RULE_COUNT {
+        let rule: MekOreRule = MEK_ORE_RULES[ri]
+        if rule.block_id == MEK_ORE_SALT && (rule.placement is .Disk) && rule.tries_per_chunk > 0u8 {
+            let r_min_y: i32 = if rule.min_y > MEK_SALT_MASK_MIN_Y { rule.min_y } else { MEK_SALT_MASK_MIN_Y }
+            let r_max_y: i32 = if rule.max_y < MEK_SALT_MASK_MAX_Y { rule.max_y } else { MEK_SALT_MASK_MAX_Y }
+            let bound_y_lo: i64 = (if r_min_y > MEK_WORLD_MIN_Y { r_min_y } else { MEK_WORLD_MIN_Y }).to_i64()
+            let bound_y_hi: i64 = (if r_max_y < MEK_WORLD_MAX_Y { r_max_y } else { MEK_WORLD_MAX_Y }).to_i64()
+            let tries: u64 = rule.tries_per_chunk.to_u64()
+            let ncx: i64 = cxi - 1i64
+            while ncx <= cxi + 1i64 {
+                let ncz: i64 = czi - 1i64
+                while ncz <= czi + 1i64 {
+                    let base: u64 = mwc_chunk_key(seed, rule.salt, ncx, ncz)
+                    let t: u64 = 0u64
+                    while t < tries {
+                        let h0: u64 = mwc_mix64(base ^ t)
+                        let h1: u64 = mwc_mix64(h0)
+                        let vy: i64 = mwc_sample_y(rule, h0, h1).to_i64()
+                        let y_lo: i64 = if vy - rad_y > bound_y_lo { vy - rad_y } else { bound_y_lo }
+                        let y_hi: i64 = if vy + rad_y < bound_y_hi { vy + rad_y } else { bound_y_hi }
+                        if y_lo <= y_hi {
+                            let h2: u64 = mwc_mix64(h1)
+                            let ox: i64 = ncx * 16i64 + (h2 & 15u64).to_i64()
+                            let oz: i64 = ncz * 16i64 + ((h2 >> 4u64) & 15u64).to_i64()
+                            let r: i64 = MEK_SALT_MIN_RADIUS.to_i64() + ((h2 >> 8u64) % r_span).to_i64()
+                            let x_lo: i64 = if ox - r > base_x { ox - r } else { base_x }
+                            let x_hi: i64 = if ox + r < max_x { ox + r } else { max_x }
+                            let z_lo: i64 = if oz - r > base_z { oz - r } else { base_z }
+                            let z_hi: i64 = if oz + r < max_z { oz + r } else { max_z }
+                            if x_lo <= x_hi && z_lo <= z_hi {
+                                let r2: i64 = r * r
+                                let wz: i64 = z_lo
+                                while wz <= z_hi {
+                                    let dz: i64 = wz - oz
+                                    let dz2: i64 = dz * dz
+                                    let lz: u64 = (wz - base_z).to_u64()
+                                    let wx: i64 = x_lo
+                                    while wx <= x_hi {
+                                        let dx: i64 = wx - ox
+                                        if dx * dx + dz2 <= r2 {
+                                            let lx: u64 = (wx - base_x).to_u64()
+                                            let wxi: i32 = wx.to_i32()
+                                            let wzi: i32 = wz.to_i32()
+                                            let wy: i64 = y_lo
+                                            while wy <= y_hi {
+                                                let ly: u64 = (wy - MEK_SALT_MASK_MIN_Y.to_i64()).to_u64()
+                                                let bit: u64 = (ly << 8u64) | (lz << 4u64) | lx
+                                                let wi: u64 = bit >> 6u64
+                                                let bm: u64 = 1u64 << (bit & 63u64)
+                                                if (seen[wi] & bm) == 0u64 {
+                                                    seen[wi] = seen[wi] | bm
+                                                    if !mwc_higher_rule_claims(seed, ri, wxi, wy.to_i32(), wzi) {
+                                                        out[wi] = out[wi] | bm
+                                                        count += 1u32
+                                                    }
+                                                }
+                                                wy += 1i64
+                                            }
+                                        }
+                                        wx += 1i64
+                                    }
+                                    wz += 1i64
+                                }
+                            }
+                        }
+                        t += 1u64
+                    }
+                    ncz += 1i64
+                }
+                ncx += 1i64
+            }
+        }
+        ri += 1u64
+    }
+    count
+}
+
 // ---------------------------------------------------------------------------
 // 2. MekaSuit damage absorption and radiation shielding
 // ---------------------------------------------------------------------------
