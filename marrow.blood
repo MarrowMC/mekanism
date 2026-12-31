@@ -30,6 +30,7 @@ Mod {
         .CombatDamage,
         .ItemAction,
         .LivingDeath,
+        .PortIo,
     ]
     namespaces: ["mekanism", "mekanism_dir6", "mekanismgenerators"]
     deps: []

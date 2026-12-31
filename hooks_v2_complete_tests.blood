@@ -1102,10 +1102,21 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
     assert ep_e.access == marrow.PORT_ACCESS_INSERT && ep_i.access == marrow.PORT_ACCESS_INSERT
     assert ep_f.access == marrow.PORT_ACCESS_INSERT && ep_c.access == marrow.PORT_ACCESS_INSERT
 
-    // External mod pushes 5,000 FE, 12 meta-items, 100 fluid units, and 250 mB chemical into insert-only faces.
+    assert (ep_e.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32
+    // External mod pushes 5,000 FE (via dynamic `.PortIo`), 12 meta-items, 100 fluid units, and 250 mB chemical into insert-only faces.
+    marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
+    provide { marrow.SimHost(sim) } {
+        marrow.sim_set_port_io_request(sim, .Some(marrow.PortIoRequest {
+            op: marrow.PORT_IO_OP_INSERT, face: mesh.FACE_WEST, simulate: false, query_face: mesh.FACE_WEST,
+            dim: 0i32, x: 0i32, y: 64i32, z: 0i32, domain: marrow.PORT_DOMAIN_ENERGY,
+            resource_hash: fe_key, meta_id: 0u32, slot_start: 0u32, amount: 5_000i64,
+        }))
+        on_port_io()
+        let .Some(rep) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert rep.amount_or_total == 5_000i64
+    }
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
     provide { marrow.SimHost(sim) } {
-        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_key, 0u32, 5_000i64, false) == 5_000i64
         assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, ore.bits, 5u32, 12i64, false) == 12i64
         assert marrow.WorldWrite.port_insert(0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, 100i64, false) == 100i64
         assert marrow.WorldWrite.port_insert(0i32, 20i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL, steam.bits, 0u32, 250i64 * MHK_DROPLETS_PER_MB, false) == 250i64 * MHK_DROPLETS_PER_MB
@@ -1125,7 +1136,7 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
             mhk_test_put_live(h, move live)
         }
     }
-    assert mhvt_port_amount(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY) == 0i64
+    assert mhvt_port_amount(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY) == 5_000i64
     assert mhvt_port_amount(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM) == 0i64
     assert mhvt_port_amount(sim, 0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID) == 19i64
     assert mhvt_port_amount(sim, 0i32, 20i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL) == 0i64
@@ -1146,16 +1157,32 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
     }
     assert mhvt_port_amount(sim, 0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID) == 19i64
 
-    marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
+    // Full EnrichmentChamber rejects a new 1,200 FE dynamic insert; seed a legacy 1,200 FE saved buffer
+    // to verify save/reload preservation and neighbor return on break without duping mirrored energy.
+    marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
     provide { marrow.SimHost(sim) } {
-        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_key, 0u32, 1_200i64, false) == 1_200i64
+        marrow.sim_set_port_io_request(sim, .Some(marrow.PortIoRequest {
+            op: marrow.PORT_IO_OP_INSERT, face: mesh.FACE_WEST, simulate: false, query_face: mesh.FACE_WEST,
+            dim: 0i32, x: 0i32, y: 64i32, z: 0i32, domain: marrow.PORT_DOMAIN_ENERGY,
+            resource_hash: fe_key, meta_id: 0u32, slot_start: 0u32, amount: 1_200i64,
+        }))
+        on_port_io()
+        let .Some(frep) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert frep.amount_or_total == 0i64
+        let hs: u64 = mhvt_load_handle()
+        if mhk_test_claim_live(hs) is .Some(value) {
+            let live: MekLiveState = move value
+            let ek: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+            mhk_buf_list_push(mut live.port_saved_bufs, ek, fe_key, 0u32, 1_200i64)
+            mhk_test_put_live(hs, move live)
+        }
     }
 
     // on_world_save -> on_shutdown (must unregister ports and persist buffers) -> on_init -> on_world_load.
     marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
     provide { marrow.SimHost(sim) } {
         assert on_world_save()
-        // Push an extra 300 FE into a separate EnergyCube right before shutdown to verify shutdown reclaim!
+        // Push an extra 300 FE into a separate EnergyCube right before shutdown via `.PortIo` (marks dirty).
         let h: u64 = mhvt_load_handle()
         if mhk_test_claim_live(h) is .Some(value) {
             let live: MekLiveState = move value
@@ -1164,20 +1191,21 @@ test "mek_portbus_insert_only_drain_and_lifecycle_preservation" {
             live.dirty = false
             mhk_test_put_live(h, move live)
         }
-    }
-    marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_EXT)
-    provide { marrow.SimHost(sim) } {
-        assert marrow.WorldWrite.port_insert(0i32, 30i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_key, 0u32, 300i64, false) == 300i64
-    }
-    marrow.sim_set_active_mod_slot(sim, MHVT_SLOT_MEK)
-    provide { marrow.SimHost(sim) } {
+        marrow.sim_set_port_io_request(sim, .Some(marrow.PortIoRequest {
+            op: marrow.PORT_IO_OP_INSERT, face: mesh.FACE_WEST, simulate: false, query_face: mesh.FACE_WEST,
+            dim: 0i32, x: 30i32, y: 64i32, z: 0i32, domain: marrow.PORT_DOMAIN_ENERGY,
+            resource_hash: fe_key, meta_id: 0u32, slot_start: 0u32, amount: 300i64,
+        }))
+        on_port_io()
+        let .Some(crep) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert crep.amount_or_total == 300i64
         on_shutdown()
         assert marrow.sim_port_get(sim, marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)).is_none()
         assert marrow.sim_port_get(sim, marrow.port_endpoint_key(0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID)).is_none()
         on_init()
         assert on_world_load()
         assert mhvt_port_amount(sim, 0i32, 10i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID) == 19i64
-        assert mhvt_port_amount(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY) == 1_200i64
+        assert mhvt_port_amount(sim, 0i32, 0i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY) == ep_e.capacity
         let h2: u64 = mhvt_load_handle()
         if mhk_test_claim_live(h2) is .Some(value) {
             let live: MekLiveState = move value
