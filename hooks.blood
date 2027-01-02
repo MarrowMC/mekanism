@@ -103,7 +103,7 @@ priv const MHK_GEN_HOST_NONE: u8 = 0u8
 priv const MHK_GEN_HOST_STONE: u8 = 1u8
 priv const MHK_GEN_HOST_DEEPSLATE: u8 = 2u8
 priv const MHK_GEN_HOST_SALT_ONLY: u8 = 3u8
-priv const MHK_GEN_HOST_CACHE_CAP: u64 = 16u64
+priv const MHK_GEN_HOST_CACHE_CAP: u64 = 64u64
 priv const MHK_EV_DMG_KIND_MASK: u32 = 0x0Fu32
 priv const MHK_PLAYER_INV_SLOT_BASE: u16 = 1000u16
 priv const MHK_SALT_MIN_Y: i32 = 48i32
@@ -6054,6 +6054,17 @@ pub struct MekLiveState {
     priv chunk_gen_diorite_state: u32,
     priv chunk_gen_andesite_state: u32,
     priv chunk_gen_tuff_state: u32,
+    priv chunk_gen_ore_cache: [u32; 10],
+    priv chunk_gen_host_keys: [u32; 64],
+    priv chunk_gen_host_roles: [u8; 64],
+    priv chunk_gen_host_len: u64,
+    priv chunk_gen_host_cursor: u64,
+    priv chunk_gen_placements: Vec<MekOrePlacementBlock>,
+    priv chunk_gen_snap_buf: Vec<u8>,
+    priv chunk_gen_placed_bits: Vec<u64>,
+    priv chunk_gen_placed_words: Vec<u16>,
+    priv chunk_gen_write_coords: Vec<i32>,
+    priv chunk_gen_write_states: Vec<u32>,
     priv cardboard_box_state: u32,
     priv mod_block_def_ids: Map<u64, u32>,
     priv cardboard_saved_states: Map<world_pool.DimPos, u32>,
@@ -6176,6 +6187,17 @@ pub fn MekLiveState.new() -> MekLiveState {
         chunk_gen_diorite_state: 0u32,
         chunk_gen_andesite_state: 0u32,
         chunk_gen_tuff_state: 0u32,
+        chunk_gen_ore_cache: [0u32; 10],
+        chunk_gen_host_keys: [0u32; 64],
+        chunk_gen_host_roles: [0u8; 64],
+        chunk_gen_host_len: 0u64,
+        chunk_gen_host_cursor: 0u64,
+        chunk_gen_placements: Vec.new<MekOrePlacementBlock>(),
+        chunk_gen_snap_buf: Vec.new<u8>(),
+        chunk_gen_placed_bits: Vec.new<u64>(),
+        chunk_gen_placed_words: Vec.new<u16>(),
+        chunk_gen_write_coords: Vec.new<i32>(),
+        chunk_gen_write_states: Vec.new<u32>(),
         cardboard_box_state: 0u32,
         mod_block_def_ids: Map.new<u64, u32>(),
         cardboard_saved_states: Map.new<world_pool.DimPos, u32>(),
@@ -12840,9 +12862,6 @@ pub fn MekLiveState.chunk_gen(
     let placed: u32 = on_chunk_gen_ores(seed, dim, cx, cz, stone_state, deepslate_state)
     live.chunks_generated = live.chunks_generated + 1u64
     live.ores_placed_total = live.ores_placed_total + placed.to_u64()
-    if placed > 0u32 {
-        live.dirty = true
-    }
     placed
 }
 
@@ -18034,6 +18053,10 @@ pub fn mek_live_lookup_mcp1(meta_id: u32) -> Option<MekItemMcpData> needs { marr
     }
 }
 
+priv const MHK_GEN_SEC_COUNT: u64 = 24u64
+priv const MHK_GEN_PLACED_WORDS: u64 = 1536u64
+priv const MHK_GEN_SNAP_INIT_BYTES: u64 = 65536u64
+
 priv struct MhkGenHostCache {
     priv stone_id: u32,
     priv granite_id: u32,
@@ -18044,38 +18067,170 @@ priv struct MhkGenHostCache {
     priv sand_id: u32,
     priv gravel_id: u32,
     priv clay_id: u32,
-    priv keys: [u32; 16],
-    priv roles: [u8; 16],
+    priv keys: [u32; 64],
+    priv roles: [u8; 64],
     priv len: u64,
+    priv cursor: u64,
     priv recognized_any: bool,
 }
 
-priv fn mhk_gen_host_cache_new(
-    stone_id: u32,
-    granite_id: u32,
-    diorite_id: u32,
-    andesite_id: u32,
-    deep_id: u32,
-    tuff_id: u32,
-    sand_id: u32,
-    gravel_id: u32,
-    clay_id: u32,
-) -> MhkGenHostCache {
-    MhkGenHostCache {
-        stone_id: stone_id,
-        granite_id: granite_id,
-        diorite_id: diorite_id,
-        andesite_id: andesite_id,
-        deep_id: deep_id,
-        tuff_id: tuff_id,
-        sand_id: sand_id,
-        gravel_id: gravel_id,
-        clay_id: clay_id,
-        keys: [0u32; 16],
-        roles: [0u8; 16],
-        len: 0u64,
-        recognized_any: false,
+priv struct MhkGenChunkView {
+    priv has_snap: bool,
+    priv snap_len: u64,
+    priv top_y: i32,
+    priv secs: [Option<marrow.Mcs1Section>; 24],
+    /// Cached `WorldRead.is_loaded` for cardinal neighbors `[+X, -X, +Z, -Z]`: `0=unknown, 1=no, 2=yes`.
+    priv nbr_loaded: [u8; 4],
+}
+
+priv fn mhk_gen_load_chunk_view(dim: i32, cx: i32, cz: i32, mut buf: Vec<u8>) -> MhkGenChunkView needs { marrow.WorldRead } {
+    let empty_secs: [Option<marrow.Mcs1Section>; 24] = [.None; 24]
+    let flags: u32 = marrow.CHUNK_SNAPSHOT_NO_LIGHT | marrow.CHUNK_SNAPSHOT_NO_BIOMES
+    if buf.len() < MHK_GEN_SNAP_INIT_BYTES {
+        buf = Vec.filled<u8>(MHK_GEN_SNAP_INIT_BYTES, 0u8)
     }
+    let need: i64 = marrow.WorldRead.chunk_snapshot(dim, cx, cz, flags, mut buf.view_of_mut())
+    if need <= 0i64 || need.to_u64() > marrow.CHUNK_SNAPSHOT_MAX_BYTES {
+        return MhkGenChunkView { has_snap: false, snap_len: 0u64, top_y: MEK_WORLD_MAX_Y, secs: empty_secs, nbr_loaded: [0u8; 4] }
+    }
+    let got: u64 = need.to_u64()
+    if got > buf.len() {
+        buf = Vec.filled<u8>(got, 0u8)
+        let need2: i64 = marrow.WorldRead.chunk_snapshot(dim, cx, cz, flags, mut buf.view_of_mut())
+        if need2 <= 0i64 || need2.to_u64() > buf.len() {
+            return MhkGenChunkView { has_snap: false, snap_len: 0u64, top_y: MEK_WORLD_MAX_Y, secs: empty_secs, nbr_loaded: [0u8; 4] }
+        }
+        got = need2.to_u64()
+    }
+    let raw: [u8] = buf.view_of()[0u64..got]
+    let .Ok(rd) = marrow.Mcs1Reader.open(raw) else {
+        return MhkGenChunkView { has_snap: false, snap_len: 0u64, top_y: MEK_WORLD_MAX_Y, secs: empty_secs, nbr_loaded: [0u8; 4] }
+    }
+    let secs: [Option<marrow.Mcs1Section>; 24] = [.None; 24]
+    let top_y: i32 = MEK_WORLD_MIN_Y - 1i32
+    loop {
+        match rd.next_section(raw) {
+            .Ok(.Some(sec)) => {
+                let sy: i32 = sec.sy.to_i32()
+                if sy >= -4i32 && sy <= 19i32 {
+                    let is_air: bool = sec.is_uniform() && (sec.palette_entry(raw, 0u16) ?? 0u32) == 0u32
+                    if !is_air {
+                        secs[(sy + 4i32).to_u64()] = .Some(sec)
+                        let hi: i32 = (sy + 1i32) * 16i32 - 1i32
+                        if hi > top_y { top_y = hi }
+                    }
+                }
+            },
+            _ => break,
+        }
+    }
+    MhkGenChunkView { has_snap: true, snap_len: got, top_y: top_y, secs: secs, nbr_loaded: [0u8; 4] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mhk_gen_snap_state(cv: MhkGenChunkView, raw: [u8], lx: u32, y: i32, lz: u32) -> u32 {
+    if y < MEK_WORLD_MIN_Y || y > cv.top_y {
+        return 0u32
+    }
+    let ry: u32 = (y - MEK_WORLD_MIN_Y).to_u32()
+    let si: u64 = (ry >> 4u32).to_u64()
+    if si >= MHK_GEN_SEC_COUNT {
+        return 0u32
+    }
+    match cv.secs[si] {
+        .Some(sec) => sec.state_at(raw, lx, ry & 15u32, lz) ?? 0u32,
+        .None => 0u32,
+    }
+}
+
+priv fn mhk_gen_border_is_air(
+    mut cv: MhkGenChunkView,
+    dir_slot: u64,
+    dim: i32,
+    ncx: i32,
+    ncz: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+) -> bool needs { marrow.WorldRead } {
+    let st: u8 = cv.nbr_loaded[dir_slot]
+    if st == 0u8 {
+        st = if marrow.WorldRead.is_loaded(dim, ncx, ncz) { 2u8 } else { 1u8 }
+        cv.nbr_loaded[dir_slot] = st
+    }
+    if st != 2u8 {
+        return false
+    }
+    marrow.WorldRead.get_block(dim, nx, ny, nz) == 0u32
+}
+
+priv fn mhk_gen_discarded_by_air(
+    mut cv: MhkGenChunkView,
+    raw: [u8],
+    seed: u64,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    discard_air_bps: u16,
+) -> bool needs { marrow.WorldRead } {
+    if !mek_ore_air_discard_rolls_true(seed, x, y, z, discard_air_bps) {
+        return false
+    }
+    if !cv.has_snap {
+        return mek_ore_discarded_by_air(seed, dim, x, y, z, 10_000u16)
+    }
+    let lx: u32 = (x - cx * 16i32).to_u32()
+    let lz: u32 = (z - cz * 16i32).to_u32()
+    // Check in-chunk neighbors from the MCS1 snapshot first (zero FFI calls).
+    // Replacing stone/deepslate with ore never turns a block into air or vice versa.
+    if y < MEK_WORLD_MAX_Y && mhk_gen_snap_state(cv, raw, lx, y + 1i32, lz) == 0u32 { return true }
+    if y > MEK_WORLD_MIN_Y && mhk_gen_snap_state(cv, raw, lx, y - 1i32, lz) == 0u32 { return true }
+    if lx < 15u32 && mhk_gen_snap_state(cv, raw, lx + 1u32, y, lz) == 0u32 { return true }
+    if lx > 0u32 && mhk_gen_snap_state(cv, raw, lx - 1u32, y, lz) == 0u32 { return true }
+    if lz < 15u32 && mhk_gen_snap_state(cv, raw, lx, y, lz + 1u32) == 0u32 { return true }
+    if lz > 0u32 && mhk_gen_snap_state(cv, raw, lx, y, lz - 1u32) == 0u32 { return true }
+    // Only probe the host for out-of-chunk or vertical-boundary neighbors.
+    if y == MEK_WORLD_MAX_Y && marrow.WorldRead.get_block(dim, x, y + 1i32, z) == 0u32 { return true }
+    if y == MEK_WORLD_MIN_Y && marrow.WorldRead.get_block(dim, x, y - 1i32, z) == 0u32 { return true }
+    if lx == 15u32 && x < std.i32.MAX && mhk_gen_border_is_air(mut cv, 0u64, dim, cx + 1i32, cz, x + 1i32, y, z) { return true }
+    if lx == 0u32 && x > std.i32.MIN && mhk_gen_border_is_air(mut cv, 1u64, dim, cx - 1i32, cz, x - 1i32, y, z) { return true }
+    if lz == 15u32 && z < std.i32.MAX && mhk_gen_border_is_air(mut cv, 2u64, dim, cx, cz + 1i32, x, y, z + 1i32) { return true }
+    if lz == 0u32 && z > std.i32.MIN && mhk_gen_border_is_air(mut cv, 3u64, dim, cx, cz - 1i32, x, y, z - 1i32) { return true }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mhk_gen_is_placed(bits: [u64], lx: u32, y: i32, lz: u32) -> bool {
+    if y < MEK_WORLD_MIN_Y || y > MEK_WORLD_MAX_Y { return false }
+    let bi: u64 = ((y - MEK_WORLD_MIN_Y).to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
+    let wi: u64 = bi >> 6u64
+    wi < bits.len() && (bits[wi] & (1u64 << (bi & 63u64))) != 0u64
+}
+
+priv fn mhk_gen_mark_placed(mut bits: Vec<u64>, mut words: Vec<u16>, lx: u32, y: i32, lz: u32) {
+    if y < MEK_WORLD_MIN_Y || y > MEK_WORLD_MAX_Y { return }
+    let bi: u64 = ((y - MEK_WORLD_MIN_Y).to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
+    let wi: u64 = bi >> 6u64
+    if wi >= bits.len() { return }
+    let bm: u64 = 1u64 << (bi & 63u64)
+    if bits[wi] == 0u64 {
+        words.push(wi.to_u16())
+    }
+    bits[wi] = bits[wi] | bm
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mhk_gen_clear_placed(mut bits: Vec<u64>, mut words: Vec<u16>) {
+    let i: u64 = 0u64
+    while i < words.len() {
+        let wi: u64 = words[i].to_u64()
+        if wi < bits.len() { bits[wi] = 0u64 }
+        i += 1u64
+    }
+    words.clear()
 }
 
 priv fn mhk_classify_gen_host(
@@ -18109,7 +18264,9 @@ priv fn mhk_classify_gen_host(
     let i: u64 = 0u64
     while i < cache.len {
         if cache.keys[i] == host {
-            return cache.roles[i]
+            let r: u8 = cache.roles[i]
+            if r != MHK_GEN_HOST_NONE { cache.recognized_any = true }
+            return r
         }
         i += 1u64
     }
@@ -18165,10 +18322,18 @@ priv fn mhk_classify_gen_host(
     if role != MHK_GEN_HOST_NONE {
         cache.recognized_any = true
     }
-    if cache.len < MHK_GEN_HOST_CACHE_CAP {
-        cache.keys[cache.len] = host
-        cache.roles[cache.len] = role
-        cache.len += 1u64
+    // Only cache resolved block states so unregistered IDs (full_len <= 0) never poison later lookups.
+    if full_len > 0i64 {
+        if cache.len < MHK_GEN_HOST_CACHE_CAP {
+            cache.keys[cache.len] = host
+            cache.roles[cache.len] = role
+            cache.len += 1u64
+        } else {
+            let slot: u64 = cache.cursor & (MHK_GEN_HOST_CACHE_CAP - 1u64)
+            cache.keys[slot] = host
+            cache.roles[slot] = role
+            cache.cursor = (slot + 1u64) & (MHK_GEN_HOST_CACHE_CAP - 1u64)
+        }
     }
     role
 }
@@ -18200,12 +18365,14 @@ priv fn mhk_resolve_gen_ore_state(
     if cached != 0u32 {
         return cached
     }
-    let resolved: u32 = match marrow.Data.find_def_id(tbl, content.id_hash(MEK_NS, path)) {
-        .Some(id) => marrow.mod_block_state(id),
+    match marrow.Data.find_def_id(tbl, content.id_hash(MEK_NS, path)) {
+        .Some(id) => {
+            let resolved: u32 = marrow.mod_block_state(id)
+            ore_cache[slot] = resolved
+            resolved
+        },
         .None => marrow.mod_block_state(mek_ore_block_state_id(matched_ore)),
     }
-    ore_cache[slot] = resolved
-    resolved
 }
 
 priv fn mhk_gen_chunk_ores(
@@ -18214,33 +18381,55 @@ priv fn mhk_gen_chunk_ores(
     dim: i32,
     cx: i32,
     cz: i32,
+    mut cv: MhkGenChunkView,
+    snap_raw: [u8],
     mut cache: MhkGenHostCache,
-) -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
-    if dim != 0i32 {
+    mut ore_cache: [u32; 10],
+    mut placements: Vec<MekOrePlacementBlock>,
+    mut placed_bits: Vec<u64>,
+    mut placed_words: Vec<u16>,
+    mut write_coords: Vec<i32>,
+    mut write_states: Vec<u32>,
+) -> u32 needs { marrow.WorldRead, marrow.Data } {
+    if dim != 0i32 || (cv.has_snap && cv.top_y < MEK_WORLD_MIN_Y) {
         return 0u32
     }
-    let placements: Vec<MekOrePlacementBlock> = Vec.with_capacity<MekOrePlacementBlock>(256u64)
-    let _: u32 = mek_chunk_gen_veins(seed, dim, cx, cz, mut placements)
-    let ore_cache: [u32; 10] = [0u32; 10]
-    let placed: u32 = 0u32
+    placements.clear()
+    let max_y: i32 = if cv.has_snap { cv.top_y } else { MEK_WORLD_MAX_Y }
+    let _: u32 = mek_chunk_gen_veins_clipped(seed, dim, cx, cz, max_y, mut placements)
+    let base_x: i32 = cx * 16i32
+    let base_z: i32 = cz * 16i32
+    let queued: u32 = 0u32
     let i: u64 = 0u64
     while i < placements.len() {
         let p: MekOrePlacementBlock = placements[i]
-        let host: u32 = marrow.WorldRead.get_block(dim, p.x, p.y, p.z)
-        let role: u8 = mhk_classify_gen_host(host, mut cache)
-        if role == MHK_GEN_HOST_STONE || role == MHK_GEN_HOST_DEEPSLATE {
-            if !mek_ore_discarded_by_air(seed, dim, p.x, p.y, p.z, p.discard_air_bps) {
-                let matched_ore: u16 = mek_ore_replace_host(p.ore_id, role == MHK_GEN_HOST_DEEPSLATE)
-                let state_id: u32 = mhk_resolve_gen_ore_state(tbl, matched_ore, mut ore_cache)
-                if state_id != 0u32 {
-                    marrow.WorldWrite.set_block(dim, p.x, p.y, p.z, state_id)
-                    placed += 1u32
+        let lx: u32 = (p.x - base_x).to_u32()
+        let lz: u32 = (p.z - base_z).to_u32()
+        if !mhk_gen_is_placed(placed_bits.view_of(), lx, p.y, lz) {
+            let host: u32 = if cv.has_snap {
+                mhk_gen_snap_state(cv, snap_raw, lx, p.y, lz)
+            } else {
+                marrow.WorldRead.get_block(dim, p.x, p.y, p.z)
+            }
+            let role: u8 = mhk_classify_gen_host(host, mut cache)
+            if role == MHK_GEN_HOST_STONE || role == MHK_GEN_HOST_DEEPSLATE {
+                if !mhk_gen_discarded_by_air(mut cv, snap_raw, seed, dim, cx, cz, p.x, p.y, p.z, p.discard_air_bps) {
+                    let matched_ore: u16 = mek_ore_replace_host(p.ore_id, role == MHK_GEN_HOST_DEEPSLATE)
+                    let state_id: u32 = mhk_resolve_gen_ore_state(tbl, matched_ore, mut ore_cache)
+                    if state_id != 0u32 {
+                        mhk_gen_mark_placed(mut placed_bits, mut placed_words, lx, p.y, lz)
+                        write_coords.push(p.x)
+                        write_coords.push(p.y)
+                        write_coords.push(p.z)
+                        write_states.push(state_id)
+                        queued += 1u32
+                    }
                 }
             }
         }
         i += 1u64
     }
-    placed
+    queued
 }
 
 priv fn mhk_gen_chunk_salt(
@@ -18250,9 +18439,15 @@ priv fn mhk_gen_chunk_salt(
     cx: i32,
     cz: i32,
     salt_id: u32,
+    cv: MhkGenChunkView,
+    snap_raw: [u8],
     mut cache: MhkGenHostCache,
-) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
-    if dim != 0i32 || salt_id == 0u32 {
+    mut placed_bits: Vec<u64>,
+    mut placed_words: Vec<u16>,
+    mut write_coords: Vec<i32>,
+    mut write_states: Vec<u32>,
+) -> u32 needs { marrow.WorldRead } {
+    if dim != 0i32 || salt_id == 0u32 || (cv.has_snap && cv.top_y < MHK_SALT_MIN_Y) {
         return 0u32
     }
     if cx < -134_217_728i32 || cx > 134_217_727i32 || cz < -134_217_728i32 || cz > 134_217_727i32 {
@@ -18262,7 +18457,7 @@ priv fn mhk_gen_chunk_salt(
     if mek_chunk_salt_mask(seed, cx, cz, mut mask) == 0u32 {
         return 0u32
     }
-    let placed: u32 = 0u32
+    let queued: u32 = 0u32
     let base_x: i32 = cx * 16i32
     let base_z: i32 = cz * 16i32
     let wi: u64 = 0u64
@@ -18274,13 +18469,25 @@ priv fn mhk_gen_chunk_salt(
                 if (word & (1u64 << bi)) != 0u64 {
                     let idx: u64 = (wi << 6u64) | bi
                     let wy: i32 = MHK_SALT_MIN_Y + (idx >> 8u64).to_i32()
-                    let wz: i32 = base_z + ((idx >> 4u64) & 15u64).to_i32()
-                    let wx: i32 = base_x + (idx & 15u64).to_i32()
-                    let host: u32 = marrow.WorldRead.get_block(dim, wx, wy, wz)
-                    let role: u8 = mhk_classify_gen_host(host, mut cache)
-                    if role == MHK_GEN_HOST_STONE || role == MHK_GEN_HOST_SALT_ONLY {
-                        marrow.WorldWrite.set_block(dim, wx, wy, wz, salt_id)
-                        placed += 1u32
+                    let lz: u32 = ((idx >> 4u64) & 15u64).to_u32()
+                    let lx: u32 = (idx & 15u64).to_u32()
+                    let wz: i32 = base_z + lz.to_i32()
+                    let wx: i32 = base_x + lx.to_i32()
+                    if !mhk_gen_is_placed(placed_bits.view_of(), lx, wy, lz) {
+                        let host: u32 = if cv.has_snap {
+                            mhk_gen_snap_state(cv, snap_raw, lx, wy, lz)
+                        } else {
+                            marrow.WorldRead.get_block(dim, wx, wy, wz)
+                        }
+                        let role: u8 = mhk_classify_gen_host(host, mut cache)
+                        if role == MHK_GEN_HOST_STONE || role == MHK_GEN_HOST_SALT_ONLY {
+                            mhk_gen_mark_placed(mut placed_bits, mut placed_words, lx, wy, lz)
+                            write_coords.push(wx)
+                            write_coords.push(wy)
+                            write_coords.push(wz)
+                            write_states.push(salt_id)
+                            queued += 1u32
+                        }
                     }
                 }
                 bi += 1u64
@@ -18288,7 +18495,7 @@ priv fn mhk_gen_chunk_salt(
         }
         wi += 1u64
     }
-    placed
+    queued
 }
 
 priv fn mhk_has_active_vibrator_near(st: MekModState, dim: i32, x: i32, z: i32) -> bool {
@@ -19062,19 +19269,45 @@ priv fn mhk_on_chunk_gen_body(mut live: MekLiveState, seed: u64, dim: i32, cx: i
         || live.chunk_gen_sand_state != 0u32
         || live.chunk_gen_gravel_state != 0u32
         || live.chunk_gen_clay_state != 0u32
-    let cache: MhkGenHostCache = mhk_gen_host_cache_new(
-        live.chunk_gen_stone_state,
-        live.chunk_gen_granite_state,
-        live.chunk_gen_diorite_state,
-        live.chunk_gen_andesite_state,
-        live.chunk_gen_deepslate_state,
-        live.chunk_gen_tuff_state,
-        live.chunk_gen_sand_state,
-        live.chunk_gen_gravel_state,
-        live.chunk_gen_clay_state,
+    let cache: MhkGenHostCache = MhkGenHostCache {
+        stone_id: live.chunk_gen_stone_state,
+        granite_id: live.chunk_gen_granite_state,
+        diorite_id: live.chunk_gen_diorite_state,
+        andesite_id: live.chunk_gen_andesite_state,
+        deep_id: live.chunk_gen_deepslate_state,
+        tuff_id: live.chunk_gen_tuff_state,
+        sand_id: live.chunk_gen_sand_state,
+        gravel_id: live.chunk_gen_gravel_state,
+        clay_id: live.chunk_gen_clay_state,
+        keys: live.chunk_gen_host_keys,
+        roles: live.chunk_gen_host_roles,
+        len: live.chunk_gen_host_len,
+        cursor: live.chunk_gen_host_cursor,
+        recognized_any: false,
+    }
+    if live.chunk_gen_placed_bits.len() < MHK_GEN_PLACED_WORDS {
+        live.chunk_gen_placed_bits = Vec.filled<u64>(MHK_GEN_PLACED_WORDS, 0u64)
+    }
+    live.chunk_gen_write_coords.clear()
+    live.chunk_gen_write_states.clear()
+    let cv: MhkGenChunkView = mhk_gen_load_chunk_view(dim, cx, cz, mut live.chunk_gen_snap_buf)
+    let snap_raw: [u8] = if cv.has_snap { live.chunk_gen_snap_buf.view_of()[0u64..cv.snap_len] } else { live.chunk_gen_snap_buf.view_of()[0u64..0u64] }
+    let _qo: u32 = mhk_gen_chunk_ores(
+        tbl, seed, dim, cx, cz, mut cv, snap_raw, mut cache, mut live.chunk_gen_ore_cache,
+        mut live.chunk_gen_placements, mut live.chunk_gen_placed_bits, mut live.chunk_gen_placed_words,
+        mut live.chunk_gen_write_coords, mut live.chunk_gen_write_states,
     )
-    let placed_ores: u32 = mhk_gen_chunk_ores(tbl, seed, dim, cx, cz, mut cache)
-    let placed_salt: u32 = mhk_gen_chunk_salt(tbl, seed, dim, cx, cz, live.chunk_gen_salt_state, mut cache)
+    let _qs: u32 = mhk_gen_chunk_salt(
+        tbl, seed, dim, cx, cz, live.chunk_gen_salt_state, cv, snap_raw, mut cache,
+        mut live.chunk_gen_placed_bits, mut live.chunk_gen_placed_words,
+        mut live.chunk_gen_write_coords, mut live.chunk_gen_write_states,
+    )
+    mhk_gen_clear_placed(mut live.chunk_gen_placed_bits, mut live.chunk_gen_placed_words)
+    let total: u32 = if !live.chunk_gen_write_states.is_empty() {
+        marrow.WorldWrite.set_blocks(dim, live.chunk_gen_write_coords.view_of(), live.chunk_gen_write_states.view_of())
+    } else {
+        0u32
+    }
     live.chunk_gen_stone_state = cache.stone_id
     live.chunk_gen_granite_state = cache.granite_id
     live.chunk_gen_diorite_state = cache.diorite_id
@@ -19084,14 +19317,16 @@ priv fn mhk_on_chunk_gen_body(mut live: MekLiveState, seed: u64, dim: i32, cx: i
     live.chunk_gen_sand_state = cache.sand_id
     live.chunk_gen_gravel_state = cache.gravel_id
     live.chunk_gen_clay_state = cache.clay_id
+    live.chunk_gen_host_keys = cache.keys
+    live.chunk_gen_host_roles = cache.roles
+    live.chunk_gen_host_len = cache.len
+    live.chunk_gen_host_cursor = cache.cursor
     if had_known || cache.recognized_any {
         live.chunks_generated = live.chunks_generated + 1u64
     }
-    let total: u32 = placed_ores + placed_salt
     if total > 0u32 {
+        // Telemetry-only counter (not serialized by save_world); do not dirty the save blob.
         live.ores_placed_total = live.ores_placed_total + total.to_u64()
-        live.dirty = true
-        marrow.Save.mark_dirty()
     }
     total
 }

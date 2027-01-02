@@ -1589,7 +1589,24 @@ pub fn mek_chunk_gen_veins(
     cz: i32,
     mut out: Vec<MekOrePlacementBlock>,
 ) -> u32 {
+    mek_chunk_gen_veins_clipped(seed, dim, cx, cz, MEK_WORLD_MAX_Y, mut out)
+}
+
+/// Same as `mek_chunk_gen_veins`, skipping rules and vein anchors strictly above `max_y_clip`
+/// (for example the top Y of the highest non-air section in the chunk's `MCS1` snapshot).
+/// Because every anchor is hashed independently from `(seed, rule.salt, ncx, ncz, t)`, outputs
+/// at or below `max_y_clip` are bit-for-bit identical to `mek_chunk_gen_veins`.
+pub fn mek_chunk_gen_veins_clipped(
+    seed: u64,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    max_y_clip: i32,
+    mut out: Vec<MekOrePlacementBlock>,
+) -> u32 {
+    let eff_max_y: i32 = if max_y_clip < MEK_WORLD_MAX_Y { max_y_clip } else { MEK_WORLD_MAX_Y }
     if dim != 0i32
+        || eff_max_y < MEK_WORLD_MIN_Y
         || cx < -134_217_728i32 || cx > 134_217_727i32
         || cz < -134_217_728i32 || cz > 134_217_727i32
     {
@@ -1603,7 +1620,7 @@ pub fn mek_chunk_gen_veins(
     let ri: u64 = 0u64
     while ri < MEK_ORE_RULE_COUNT {
         let rule: MekOreRule = MEK_ORE_RULES[ri]
-        if rule.placement is .Vein && rule.tries_per_chunk > 0u8 {
+        if rule.placement is .Vein && rule.tries_per_chunk > 0u8 && rule.min_y <= eff_max_y {
             let ncx: i64 = cx.to_i64() - 1i64
             while ncx <= cx.to_i64() + 1i64 {
                 let ncz: i64 = cz.to_i64() - 1i64
@@ -1615,51 +1632,52 @@ pub fn mek_chunk_gen_veins(
                         let h0: u64 = mwc_mix64(base ^ t)
                         let h1: u64 = mwc_mix64(h0)
                         let vy: i32 = mwc_sample_y(rule, h0, h1)
-                        let h2: u64 = mwc_mix64(h1)
-                        let vx: i64 = ncx * 16i64 + (h2 & 15u64).to_i64()
-                        let vz: i64 = ncz * 16i64 + ((h2 >> 4u64) & 15u64).to_i64()
-                        if vx + 1i64 >= min_wx && vx - 1i64 <= max_wx
-                            && vz + 1i64 >= min_wz && vz - 1i64 <= max_wz
-                            && vy + 1i32 >= MEK_WORLD_MIN_Y && vy - 1i32 <= MEK_WORLD_MAX_Y
-                        {
-                            let vhash: u64 = h2 >> 8u64
-                            let dy: i32 = -1i32
-                            while dy <= 1i32 {
-                                let wy: i32 = vy + dy
-                                if wy >= MEK_WORLD_MIN_Y && wy <= MEK_WORLD_MAX_Y
-                                    && wy >= rule.min_y && wy <= rule.max_y
-                                {
-                                    let dz: i32 = -1i32
-                                    while dz <= 1i32 {
-                                        let wz_i64: i64 = vz + dz.to_i64()
-                                        if wz_i64 >= min_wz && wz_i64 <= max_wz {
-                                            let wz: i32 = wz_i64.to_i32()
-                                            let dx: i32 = -1i32
-                                            while dx <= 1i32 {
-                                                let wx_i64: i64 = vx + dx.to_i64()
-                                                if wx_i64 >= min_wx && wx_i64 <= max_wx
-                                                    && mwc_vein_contains(dx, dy, dz, rule.vein_size, vhash)
-                                                {
-                                                    let wx: i32 = wx_i64.to_i32()
-                                                    let oid: u16 = mwc_resolve_variant(seed, wx, wy, wz, rule)
-                                                    if oid != MEK_ORE_NONE {
-                                                        out.push(MekOrePlacementBlock {
-                                                            x: wx
-                                                            y: wy
-                                                            z: wz
-                                                            ore_id: oid
-                                                            discard_air_bps: rule.discard_air_bps
-                                                        })
-                                                        added += 1u32
+                        if vy + 1i32 >= MEK_WORLD_MIN_Y && vy - 1i32 <= eff_max_y {
+                            let h2: u64 = mwc_mix64(h1)
+                            let vx: i64 = ncx * 16i64 + (h2 & 15u64).to_i64()
+                            let vz: i64 = ncz * 16i64 + ((h2 >> 4u64) & 15u64).to_i64()
+                            if vx + 1i64 >= min_wx && vx - 1i64 <= max_wx
+                                && vz + 1i64 >= min_wz && vz - 1i64 <= max_wz
+                            {
+                                let vhash: u64 = h2 >> 8u64
+                                let dy: i32 = -1i32
+                                while dy <= 1i32 {
+                                    let wy: i32 = vy + dy
+                                    if wy >= MEK_WORLD_MIN_Y && wy <= eff_max_y
+                                        && wy >= rule.min_y && wy <= rule.max_y
+                                    {
+                                        let dz: i32 = -1i32
+                                        while dz <= 1i32 {
+                                            let wz_i64: i64 = vz + dz.to_i64()
+                                            if wz_i64 >= min_wz && wz_i64 <= max_wz {
+                                                let wz: i32 = wz_i64.to_i32()
+                                                let dx: i32 = -1i32
+                                                while dx <= 1i32 {
+                                                    let wx_i64: i64 = vx + dx.to_i64()
+                                                    if wx_i64 >= min_wx && wx_i64 <= max_wx
+                                                        && mwc_vein_contains(dx, dy, dz, rule.vein_size, vhash)
+                                                    {
+                                                        let wx: i32 = wx_i64.to_i32()
+                                                        let oid: u16 = mwc_resolve_variant(seed, wx, wy, wz, rule)
+                                                        if oid != MEK_ORE_NONE {
+                                                            out.push(MekOrePlacementBlock {
+                                                                x: wx
+                                                                y: wy
+                                                                z: wz
+                                                                ore_id: oid
+                                                                discard_air_bps: rule.discard_air_bps
+                                                            })
+                                                            added += 1u32
+                                                        }
                                                     }
+                                                    dx += 1i32
                                                 }
-                                                dx += 1i32
                                             }
+                                            dz += 1i32
                                         }
-                                        dz += 1i32
                                     }
+                                    dy += 1i32
                                 }
-                                dy += 1i32
                             }
                         }
                         t += 1u64
@@ -1694,6 +1712,21 @@ priv fn mwc_touches_air(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow
         || (z > std.i32.MIN && mwc_neighbor_is_air(dim, cx, cz, x, y, z - 1i32))
 }
 
+/// Returns `true` when an ore at `(x, y, z)` rolls below `discard_air_bps` (so it should be
+/// discarded if and only if it touches air). Checking this before probing neighbors skips
+/// neighbor reads whenever the roll would keep the ore anyway.
+@budget(max_heap_allocs: 0)
+pub fn mek_ore_air_discard_rolls_true(seed: u64, x: i32, y: i32, z: i32, discard_air_bps: u16) -> bool {
+    if discard_air_bps == 0u16 {
+        return false
+    }
+    if discard_air_bps >= 10_000u16 {
+        return true
+    }
+    let h: u64 = mwc_coord_hash(seed, 0x4149_525F_4449_5343u64, x, y, z)
+    (h % 10_000u64).to_u16() < discard_air_bps
+}
+
 /// Returns `true` when an ore placement at `(dim, x, y, z)` should be discarded due to
 /// adjacent air (`state_id == 0`) according to `discard_air_bps` (`0..=10_000`) and `seed`.
 pub fn mek_ore_discarded_by_air(
@@ -1704,14 +1737,7 @@ pub fn mek_ore_discarded_by_air(
     z: i32,
     discard_air_bps: u16,
 ) -> bool needs { marrow.WorldRead } {
-    if discard_air_bps == 0u16 || !mwc_touches_air(dim, x, y, z) {
-        return false
-    }
-    if discard_air_bps >= 10_000u16 {
-        return true
-    }
-    let h: u64 = mwc_coord_hash(seed, 0x4149_525F_4449_5343u64, x, y, z)
-    (h % 10_000u64).to_u16() < discard_air_bps
+    mek_ore_air_discard_rolls_true(seed, x, y, z, discard_air_bps) && mwc_touches_air(dim, x, y, z)
 }
 
 /// Live `HOOK_CHUNK_GEN` 5-ore vein decorator for chunk `(cx, cz)`.
