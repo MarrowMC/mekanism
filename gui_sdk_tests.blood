@@ -808,7 +808,7 @@ test "mek_gui_sdk_backdrop_and_bright_badge_contrast" {
 }
 
 priv layer MgstNoSpriteUi(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>): marrow.Ui needs { marrow.Ui } {
-    fn sprite(_sprite_key: u64, _src: marrow.Rect, _dst: marrow.Rect, _tint: u32) -> bool {
+    fn sprite(_sprite_key: u64, _src: marrow.Rect, _dst: marrow.Rect, _tint: u32, _transform: u8) -> bool {
         false
     }
     ..

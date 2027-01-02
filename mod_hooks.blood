@@ -2697,6 +2697,7 @@ priv fn mmh_seed_builtin_recipe_index(mut ridx: MekRecipeIndex) {
     if ridx.next_recipe_id < min_next {
         ridx.next_recipe_id = min_next
     }
+    MekRecipeIndex.set_skip_builtin_compact(mut ridx, true)
 }
 
 priv fn mmh_ensure_recipes(mut st: MekModState) {
@@ -10647,10 +10648,10 @@ priv layer MmhUiCtxV2(s: std.sync.Shared<std.sync.Mutex<ui.UiContext>>): marrow.
             ui.glyph_run(mut ctx, id, content, kit_vanilla.snap_px(x), kit_vanilla.snap_px(y), font_page, mmh_safe_scale(scale), rgba, flags)
         })
     }
-    fn item(id: str, stack: marrow.ItemView, r: marrow.Rect) {
+    fn item(id: str, stack: marrow.ItemView, r: marrow.Rect, tint_rgba: u32, flags: u8) {
         let sr: marrow.Rect = kit_vanilla.snap_rect(r)
         std.sync.Shared.with_mutex<ui.UiContext, ()>(s, |mut ctx: ui.UiContext| {
-            ui.item(mut ctx, id, stack, sr)
+            ui.item_ex(mut ctx, id, stack, sr, tint_rgba, flags)
         })
     }
     fn r#region(id: str, r: marrow.Rect, exclude_hud: bool) {
@@ -10659,10 +10660,10 @@ priv layer MmhUiCtxV2(s: std.sync.Shared<std.sync.Mutex<ui.UiContext>>): marrow.
             ui.ui_region(mut ctx, id, sr, exclude_hud)
         })
     }
-    fn sprite(sprite_key: u64, src: marrow.Rect, dst: marrow.Rect, tint: u32) -> bool {
+    fn sprite(sprite_key: u64, src: marrow.Rect, dst: marrow.Rect, tint: u32, transform: u8) -> bool {
         let sr: marrow.Rect = kit_vanilla.snap_rect(dst)
         std.sync.Shared.with_mutex<ui.UiContext, bool>(s, |mut ctx: ui.UiContext| -> bool {
-            ui.draw_sprite_subrect(mut ctx, sprite_key, src.x, src.y, src.w, src.h, sr, tint)
+            ui.draw_sprite_subrect_ex(mut ctx, sprite_key, src.x, src.y, src.w, src.h, sr, tint, transform)
         })
     }
     fn nine_slice(_sprite_id: u32, r: marrow.Rect, _scale: f32, tile_center: bool, tint: u32) {
@@ -10765,7 +10766,7 @@ priv layer MmhUiCtxV2(s: std.sync.Shared<std.sync.Mutex<ui.UiContext>>): marrow.
             ui.is_hovered(ctx, sr)
         })
     }
-    fn slot(id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
+    fn slot(id: str, stack: marrow.ItemView, r: marrow.Rect, _flags: u8) -> marrow.SlotAction {
         let sr: marrow.Rect = kit_vanilla.snap_rect(r)
         std.sync.Shared.with_mutex<ui.UiContext, marrow.SlotAction>(s, |mut ctx: ui.UiContext| -> marrow.SlotAction {
             ui.slot(mut ctx, id, stack, sr)

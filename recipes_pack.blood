@@ -2089,6 +2089,7 @@ pub struct MekRecipeIndex {
     /// Cached `xxh64("mekanism:chemical", 0)` registry hash for zero-alloc chemical tag queries.
     pub chemical_reg_hash: u64,
     priv recipe_id_exhausted: bool,
+    priv skip_builtin_compact: bool,
 }
 
 /// Creates an empty `MekRecipeIndex` ready for `load_mtag`, `load_mrcp`, or `load_clot`.
@@ -2123,7 +2124,14 @@ pub fn MekRecipeIndex.new() -> MekRecipeIndex {
         custom_tags_loaded: 0u32,
         chemical_reg_hash: chem_reg,
         recipe_id_exhausted: false,
+        skip_builtin_compact: false,
     }
+}
+
+/// Marks whether `load_mrcp` should skip compact `MRC2` entries matching already-seeded
+/// built-in `mekanism:builtin/<id>` recipes (preserving runtime `CHEM_*`/`FLUID_*` keys).
+pub fn MekRecipeIndex.set_skip_builtin_compact(mut idx: MekRecipeIndex, skip: bool) {
+    idx.skip_builtin_compact = skip
 }
 
 /// Rebuilds CSR lookup indices for `idx.index` and all six tag stores.
@@ -3389,15 +3397,23 @@ priv fn mrp_l_copy_view_slots(
         let slot_idx: u32 = rec.in_off + ii
         if craft.MrcpView.ingredient_at(view, raw, slot_idx) is .Some(ming) {
             let raw_h: u64 = ming.key_or_tag
+            let rk: u8 = if ming.is_tag {
+                content.RES_KIND_ITEM
+            } else if !fold_hashes {
+                mrp_l_res_kind_from_bits(raw_h)
+            } else if craft.MrcpView.ingredient_alt_typed_at(view, raw, slot_idx, 0u16) is .Some(ti) {
+                match ti.kind {
+                    .Fluid => content.RES_KIND_FLUID,
+                    .Chemical => content.RES_KIND_CHEMICAL,
+                    _ => content.RES_KIND_ITEM,
+                }
+            } else {
+                content.RES_KIND_ITEM
+            }
             let key_bits: u64 = if !fold_hashes || ming.is_tag {
                 raw_h
             } else {
-                mrp_l_hash_to_bits(content.RES_KIND_ITEM, raw_h)
-            }
-            let rk: u8 = if !fold_hashes && !ming.is_tag {
-                mrp_l_res_kind_from_bits(key_bits)
-            } else {
-                content.RES_KIND_ITEM
+                mrp_l_hash_to_bits(rk, raw_h)
             }
             let cnt: i64 = if raw_h == 0u64 && ming.count <= 0i64 {
                 0i64
@@ -3415,10 +3431,10 @@ priv fn mrp_l_copy_view_slots(
                         while ai < dslot.atom_len.to_u32() {
                             if datapack.mrcp2_atom_at(raw, dslot.atom_off + ai) is .Some(da) {
                                 let is_t: bool = datapack.atom_kind_from_code(da.kind) is .Some(.Tag)
-                                let ark: u8 = if datapack.atom_kind_from_code(da.kind) is .Some(.Fluid) {
-                                    content.RES_KIND_FLUID
-                                } else {
-                                    content.RES_KIND_ITEM
+                                let ark: u8 = match datapack.atom_kind_from_code(da.kind) {
+                                    .Some(.Fluid) => content.RES_KIND_FLUID,
+                                    .Some(.Chemical) => content.RES_KIND_CHEMICAL,
+                                    _ => content.RES_KIND_ITEM,
                                 }
                                 let abits: u64 = if is_t { da.id_hash } else { mrp_l_hash_to_bits(ark, da.id_hash) }
                                 idx.ing_atoms.push(MekIngredientAtom {
@@ -3478,17 +3494,21 @@ priv fn mrp_l_copy_view_slots(
     let oi: u32 = 0u32
     let out_len: u32 = rec.out_len.to_u32()
     while oi < out_len {
-        if craft.MrcpView.output_at(view, raw, rec.out_off + oi) is .Some(o) {
+        if craft.MrcpView.output_typed_at(view, raw, rec.out_off + oi) is .Some(o) {
             let raw_h: u64 = o.key
+            let rk: u8 = if !fold_hashes {
+                mrp_l_res_kind_from_bits(raw_h)
+            } else {
+                match o.kind {
+                    .Fluid => content.RES_KIND_FLUID,
+                    .Chemical => content.RES_KIND_CHEMICAL,
+                    _ => content.RES_KIND_ITEM,
+                }
+            }
             let key_bits: u64 = if !fold_hashes {
                 raw_h
             } else {
-                mrp_l_hash_to_bits(content.RES_KIND_ITEM, raw_h)
-            }
-            let rk: u8 = if !fold_hashes {
-                mrp_l_res_kind_from_bits(key_bits)
-            } else {
-                content.RES_KIND_ITEM
+                mrp_l_hash_to_bits(rk, raw_h)
             }
             let cnt: i64 = if o.count <= 0i64 { 1i64 } else { o.count }
             idx.typed_outputs.push(MekResourceStack {
@@ -3508,6 +3528,7 @@ priv fn mrp_l_decode_custom_payload(
     view: craft.MrcpView,
     raw: [u8],
     rec: craft.MrcpRecipe,
+    rec_idx: u32,
     rid: u32,
     pay: [u8],
     mut idx: MekRecipeIndex,
@@ -3527,6 +3548,7 @@ priv fn mrp_l_decode_custom_payload(
     let mult_x1000: u32 = MRP_IDX_DEFAULT_MULT_X1000
     let dur: u32 = rec.duration_ticks
     let energy_cost: i64 = if rec.energy_cost < 0i64 { 0i64 } else { rec.energy_cost }
+    let energy_is_per_tick: bool = craft.MrcpView.recipe_is_energy_per_tick(view, raw, rec_idx)
     let pat_idx: u32 = MEK_NO_INDEX
     let rot_idx: u32 = MEK_NO_INDEX
     let ok: bool = false
@@ -3559,6 +3581,7 @@ priv fn mrp_l_decode_custom_payload(
         }
         if e_raw >= 0i64 {
             energy_cost = e_raw
+            energy_is_per_tick = false
         }
 
         match kind {
@@ -3814,6 +3837,10 @@ priv fn mrp_l_decode_custom_payload(
         return .None
     }
 
+    if energy_is_per_tick && dur > 0u32 && energy_cost > 0i64 {
+        let max_pt: i64 = std.i64.MAX / dur.to_i64()
+        energy_cost = if energy_cost > max_pt { std.i64.MAX } else { energy_cost * dur.to_i64() }
+    }
     let mtype: u32 = mek_recipe_kind_machine_type(kind)
     let ckind: craft.RecipeKind = mek_recipe_kind_to_craft_kind(kind)
     let _: u32 = craft.RecipeIndex.add_recipe(
@@ -3948,6 +3975,14 @@ pub fn MekRecipeIndex.load_mrcp(
         }
         ei += 1u64
     }
+    let builtin_hashes: Map<u64, bool> = Map.new<u64, bool>()
+    if is_compact && idx.skip_builtin_compact {
+        let bi: u64 = 0u64
+        while bi < en {
+            builtin_hashes.insert(mek_builtin_recipe_id_hash(idx.index.recipes[bi].id), true)
+            bi += 1u64
+        }
+    }
     let ins_buf: Vec<craft.Ingredient> = Vec.with_capacity<craft.Ingredient>(16u64)
     let outs_buf: Vec<craft.Output> = Vec.with_capacity<craft.Output>(8u64)
 
@@ -3955,6 +3990,15 @@ pub fn MekRecipeIndex.load_mrcp(
     while ri < cnt {
         ins_buf.clear()
         outs_buf.clear()
+        if is_compact && idx.skip_builtin_compact {
+            if craft.MrcpView.recipe_id_hash(view, raw, ri) is .Some(rh) {
+                if builtin_hashes.contains(rh) {
+                    report.loaded_recipes += 1u32
+                    ri += 1u32
+                    continue
+                }
+            }
+        }
         let .Some(rec) = craft.MrcpView.recipe_at(view, raw, ri) else {
             report.dropped_recipes += 1u32
             idx.total_dropped = mrp_sat_add_u32(idx.total_dropped, 1u32)
@@ -3970,7 +4014,7 @@ pub fn MekRecipeIndex.load_mrcp(
                 continue
             }
             let pay: [u8] = craft.MrcpView.recipe_payload_bytes(view, raw, ri)
-            match mrp_l_decode_custom_payload(view, raw, rec, rid, pay, mut idx, mut ins_buf, mut outs_buf) {
+            match mrp_l_decode_custom_payload(view, raw, rec, ri, rid, pay, mut idx, mut ins_buf, mut outs_buf) {
                 .Some(kind) => {
                     mrp_l_advance_next_id(mut idx, rid)
                     if !has_any || rid > max_id {
@@ -4046,6 +4090,10 @@ pub fn MekRecipeIndex.load_mrcp(
                 rec.machine_type
             }
             let energy_cost: i64 = if rec.energy_cost < 0i64 { 0i64 } else { rec.energy_cost }
+            if is_compact && craft.MrcpView.recipe_is_energy_per_tick(view, raw, ri) && rec.duration_ticks > 0u32 && energy_cost > 0i64 {
+                let max_pt: i64 = std.i64.MAX / rec.duration_ticks.to_i64()
+                energy_cost = if energy_cost > max_pt { std.i64.MAX } else { energy_cost * rec.duration_ticks.to_i64() }
+            }
             let _: u32 = craft.RecipeIndex.add_recipe(
                 mut idx.index,
                 rid,
