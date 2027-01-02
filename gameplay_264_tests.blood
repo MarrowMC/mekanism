@@ -492,6 +492,114 @@ test "gameplay_264_chunk_gen_worldread_and_border_air_guard" {
     }
 }
 
+priv fn mgp264_fill_chunk_78(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } {
+        let y: i32 = -16i32
+        while y <= 63i32 {
+            let sid: u32 = if y < 0i32 { 200u32 } else if y == 63i32 { 300u32 } else { 1u32 }
+            let z: i32 = 0i32
+            while z < 16i32 {
+                let x: i32 = 0i32
+                while x < 16i32 {
+                    marrow.WorldWrite.set_block(0i32, x, y, z, sid)
+                    x += 1i32
+                }
+                z += 1i32
+            }
+            y += 1i32
+        }
+    }
+}
+
+test "issue_78_chunk_gen_snapshot_parity_caches_and_no_save_dirty" {
+    let seed: u64 = 0x1234_5678_9ABC_DEF0u64
+    let full_veins: Vec<MekOrePlacementBlock> = Vec.new<MekOrePlacementBlock>()
+    let _: u32 = mek_chunk_gen_veins(seed, 0i32, 0i32, 0i32, mut full_veins)
+    let clipped: Vec<MekOrePlacementBlock> = Vec.new<MekOrePlacementBlock>()
+    let _: u32 = mek_chunk_gen_veins_clipped(seed, 0i32, 0i32, 0i32, 63i32, mut clipped)
+    let expect_le63: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < full_veins.len() {
+        if full_veins[vi].y <= 63i32 {
+            assert clipped[expect_le63] == full_veins[vi]
+            expect_le63 += 1u64
+        }
+        vi += 1u64
+    }
+    assert clipped.len() == expect_le63 && clipped.len() > 0u64 && clipped.len() < full_veins.len()
+
+    // Loaded-chunk MCS1 snapshot path matches unloaded fallback path and never marks Save dirty.
+    let sim_a = marrow.sim_new()
+    defer marrow.sim_close(move sim_a)
+    let sim_b = marrow.sim_new()
+    defer marrow.sim_close(move sim_b)
+    let no_boxes: [f32; 0] = []
+    marrow.sim_register_block_state(sim_a, 1u32, "minecraft:stone", true, 0u32, 1.5f32, no_boxes)
+    marrow.sim_register_block_state(sim_a, 200u32, "minecraft:deepslate[axis=y]", true, 0u32, 3.0f32, no_boxes)
+    marrow.sim_register_block_state(sim_a, 300u32, "minecraft:dirt", true, 0u32, 0.5f32, no_boxes)
+    marrow.sim_register_block_state(sim_b, 1u32, "minecraft:stone", true, 0u32, 1.5f32, no_boxes)
+    marrow.sim_register_block_state(sim_b, 200u32, "minecraft:deepslate[axis=y]", true, 0u32, 3.0f32, no_boxes)
+    marrow.sim_register_block_state(sim_b, 300u32, "minecraft:dirt", true, 0u32, 0.5f32, no_boxes)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_a, |mut st: marrow.SimState| { st.rng_seed = seed })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_b, |mut st: marrow.SimState| { st.rng_seed = seed })
+    marrow.sim_set_chunk_loaded(sim_a, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim_b, 0i32, 0i32, 0i32, false)
+
+    mgp264_fill_chunk_78(sim_a)
+    mgp264_fill_chunk_78(sim_b)
+
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 7u16; ev.dim = 0i32; ev.cx = 0i32; ev.cz = 0i32
+    marrow.sim_set_event_context(sim_a, ev)
+    marrow.sim_set_event_context(sim_b, ev)
+
+    let placed_a: u32 = provide { marrow.SimHost(sim_a) } {
+        mek_reset_live_state()
+        on_init()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_a, |mut st: marrow.SimState| { st.save_dirty = false })
+        let n: u32 = on_chunk_gen()
+        let snap = mek_live_state_snapshot()
+        assert !snap.dirty && snap.ores_placed_total == n.to_u64() && snap.chunks_generated == 1u64
+        // Empty loaded chunk above -64 returns 0 without marking dirty.
+        marrow.sim_set_chunk_loaded(sim_a, 0i32, 5i32, 5i32, true)
+        let ev2: marrow.EventContext = marrow.event_context_empty()
+        ev2.hook_id = 7u16; ev2.dim = 0i32; ev2.cx = 5i32; ev2.cz = 5i32
+        marrow.sim_set_event_context(sim_a, ev2)
+        assert on_chunk_gen() == 0u32
+        assert !mek_live_state_snapshot().dirty
+        on_shutdown()
+        n
+    }
+    let dirty_a: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim_a, |mut st: marrow.SimState| -> bool { st.save_dirty })
+    assert !dirty_a && placed_a > 0u32
+
+    let placed_b: u32 = provide { marrow.SimHost(sim_b) } {
+        mek_reset_live_state()
+        on_init()
+        let n: u32 = on_chunk_gen()
+        on_shutdown()
+        n
+    }
+    assert placed_a == placed_b
+
+    // Verify every block in the decorated band matches bit-for-bit.
+    let y: i32 = -16i32
+    while y <= 63i32 {
+        let z: i32 = 0i32
+        while z < 16i32 {
+            let x: i32 = 0i32
+            while x < 16i32 {
+                let ba: u32 = provide { marrow.SimHost(sim_a) } { marrow.WorldRead.get_block(0i32, x, y, z) }
+                let bb: u32 = provide { marrow.SimHost(sim_b) } { marrow.WorldRead.get_block(0i32, x, y, z) }
+                assert ba == bb
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+}
+
 test "gameplay_264_combat_victim_key_e_local_pid_and_mrc2_init" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
