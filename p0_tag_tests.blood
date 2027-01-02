@@ -262,10 +262,18 @@ test "p0_ensure_recipes_5x_chem_chains_and_compact_clot" {
     assert craft.RecipeIndex.find_by_id(st.recipe_index.index, MEK_RECIPE_ID_ORE5X_BASE).is_some()
     assert craft.RecipeIndex.find_by_id(st.recipe_index.index, MEK_RECIPE_ID_CHEM_CHAIN_BASE).is_some()
 
-    // Signed default MRCP clot (430 recipes) loads without duplicating the 430 core+ore recipes.
-    let signed_clot: Vec<u8> = build_mekanism_mcnt_clot()
+    // Signed 128-byte MRCP clot (430 recipes) loads without duplicating the 430 core+ore recipes.
+    let signed_mrcp: Vec<u8> = build_mekanism_recipe_mrcp()
+    let signed_clot: Vec<u8> = build_mekanism_mcnt_clot_with_recipes(signed_mrcp.view_of(), MEK_RECIPE_COUNT_FULL_TOTAL)
     let .Some(srep) = mek_load_recipe_clot(mut st, signed_clot.view_of()) else { assert false; return }
     assert !srep.is_compact && srep.loaded_recipes == MEK_RECIPE_COUNT_FULL_TOTAL
+    assert MekRecipeIndex.recipe_count(st.recipe_index) == expected_builtin
+    assert st.recipe_index_has_clot
+
+    // Default compact MRC2 + MRCC clot (430 recipes) also loads without duplicating the 430 built-ins.
+    let def_clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let .Some(drep) = mek_load_recipe_clot(mut st, def_clot.view_of()) else { assert false; return }
+    assert drep.is_compact && drep.loaded_recipes == MEK_RECIPE_COUNT_FULL_TOTAL && drep.dropped_recipes == 0u32
     assert MekRecipeIndex.recipe_count(st.recipe_index) == expected_builtin
     assert st.recipe_index_has_clot
 

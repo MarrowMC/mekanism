@@ -149,7 +149,7 @@ priv layer MconsFaultWorldWrite(
         marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
     }
     fn mark_section_dirty(_dim: i32, _sx: i32, _sy: i32, _sz: i32) {}
-    fn open_screen(_player_id: u32, _screen_id: u16, _dim: i32, _x: i32, _y: i32, _z: i32) -> bool { true }
+    fn open_screen(_player_id: u32, _screen_id: u16, _dim: i32, _x: i32, _y: i32, _z: i32, _flags: u32) -> bool { true }
     fn port_register(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u64, _access: u8, _capacity: i64) -> bool { true }
     fn port_unregister(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u64) -> bool { true }
     fn port_insert(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u64, _rh: u64, _mid: u32, _amt: i64, _sim: bool) -> i64 { 0i64 }
@@ -169,7 +169,7 @@ priv layer MconsFaultWorldWrite(
     fn component_intern(meta_id: u32, payload: [u8]) -> bool {
         marrow.component_intern_args_valid(meta_id, payload.len())
     }
-    fn player_add_xp(_player_id: u32, _delta_points: i32) -> i32 { 0i32 }
+    fn player_add_xp(_player_id: u32, _delta_points: i32, _flags: u32) -> i32 { 0i32 }
     fn player_teleport(_player_id: u32, _dim: i32, _pos: marrow.Vec3d, _yaw: f32, _pitch: f32) -> bool { false }
     fn player_set_move(_player_id: u32, _flags: u32, _fly_speed: f32, _walk_mult: f32, _step_h: f32, _vx: f32, _vy: f32, _vz: f32) -> bool { false }
     fn entity_despawn(_id: ai.EntityId) -> bool { false }

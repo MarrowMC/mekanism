@@ -1,0 +1,611 @@
+namespace mekanism
+
+// Deterministic compact `MRCP` v2 (`MRC2`, 64-byte header) + trailing `MRCC` v1
+// category metadata exporter for Mekanism's 430 built-in core and 7-metal 5x
+// ore-processing recipes (`MEK_RECIPE_COUNT_FULL_TOTAL`).
+//
+// - Emits compact `MRC2` so `marrow pack` ships
+//   `assets/mekanism/data/marrow_recipe_graph.bin` and `marrow fuse` merges it
+//   into `.clot` Slot 11 (`SECT_RECIPE_GRAPH`) alongside datapack recipes and
+//   `MRCC` categories (including `--no-export-content` builds).
+// - Keeps `build_mekanism_recipe_mrcp()` intact for callers expecting the
+//   legacy 128-byte BLAKE3-signed `craft.MrcpBuilder` blob.
+// - Tags gas, slurry, and infuse-type atoms as `IngredientAtomKind.Chemical`
+//   (`4`) and fluids as `IngredientAtomKind.Fluid` (`2`), with amounts stored
+//   verbatim in millibuckets (`mB`, `1,000 mB = 1 bucket`).
+// - Stores total recipe energy in FE (`machine_base_energy_per_tick * ticks`,
+//   matching `recipes_pack.blood` and `factory.blood`) with
+//   `REC_FLAG_ENERGY_PER_TICK` unset (`0`), and sets display-only
+//   `energy_unit: "FE"` on every `MRCC` category.
+
+/// Display-only `MRCC` v1 energy unit label for Mekanism machine categories.
+pub const MEK_MRCC_ENERGY_UNIT: str = "FE"
+
+/// Number of `MRCC` v1 categories emitted by `build_mekanism_recipe_categories_mrcc`.
+pub const MEK_MRCC_CATEGORY_COUNT: u32 = 22u32
+
+/// Returns the canonical `xxh64` recipe ID hash used for built-in Mekanism recipe `id`
+/// in compact `MRC2` exports (`"mekanism:builtin/<id>"`).
+pub fn mek_builtin_recipe_id_hash(id: u32) -> u64 {
+    content.id_hash_full("mekanism:builtin/${id}")
+}
+
+priv fn mre_push_factory_workstations(mut ws: Vec<u64>, base_path: str, factory_type_idx: u8) {
+    ws.push(content.id_hash(MEK_NS, base_path))
+    let ftype: str = factory_type_name(factory_type_idx)
+    let ti: u8 = 0u8
+    while ti < 4u8 {
+        let p: str = "${tier_name(ti)}_${ftype}_factory"
+        ws.push(content.id_hash(MEK_NS, p))
+        ti += 1u8
+    }
+}
+
+priv fn mre_add_cat(
+    mut b: datapack.RecipeCategoryBuilder,
+    slug: str,
+    title_key: str,
+    title: str,
+    icon_path: str,
+    layout: str,
+    sort_order: i32,
+    factory_type_idx: Option<u8>,
+    alias_slug: str,
+) {
+    let def: datapack.RecipeCategoryDef = datapack.RecipeCategoryDef.new(
+        "mekanism:${slug}",
+        title_key,
+    )
+    def.title = title.clone()
+    def.icon = "mekanism:${icon_path}"
+    def.layout = layout.clone()
+    def.energy_unit = MEK_MRCC_ENERGY_UNIT
+    def.sort_order = sort_order
+    match factory_type_idx {
+        .Some(fi) => mre_push_factory_workstations(mut def.workstations, icon_path, fi),
+        .None => def.workstations.push(content.id_hash(MEK_NS, icon_path)),
+    }
+    if alias_slug.len() > 0u64 {
+        def.aliases.push(content.id_hash(MEK_NS, alias_slug))
+    }
+    let _ok: bool = b.add(def)
+}
+
+/// Builds the deterministic `MRCC` v1 category metadata chunk covering all 22
+/// Mekanism machine and conversion recipe categories (including all 4 factory
+/// tiers for the 9 factory-capable machines) with `energy_unit: "FE"`.
+pub fn build_mekanism_recipe_categories_mrcc() -> Vec<u8> {
+    let b: datapack.RecipeCategoryBuilder = datapack.RecipeCategoryBuilder.new()
+    // 9 factory-capable processing machines + 2 item-to-chemical conversion categories.
+    mre_add_cat(mut b, "smelting", "block.mekanism.energized_smelter", "Energized Smelter", "energized_smelter", "processing", 10i32, .Some(0u8), "")
+    mre_add_cat(mut b, "enriching", "block.mekanism.enrichment_chamber", "Enrichment Chamber", "enrichment_chamber", "processing", 20i32, .Some(1u8), "")
+    mre_add_cat(mut b, "crushing", "block.mekanism.crusher", "Crusher", "crusher", "processing", 30i32, .Some(2u8), "")
+    mre_add_cat(mut b, "metallurgic_infusing", "block.mekanism.metallurgic_infuser", "Metallurgic Infuser", "metallurgic_infuser", "chemical_processing", 40i32, .Some(7u8), "")
+    mre_add_cat(mut b, "infusion_conversion", "category.mekanism.infusion_conversion", "Infusion Conversion", "metallurgic_infuser", "chemical_processing", 45i32, .Some(7u8), "")
+    mre_add_cat(mut b, "sawing", "block.mekanism.precision_sawmill", "Precision Sawmill", "precision_sawmill", "processing", 50i32, .Some(8u8), "")
+    mre_add_cat(mut b, "combining", "block.mekanism.combiner", "Combiner", "combiner", "processing", 60i32, .Some(4u8), "")
+    mre_add_cat(mut b, "compressing", "block.mekanism.osmium_compressor", "Osmium Compressor", "osmium_compressor", "chemical_processing", 70i32, .Some(3u8), "")
+    mre_add_cat(mut b, "gas_conversion", "category.mekanism.gas_conversion", "Chemical Conversion", "osmium_compressor", "chemical_processing", 75i32, .Some(3u8), "")
+    mre_add_cat(mut b, "purifying", "block.mekanism.purification_chamber", "Purification Chamber", "purification_chamber", "chemical_processing", 80i32, .Some(5u8), "")
+    mre_add_cat(mut b, "injecting", "block.mekanism.chemical_injection_chamber", "Chemical Injection Chamber", "chemical_injection_chamber", "chemical_processing", 90i32, .Some(6u8), "")
+    // 5x ore-processing chemical stages.
+    mre_add_cat(mut b, "dissolution", "block.mekanism.chemical_dissolution_chamber", "Chemical Dissolution Chamber", "chemical_dissolution_chamber", "chemical_processing", 100i32, .None, "")
+    mre_add_cat(mut b, "washing", "block.mekanism.chemical_washer", "Chemical Washer", "chemical_washer", "chemical_processing", 110i32, .None, "")
+    mre_add_cat(mut b, "crystallizing", "block.mekanism.chemical_crystallizer", "Chemical Crystallizer", "chemical_crystallizer", "chemical_processing", 120i32, .None, "")
+    // Additional chemical and endgame machines (for merged datapack recipes).
+    mre_add_cat(mut b, "separating", "block.mekanism.electrolytic_separator", "Electrolytic Separator", "electrolytic_separator", "fluid_processing", 130i32, .None, "")
+    mre_add_cat(mut b, "rotary", "block.mekanism.rotary_condensentrator", "Rotary Condensentrator", "rotary_condensentrator", "fluid_processing", 140i32, .None, "")
+    mre_add_cat(mut b, "oxidizing", "block.mekanism.chemical_oxidizer", "Chemical Oxidizer", "chemical_oxidizer", "chemical_processing", 150i32, .None, "")
+    mre_add_cat(mut b, "chemical_infusing", "block.mekanism.chemical_infuser", "Chemical Infuser", "chemical_infuser", "chemical_processing", 160i32, .None, "infusing")
+    mre_add_cat(mut b, "reaction", "block.mekanism.pressurized_reaction_chamber", "Pressurized Reaction Chamber", "pressurized_reaction_chamber", "chemical_processing", 170i32, .None, "")
+    mre_add_cat(mut b, "centrifuging", "block.mekanism.isotopic_centrifuge", "Isotopic Centrifuge", "isotopic_centrifuge", "chemical_processing", 180i32, .None, "")
+    mre_add_cat(mut b, "activating", "block.mekanism.solar_neutron_activator", "Solar Neutron Activator", "solar_neutron_activator", "chemical_processing", 190i32, .None, "")
+    mre_add_cat(mut b, "nucleosynthesizing", "block.mekanism.antiprotonic_nucleosynthesizer", "Antiprotonic Nucleosynthesizer", "antiprotonic_nucleosynthesizer", "chemical_processing", 200i32, .None, "")
+    b.finish()
+}
+
+priv fn mre_put_item_hash(mut map: Map<u64, u64>, id_hash: u64) {
+    if id_hash == 0u64 { return }
+    if content.canonical_to_resource_key_bits(content.CanonicalKey.new(content.RES_KIND_ITEM, id_hash), 0u32) is .Some(bits) {
+        map.insert(bits, id_hash)
+    }
+}
+
+priv fn mre_put_mc_items(mut map: Map<u64, u64>, names: [str]) {
+    let i: u64 = 0u64
+    while i < names.len() {
+        mre_put_item_hash(mut map, content.id_hash(MC_NS, names[i]))
+        i += 1u64
+    }
+}
+
+/// Builds a lookup-only `ResourceKey.bits -> canonical xxh64("ns:path", 0)` map
+/// for every item, block, fluid, and chemical referenced by `build_mekanism_full_recipe_index()`.
+/// Never iterated, so emitted `MRC2` bytes stay strictly deterministic.
+priv fn mre_build_key_to_hash_map(mcnt: [u8]) -> Map<u64, u64> {
+    let map: Map<u64, u64> = Map.new<u64, u64>()
+    let ni: u32 = content.count_of(mcnt, content.TBL_ITEM)
+    let i: u32 = 0u32
+    while i < ni {
+        if content.item_at(mcnt, i) is .Some(it) {
+            mre_put_item_hash(mut map, it.id_hash)
+        }
+        i += 1u32
+    }
+    let nb: u32 = content.count_of(mcnt, content.TBL_BLOCK)
+    i = 0u32
+    while i < nb {
+        if content.block_at(mcnt, i) is .Some(bd) {
+            mre_put_item_hash(mut map, bd.id_hash)
+        }
+        i += 1u32
+    }
+    // Legacy/alias item IDs referenced in `recipes_pack.blood` when `mcnt` uses upstream-only names.
+    mre_put_item_hash(mut map, content.id_hash(MEK_NS, "enriched_obsidian"))
+    mre_put_item_hash(mut map, content.id_hash(MEK_NS, "upgrade_xp_containment"))
+    mre_put_item_hash(mut map, content.id_hash(MEK_NS, "polonium_pellet"))
+    mre_put_item_hash(mut map, content.id_hash(MEK_NS, "plutonium_pellet"))
+    mre_put_item_hash(mut map, content.id_hash(MEK_NS, "antimatter_pellet"))
+
+    // All Mekanism chemicals (`chemical_key(cid)` -> `xxh64(ns:path)`).
+    let cid: u16 = 1u16
+    while cid < CHEM_ALL_COUNT {
+        if chemical_registry_id_all(cid) is .Some(pair) {
+            let h: u64 = content.id_hash(pair.0, pair.1)
+            map.insert(chemical_key(cid).bits, h)
+            if content.canonical_to_resource_key_bits(content.CanonicalKey.new(content.RES_KIND_CHEMICAL, h), 0u32) is .Some(cb) {
+                map.insert(cb, h)
+            }
+        }
+        cid += 1u16
+    }
+
+    // Vanilla and Mekanism fluids (`fluid_key(fid)` -> `xxh64(ns:path)`).
+    let h_water: u64 = content.id_hash(MC_NS, "water")
+    map.insert(fluid_key(FLUID_WATER).bits, h_water)
+    let h_lava: u64 = content.id_hash(MC_NS, "lava")
+    map.insert(fluid_key(FLUID_LAVA).bits, h_lava)
+    let fid: u16 = 3u16
+    while fid <= 24u16 {
+        if fluid_registry_id(fid) is .Some(pair) {
+            let h: u64 = content.id_hash(pair.0, pair.1)
+            map.insert(fluid_key(fid).bits, h)
+        }
+        fid += 1u16
+    }
+
+    // Vanilla items referenced by `recipes_pack.blood` (including sawmill logs/planks and raw ore blocks).
+    let mc_a: [str; 64] = [
+        "ancient_debris", "apple", "baked_potato", "barrel", "basalt", "blackstone", "blaze_powder", "blaze_rod",
+        "bone", "bone_meal", "book", "bookshelf", "bread", "brown_mushroom", "bucket", "carrot",
+        "charcoal", "chest", "clay", "clay_ball", "coal", "coal_ore", "cobbled_deepslate", "cobblestone",
+        "copper_ingot", "copper_ore", "cracked_stone_bricks", "crafting_table", "crimson_nylium", "deepslate_coal_ore", "deepslate_copper_ore", "deepslate_diamond_ore",
+        "deepslate_emerald_ore", "deepslate_gold_ore", "deepslate_iron_ore", "deepslate_lapis_ore", "deepslate_redstone_ore", "diamond", "diamond_ore", "dirt",
+        "emerald", "emerald_ore", "experience_bottle", "furnace", "gilded_blackstone", "glass", "glowstone", "glowstone_dust",
+        "gold_ingot", "gold_ore", "gravel", "gunpowder", "iron_bars", "iron_ingot", "iron_ore", "jukebox",
+        "lapis_lazuli", "lapis_ore", "lava_bucket", "melon", "melon_slice", "mossy_cobblestone", "mossy_stone_bricks", "mycelium",
+    ]
+    let mc_b: [str; 64] = [
+        "nether_gold_ore", "nether_quartz_ore", "netherite_boots", "netherite_chestplate", "netherite_helmet", "netherite_ingot", "netherite_leggings", "netherite_scrap",
+        "netherrack", "note_block", "oak_door", "oak_fence_gate", "oak_planks", "oak_sapling", "oak_slab", "obsidian",
+        "podzol", "potato", "prismarine", "prismarine_shard", "pumpkin", "quartz", "quartz_block", "raw_copper",
+        "raw_copper_block", "raw_gold", "raw_gold_block", "raw_iron", "raw_iron_block", "red_mushroom", "red_sand", "red_sandstone",
+        "redstone", "redstone_block", "redstone_ore", "sand", "sandstone", "stick", "stone", "stone_bricks",
+        "string", "sugar_cane", "wheat", "wheat_seeds", "white_wool", "oak_log", "spruce_log", "birch_log",
+        "jungle_log", "acacia_log", "dark_oak_log", "mangrove_log", "cherry_log", "crimson_stem", "warped_stem", "spruce_planks",
+        "birch_planks", "jungle_planks", "acacia_planks", "dark_oak_planks", "mangrove_planks", "cherry_planks", "crimson_planks", "warped_planks",
+    ]
+    mre_put_mc_items(mut map, mc_a)
+    mre_put_mc_items(mut map, mc_b)
+    map
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mre_atom_kind_for_bits(bits: u64, is_tag: bool) -> u8 {
+    if is_tag {
+        return datapack.atom_kind_code(.Tag)
+    }
+    let raw: u8 = resource.key_kind_raw(resource.key_from_bits(bits))
+    if raw == resource.kind_to_u8(.Chemical) {
+        datapack.atom_kind_code(.Chemical)
+    } else if raw == resource.kind_to_u8(.Fluid) {
+        datapack.atom_kind_code(.Fluid)
+    } else {
+        datapack.atom_kind_code(.Item)
+    }
+}
+
+priv fn mre_resolve_hash(map: Map<u64, u64>, bits: u64, is_tag: bool) -> u64 {
+    if is_tag || bits == 0u64 {
+        return bits
+    }
+    match map.lookup(bits) {
+        .Some(h) => h,
+        .None => bits,
+    }
+}
+
+priv fn mre_type_hash_for_recipe(def: craft.RecipeDef, name: str) -> u64 {
+    if name.starts_with("infusion_conversion/") {
+        return content.id_hash(MEK_NS, "infusion_conversion")
+    }
+    if name.starts_with("gas_conversion/") {
+        return content.id_hash(MEK_NS, "gas_conversion")
+    }
+    if def.machine_type == MEK_RECIPE_MACHINE_CRAFTING {
+        return content.id_hash(MC_NS, "crafting_shaped")
+    }
+    if def.machine_type >= 1u32 && def.machine_type <= 24u32 {
+        if machine_kind_from_u8((def.machine_type - 1u32).to_u8()) is .Some(mk) {
+            let slug: str = match mk {
+                .EnergizedSmelter => "smelting",
+                .EnrichmentChamber => "enriching",
+                .Crusher => "crushing",
+                .MetallurgicInfuser => "metallurgic_infusing",
+                .PurificationChamber => "purifying",
+                .OsmiumCompressor => "compressing",
+                .ChemicalInjectionChamber => "injecting",
+                .Combiner => "combining",
+                .PrecisionSawmill => "sawing",
+                .ElectrolyticSeparator => "separating",
+                .RotaryCondensentrator => "rotary",
+                .ChemicalOxidizer => "oxidizing",
+                .ChemicalInfuser => "chemical_infusing",
+                .ChemicalDissolution => "dissolution",
+                .ChemicalWasher => "washing",
+                .ChemicalCrystallizer => "crystallizing",
+                .PressurizedReaction => "reaction",
+                .IsotopicCentrifuge => "centrifuging",
+                .SolarNeutronActivator => "activating",
+                _ => "processing",
+            }
+            return content.id_hash(MEK_NS, slug)
+        }
+    }
+    content.id_hash(MEK_NS, "processing")
+}
+
+@derive(Copy, Eq)
+priv struct MreStageRef {
+    pub id_hash: u64
+    pub src_idx: u32
+}
+
+@derive(Copy, Eq)
+priv struct MreCsrPair {
+    pub k: u64
+    pub v: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mre_clamp_u32(v: i64) -> u32 {
+    if v <= 0i64 {
+        0u32
+    } else if v >= 0xFFFF_FFFFi64 {
+        0xFFFF_FFFFu32
+    } else {
+        v.to_u32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mre_bps_to_q16(bps: u16) -> u16 {
+    if bps == 0u16 {
+        0u16
+    } else if bps >= 10000u16 {
+        datapack.CHANCE_FULL_Q16
+    } else {
+        let q: u64 = (bps.to_u64() * 65535u64 + 5000u64) / 10000u64
+        if q == 0u64 { 1u16 } else if q >= 65535u64 { 65534u16 } else { q.to_u16() }
+    }
+}
+
+priv fn mre_build_csr(mut pairs: Vec<MreCsrPair>) -> (Vec<u64>, Vec<u32>, Vec<u32>) {
+    if pairs.len() > 1u64 {
+        let ps = pairs.view_of_mut()
+        std.slice.sort_by(mut ps, |a: MreCsrPair, b: MreCsrPair| -> Ordering {
+            if a.k < b.k { Ordering.Less }
+            else if a.k > b.k { Ordering.Greater }
+            else if a.v < b.v { Ordering.Less }
+            else if a.v > b.v { Ordering.Greater }
+            else { Ordering.Equal }
+        })
+    }
+    let keys: Vec<u64> = Vec.new<u64>()
+    let offs: Vec<u32> = Vec.new<u32>()
+    let edges: Vec<u32> = Vec.with_capacity<u32>(pairs.len())
+    let n: u64 = pairs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let k: u64 = pairs[i].k
+        keys.push(k)
+        offs.push(edges.len().to_u32())
+        let has_prev: bool = false
+        let prev_v: u32 = 0u32
+        while i < n && pairs[i].k == k {
+            let v: u32 = pairs[i].v
+            if !has_prev || v != prev_v {
+                edges.push(v)
+                prev_v = v
+                has_prev = true
+            }
+            i += 1u64
+        }
+    }
+    offs.push(edges.len().to_u32())
+    (move keys, move offs, move edges)
+}
+
+/// Compiles `build_mekanism_full_recipe_index()` (`430` recipes) into a deterministic
+/// compact 64-byte-header `MRC2` blob with a trailing `MRCC` v1 category chunk,
+/// resolving Mekanism `ResourceKey` IDs against `mcnt`.
+pub fn build_mekanism_recipe_mrcp2_with_mcnt(mcnt: [u8]) -> Vec<u8> {
+    let idx: craft.RecipeIndex = build_mekanism_full_recipe_index()
+    let key_map: Map<u64, u64> = mre_build_key_to_hash_map(mcnt)
+    let src_n: u64 = idx.recipes.len()
+    let refs: Vec<MreStageRef> = Vec.with_capacity<MreStageRef>(src_n)
+    let i: u64 = 0u64
+    while i < src_n {
+        refs.push(MreStageRef {
+            id_hash: mek_builtin_recipe_id_hash(idx.recipes[i].id),
+            src_idx: i.to_u32(),
+        })
+        i += 1u64
+    }
+    if refs.len() > 1u64 {
+        let rs = refs.view_of_mut()
+        std.slice.sort_by(mut rs, |a: MreStageRef, b: MreStageRef| -> Ordering {
+            if a.id_hash < b.id_hash { Ordering.Less }
+            else if a.id_hash > b.id_hash { Ordering.Greater }
+            else { Ordering.Equal }
+        })
+    }
+
+    let recs: Vec<datapack.RecipeRecord> = Vec.with_capacity<datapack.RecipeRecord>(src_n)
+    let slots: Vec<datapack.RecipeIngredientSlot> = Vec.with_capacity<datapack.RecipeIngredientSlot>(src_n * 3u64)
+    let atoms: Vec<datapack.IngredientAtom> = Vec.with_capacity<datapack.IngredientAtom>(src_n * 3u64)
+    let outputs: Vec<datapack.RecipeOutput> = Vec.with_capacity<datapack.RecipeOutput>(src_n)
+    let shaped: Vec<datapack.ShapedPattern> = Vec.with_capacity<datapack.ShapedPattern>(64u64)
+    let in_pairs: Vec<MreCsrPair> = Vec.with_capacity<MreCsrPair>(src_n * 3u64)
+    let out_pairs: Vec<MreCsrPair> = Vec.with_capacity<MreCsrPair>(src_n)
+
+    let k_shaped: u8 = datapack.recipe_kind_code(.CraftingShaped)
+    let k_custom: u8 = datapack.recipe_kind_code(.Custom)
+    let has_prev: bool = false
+    let prev_id: u64 = 0u64
+
+    i = 0u64
+    while i < refs.len() {
+        let rf: MreStageRef = refs[i]
+        i += 1u64
+        if has_prev && rf.id_hash == prev_id { continue }
+        has_prev = true
+        prev_id = rf.id_hash
+
+        let su: u64 = rf.src_idx.to_u64()
+        let def: craft.RecipeDef = idx.recipes[su]
+        let name: str = if su < idx.names.len() { idx.names[su].clone() } else { "" }
+        let ridx: u32 = recs.len().to_u32()
+        let in_off: u32 = slots.len().to_u32()
+        let out_off: u32 = outputs.len().to_u32()
+        let is_shaped: bool = def.kind is .Shaped && def.machine_type == MEK_RECIPE_MACHINE_CRAFTING && def.in_len == 9u16
+        let sidx: u8 = 0u8
+        let shaped_idx: u32 = datapack.NO_SHAPED_PATTERN
+
+        if is_shaped {
+            let cells: [u32; 9] = [datapack.SHAPED_EMPTY_SLOT; 9]
+            let c: u64 = 0u64
+            while c < 9u64 {
+                let ing: craft.Ingredient = idx.ingredients[def.in_off.to_u64() + c]
+                if ing.key_or_tag != 0u64 && ing.count > 0i64 {
+                    let h: u64 = mre_resolve_hash(key_map, ing.key_or_tag, ing.is_tag)
+                    let ak: u8 = mre_atom_kind_for_bits(ing.key_or_tag, ing.is_tag)
+                    let af: u8 = if ing.reusable { datapack.ATOM_FLAG_CATALYST } else { 0u8 }
+                    let aoff: u32 = atoms.len().to_u32()
+                    atoms.push(datapack.IngredientAtom {
+                        id_hash: h, kind: ak, flags: af, pad: 0u16, count: mre_clamp_u32(ing.count),
+                    })
+                    slots.push(datapack.RecipeIngredientSlot {
+                        atom_off: aoff, atom_len: 1u16, slot_index: sidx, flags: 0u8,
+                    })
+                    in_pairs.push(MreCsrPair { k: h, v: ridx })
+                    cells[c] = sidx.to_u32()
+                    sidx += 1u8
+                }
+                c += 1u64
+            }
+            shaped_idx = shaped.len().to_u32()
+            shaped.push(datapack.ShapedPattern { grid_w: 3u8, grid_h: 3u8, slots: cells })
+        } else {
+            let k: u64 = 0u64
+            while k < def.in_len.to_u64() && sidx < 255u8 {
+                let ing: craft.Ingredient = idx.ingredients[def.in_off.to_u64() + k]
+                let h: u64 = mre_resolve_hash(key_map, ing.key_or_tag, ing.is_tag)
+                let ak: u8 = mre_atom_kind_for_bits(ing.key_or_tag, ing.is_tag)
+                let af: u8 = (if ing.reusable { datapack.ATOM_FLAG_CATALYST } else { 0u8 })
+                    | (if ing.match_meta { datapack.ATOM_FLAG_HAS_EXTRA } else { 0u8 })
+                let aoff: u32 = atoms.len().to_u32()
+                atoms.push(datapack.IngredientAtom {
+                    id_hash: h, kind: ak, flags: af, pad: 0u16, count: mre_clamp_u32(ing.count),
+                })
+                slots.push(datapack.RecipeIngredientSlot {
+                    atom_off: aoff, atom_len: 1u16, slot_index: sidx, flags: 0u8,
+                })
+                in_pairs.push(MreCsrPair { k: h, v: ridx })
+                sidx += 1u8
+                k += 1u64
+            }
+        }
+
+        let olen: u8 = 0u8
+        let ok_i: u64 = 0u64
+        while ok_i < def.out_len.to_u64() && olen < 255u8 {
+            let o: craft.Output = idx.outputs[def.out_off.to_u64() + ok_i]
+            let h: u64 = mre_resolve_hash(key_map, o.key, false)
+            let okind: u8 = mre_atom_kind_for_bits(o.key, false)
+            outputs.push(datapack.RecipeOutput {
+                id_hash: h,
+                count: mre_clamp_u32(o.count),
+                chance_q16: mre_bps_to_q16(o.chance_bps),
+                kind: okind,
+                flags: 0u8,
+            })
+            out_pairs.push(MreCsrPair { k: h, v: ridx })
+            olen += 1u8
+            ok_i += 1u64
+        }
+
+        // All built-in Mekanism recipes store total FE (base FE/t * duration_ticks),
+        // so REC_FLAG_ENERGY_PER_TICK stays unset (0).
+        recs.push(datapack.RecipeRecord {
+            recipe_id_hash: rf.id_hash,
+            type_hash: mre_type_hash_for_recipe(def, name),
+            in_off: in_off,
+            out_off: out_off,
+            shaped_idx: shaped_idx,
+            duration_ticks: def.duration_ticks,
+            energy_cost: mre_clamp_u32(def.energy_cost),
+            exp_bits: 0u32,
+            payload_off: 0u32,
+            payload_len: 0u32,
+            kind: if is_shaped { k_shaped } else { k_custom },
+            in_len: sidx,
+            out_len: olen,
+            flags: 0u8,
+            group_hash_lo: 0u32,
+        })
+    }
+
+    let (ok_keys, ok_offs, ok_edges): (Vec<u64>, Vec<u32>, Vec<u32>) = mre_build_csr(mut out_pairs)
+    let (ik_keys, ik_offs, ik_edges): (Vec<u64>, Vec<u32>, Vec<u32>) = mre_build_csr(mut in_pairs)
+
+    let rn: u64 = recs.len()
+    let sln: u64 = slots.len()
+    let an: u64 = atoms.len()
+    let on: u64 = outputs.len()
+    let shn: u64 = shaped.len()
+    let okn: u64 = ok_keys.len()
+    let oen: u64 = ok_edges.len()
+    let ikn: u64 = ik_keys.len()
+    let ien: u64 = ik_edges.len()
+
+    let payload_off: u64 = datapack.MRCP2_HEADER_BYTES
+        + rn * datapack.MRCP2_RECIPE_BYTES
+        + sln * datapack.MRCP2_SLOT_BYTES
+        + an * datapack.MRCP2_ATOM_BYTES
+        + on * datapack.MRCP2_OUTPUT_BYTES
+        + shn * datapack.MRCP2_SHAPED_BYTES
+        + okn * 8u64
+        + (okn + 1u64) * 4u64
+        + oen * 4u64
+        + ikn * 8u64
+        + (ikn + 1u64) * 4u64
+        + ien * 4u64
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_off)
+    out.push_u32_le(datapack.MRCP2_MAGIC)
+    out.push_u32_le(datapack.MRCP2_VERSION)
+    out.push_u32_le(rn.to_u32())
+    out.push_u32_le(sln.to_u32())
+    out.push_u32_le(an.to_u32())
+    out.push_u32_le(on.to_u32())
+    out.push_u32_le(shn.to_u32())
+    out.push_u32_le(okn.to_u32())
+    out.push_u32_le(oen.to_u32())
+    out.push_u32_le(ikn.to_u32())
+    out.push_u32_le(ien.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(wire.MC_26_4_1)
+    out.push_u32_le(datapack.MRCP2_HEADER_BYTES.to_u32())
+    out.push_u32_le(payload_off.to_u32())
+
+    i = 0u64
+    while i < rn {
+        let r: datapack.RecipeRecord = recs[i]
+        out.push_u64_le(r.recipe_id_hash)
+        out.push_u64_le(r.type_hash)
+        out.push_u32_le(r.in_off)
+        out.push_u32_le(r.out_off)
+        out.push_u32_le(r.shaped_idx)
+        out.push_u32_le(r.duration_ticks)
+        out.push_u32_le(r.energy_cost)
+        out.push_u32_le(r.exp_bits)
+        out.push_u32_le(r.payload_off)
+        out.push_u32_le(r.payload_len)
+        out.push_byte(r.kind)
+        out.push_byte(r.in_len)
+        out.push_byte(r.out_len)
+        out.push_byte(r.flags)
+        out.push_u32_le(r.group_hash_lo)
+        i += 1u64
+    }
+    i = 0u64
+    while i < sln {
+        let s: datapack.RecipeIngredientSlot = slots[i]
+        out.push_u32_le(s.atom_off)
+        out.push_u16_le(s.atom_len)
+        out.push_byte(s.slot_index)
+        out.push_byte(s.flags)
+        i += 1u64
+    }
+    i = 0u64
+    while i < an {
+        let a: datapack.IngredientAtom = atoms[i]
+        out.push_u64_le(a.id_hash)
+        out.push_byte(a.kind)
+        out.push_byte(a.flags)
+        out.push_u16_le(a.pad)
+        out.push_u32_le(a.count)
+        i += 1u64
+    }
+    i = 0u64
+    while i < on {
+        let o: datapack.RecipeOutput = outputs[i]
+        out.push_u64_le(o.id_hash)
+        out.push_u32_le(o.count)
+        out.push_u16_le(o.chance_q16)
+        out.push_byte(o.kind)
+        out.push_byte(o.flags)
+        i += 1u64
+    }
+    i = 0u64
+    while i < shn {
+        let p: datapack.ShapedPattern = shaped[i]
+        out.push_byte(p.grid_w)
+        out.push_byte(p.grid_h)
+        out.push_u16_le(0u16)
+        let k: u64 = 0u64
+        while k < 9u64 {
+            out.push_u32_le(p.slots[k])
+            k += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < okn { out.push_u64_le(ok_keys[i]); i += 1u64 }
+    i = 0u64
+    while i <= okn { out.push_u32_le(ok_offs[i]); i += 1u64 }
+    i = 0u64
+    while i < oen { out.push_u32_le(ok_edges[i]); i += 1u64 }
+    i = 0u64
+    while i < ikn { out.push_u64_le(ik_keys[i]); i += 1u64 }
+    i = 0u64
+    while i <= ikn { out.push_u32_le(ik_offs[i]); i += 1u64 }
+    i = 0u64
+    while i < ien { out.push_u32_le(ik_edges[i]); i += 1u64 }
+
+    let base: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let mrcc: Vec<u8> = build_mekanism_recipe_categories_mrcc()
+    match datapack.mrcp2_attach_categories(base.view_of(), mrcc.view_of()) {
+        .Some(attached) => attached,
+        .None => base,
+    }
+}
+
+/// Compiles the full Mekanism recipe catalog (`430` recipes) into a deterministic
+/// compact 64-byte-header `MRC2` blob with a trailing `MRCC` v1 category chunk.
+pub fn build_mekanism_recipe_mrcp2() -> Vec<u8> {
+    let mcnt: Vec<u8> = mpb_build_mcnt_blob()
+    build_mekanism_recipe_mrcp2_with_mcnt(mcnt.view_of())
+}

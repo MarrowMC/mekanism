@@ -957,7 +957,7 @@ priv layer MiatBudgetDropWorldWrite(
         marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
     }
     fn mark_section_dirty(_dim: i32, _sx: i32, _sy: i32, _sz: i32) {}
-    fn open_screen(_player_id: u32, _screen_id: u16, _dim: i32, _x: i32, _y: i32, _z: i32) -> bool { false }
+    fn open_screen(_player_id: u32, _screen_id: u16, _dim: i32, _x: i32, _y: i32, _z: i32, _flags: u32) -> bool { false }
     fn player_effect(_pid: u64, _eh: u64, _dur: i32, _amp: u8, _amb: bool, _show: bool) -> bool { false }
     fn component_intern(meta_id: u32, payload: [u8]) -> bool {
         marrow.component_intern_args_valid(meta_id, payload.len())
@@ -2468,7 +2468,7 @@ priv layer MiatTransientDropWorldWrite(
         marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
     }
     fn mark_section_dirty(_dim: i32, _sx: i32, _sy: i32, _sz: i32) {}
-    fn open_screen(_player_id: u32, _screen_id: u16, _dim: i32, _x: i32, _y: i32, _z: i32) -> bool { false }
+    fn open_screen(_player_id: u32, _screen_id: u16, _dim: i32, _x: i32, _y: i32, _z: i32, _flags: u32) -> bool { false }
     fn player_effect(_pid: u64, _eh: u64, _dur: i32, _amp: u8, _amb: bool, _show: bool) -> bool { false }
     fn component_intern(meta_id: u32, payload: [u8]) -> bool {
         marrow.component_intern_args_valid(meta_id, payload.len())

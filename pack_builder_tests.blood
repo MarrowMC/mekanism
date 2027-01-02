@@ -508,11 +508,14 @@ test "build_mekanism_mcnt_clot verifies BLAKE3 digest, MSHP, MSH2, MBSP, and MRC
     let .Some(be) = content.msh2_read_box(mcnt, oe, 0u32) else { assert false; return }
     assert bn != bs && bn != be && bs != be
 
-    // Embedded MRCP v2 recipe graph (`SECT_RECIPE_GRAPH = 11`).
+    // Embedded compact MRC2 + MRCC v1 recipe graph (`SECT_RECIPE_GRAPH = 11`).
     assert pack.section_elem_count(raw, pack.SECT_RECIPE_GRAPH) == MEK_RECIPE_COUNT_FULL_TOTAL
     let mrcp = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
-    assert craft.verify_mrcp(mrcp).is_ok()
-    let .Ok(rv) = craft.MrcpView.open(mrcp) else { assert false; return }
+    assert datapack.verify_mrcp2(mrcp)
+    assert (datapack.mrcp2_flags(mrcp) & datapack.MRCP2_FLAG_HAS_CATEGORIES) != 0u32
+    assert datapack.verify_mrcc(datapack.mrcp2_category_chunk(mrcp))
+    let .Ok(rv) = craft.MrcpView.open_any(mrcp) else { assert false; return }
+    assert craft.MrcpView.is_compact(rv)
     assert craft.MrcpView.recipe_count(rv) == MEK_RECIPE_COUNT_FULL_TOTAL
 
     // Key MSHP boxes (including laser_tractor_beam matching laser_amplifier).
@@ -1009,15 +1012,119 @@ test "mek_transmitter_quad_count satisfies zero-allocation budget across all kin
     assert total == 111_360u64
 }
 test "build_mekanism_mcnt_clot_with_datapack round-trips compact MRC2 and custom MTAG" {
-    // Default companion clot opens via `MrcpView.open_any` as signed 128-byte MRCP v2.
+    // Default companion clot opens via `MrcpView.open_any` as compact 64-byte MRC2 + MRCC v1.
     let def_clot: Vec<u8> = build_mekanism_mcnt_clot()
     let def_mrcp: [u8] = pack.section_slice(def_clot.view_of(), pack.SECT_RECIPE_GRAPH)
     let .Ok(def_v) = craft.MrcpView.open_any(def_mrcp) else { assert false; return }
-    assert !craft.MrcpView.is_compact(def_v)
+    assert craft.MrcpView.is_compact(def_v)
     assert craft.MrcpView.recipe_count(def_v) == MEK_RECIPE_COUNT_FULL_TOTAL
     let def_idx: MekRecipeIndex = MekRecipeIndex.new()
     let .Some(def_rep) = load_mekanism_clot_into(def_clot.view_of(), mut def_idx) else { assert false; return }
     assert def_rep.loaded_recipes == MEK_RECIPE_COUNT_FULL_TOTAL && def_rep.dropped_recipes == 0u32
+
+    // #80: MRCC v1 categories, factory workstations, Chemical/Fluid typed atoms (mB), and energy semantics.
+    let def_mcnt: [u8] = content.clot_content_defs(def_clot.view_of())
+    assert (datapack.mrcp2_flags(def_mrcp) & datapack.MRCP2_FLAG_HAS_CATEGORIES) != 0u32
+    let def_mrcc: [u8] = datapack.mrcp2_category_chunk(def_mrcp)
+    assert def_mrcc.len() > 0u64 && datapack.verify_mrcc(def_mrcc)
+    assert craft.MrcpView.category_count(def_v) == MEK_MRCC_CATEGORY_COUNT
+    let ci: u32 = 0u32
+    while ci < MEK_MRCC_CATEGORY_COUNT {
+        let .Some(cat) = craft.MrcpView.category_at(def_v, def_mrcp, ci) else { assert false; return }
+        assert content.find_block(def_mcnt, cat.icon_hash).is_some()
+        assert cat.workstation_count >= 1u16
+        assert craft.MrcpView.category_title_bytes(def_v, def_mrcp, ci).len() > 0u64
+        assert craft.MrcpView.category_title_key_bytes(def_v, def_mrcp, ci).len() > 0u64
+        assert std.bytes.eq(craft.MrcpView.category_energy_unit_bytes(def_v, def_mrcp, ci), "FE")
+        let wi: u16 = 0u16
+        while wi < cat.workstation_count {
+            let .Some(wh) = craft.MrcpView.category_workstation_at(def_v, def_mrcp, ci, wi) else { assert false; return }
+            assert content.find_block(def_mcnt, wh).is_some()
+            wi += 1u16
+        }
+        ci += 1u32
+    }
+    // Crusher includes base machine + 4 factory tiers; chemical_infusing aliases mekanism:infusing.
+    let .Some(cr_ci) = craft.MrcpView.find_category(def_v, def_mrcp, content.id_hash(MEK_NS, "crushing")) else { assert false; return }
+    let .Some(cr_cat) = craft.MrcpView.category_at(def_v, def_mrcp, cr_ci) else { assert false; return }
+    assert cr_cat.workstation_count == 5u16
+    assert craft.MrcpView.category_workstation_at(def_v, def_mrcp, cr_ci, 0u16) == .Some(content.id_hash(MEK_NS, "crusher"))
+    assert craft.MrcpView.category_workstation_at(def_v, def_mrcp, cr_ci, 1u16) == .Some(content.id_hash(MEK_NS, "basic_crushing_factory"))
+    assert craft.MrcpView.category_workstation_at(def_v, def_mrcp, cr_ci, 4u16) == .Some(content.id_hash(MEK_NS, "ultimate_crushing_factory"))
+    assert craft.MrcpView.find_category_or_alias(def_v, def_mrcp, content.id_hash(MEK_NS, "infusing"))
+        == craft.MrcpView.find_category(def_v, def_mrcp, content.id_hash(MEK_NS, "chemical_infusing"))
+
+    // Every custom recipe matches an MRCC category; all 430 built-ins store total FE (not per-tick);
+    // chemical and fluid atoms decode with exact kinds and verbatim mB counts, and zero raw ResourceKey bits leak.
+    let chem_ins: u32 = 0u32
+    let chem_outs: u32 = 0u32
+    let fluid_ins: u32 = 0u32
+    let saw_diss_acid: bool = false
+    let saw_wash_water: bool = false
+    let h_acid: u64 = content.id_hash(MEK_NS, "sulfuric_acid")
+    let h_dirty_osm: u64 = content.id_hash(MEK_NS, "dirty_osmium")
+    let h_water: u64 = content.id_hash(MC_NS, "water")
+    let ri80: u32 = 0u32
+    while ri80 < MEK_RECIPE_COUNT_FULL_TOTAL {
+        let .Some(r) = craft.MrcpView.recipe_at(def_v, def_mrcp, ri80) else { assert false; return }
+        assert !craft.MrcpView.recipe_is_energy_per_tick(def_v, def_mrcp, ri80)
+        if r.recipe_type == craft.MRCP_TYPE_CUSTOM {
+            assert craft.MrcpView.find_category(def_v, def_mrcp, r.cat_hash).is_some()
+        }
+        let ii: u32 = 0u32
+        while ii < r.in_len.to_u32() {
+            let .Some(ti) = craft.MrcpView.ingredient_alt_typed_at(def_v, def_mrcp, r.in_off + ii, 0u16) else { assert false; return }
+            assert (ti.key_or_tag & 0xFFFF_FFFFu64) != 0u64
+            if ti.kind == .Chemical {
+                chem_ins += 1u32
+                if ti.key_or_tag == h_acid && ti.count == 100i64 { saw_diss_acid = true }
+            } else if ti.kind == .Fluid {
+                fluid_ins += 1u32
+                if ti.key_or_tag == h_water && ti.count == 1000i64 { saw_wash_water = true }
+            }
+            ii += 1u32
+        }
+        let oi: u32 = 0u32
+        while oi < r.out_len.to_u32() {
+            let .Some(to) = craft.MrcpView.output_typed_at(def_v, def_mrcp, r.out_off + oi) else { assert false; return }
+            assert (to.key & 0xFFFF_FFFFu64) != 0u64
+            if to.kind == .Chemical {
+                chem_outs += 1u32
+                if to.key == h_dirty_osm { assert to.count == 1000i64 || to.count == 6000i64 }
+            }
+            oi += 1u32
+        }
+        ri80 += 1u32
+    }
+    assert chem_ins > 0u32 && chem_outs > 0u32 && fluid_ins == 7u32
+    assert saw_diss_acid && saw_wash_water
+    assert datapack.mrcp2_recipes_for_input_count(def_mrcp, h_acid) == 28u32
+    // Verify typed Chemical output round-tripped through MekRecipeIndex.load_mrcp.
+    let loaded_chem_outs: u32 = 0u32
+    let toi: u64 = 0u64
+    while toi < def_idx.typed_outputs.len() {
+        if def_idx.typed_outputs[toi].res_kind == content.RES_KIND_CHEMICAL { loaded_chem_outs += 1u32 }
+        toi += 1u64
+    }
+    assert loaded_chem_outs == chem_outs
+
+    // Verify external compact MRC2 recipe with energy_per_tick sets REC_FLAG_ENERGY_PER_TICK
+    // and MekRecipeIndex.load_mrcp scales it to total FE (energy_per_tick * duration_ticks).
+    let pt_rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_26_4_1)
+    let pt_warns: Vec<str> = Vec.new<str>()
+    let pt_empty_mods: [u64; 0] = []
+    let pt_empty_mtag: [u8; 0] = []
+    assert pt_rc.add_json(
+        "mekanism:test_per_tick_crush",
+        r#"{"type":"mekanism:crushing","duration_ticks":50,"energy_per_tick":20,"input":{"item":"minecraft:cobblestone"},"output":{"id":"minecraft:gravel","count":1}}"#,
+        pt_empty_mods, pt_empty_mtag, mut pt_warns,
+    )
+    let pt_raw: Vec<u8> = pt_rc.finish()
+    let .Ok(pt_v) = craft.MrcpView.open_any(pt_raw.view_of()) else { assert false; return }
+    assert craft.MrcpView.recipe_is_energy_per_tick(pt_v, pt_raw.view_of(), 0u32)
+    let pt_idx: MekRecipeIndex = MekRecipeIndex.new()
+    let .Ok(pt_rep) = MekRecipeIndex.load_mrcp(mut pt_idx, pt_raw.view_of()) else { assert false; return }
+    assert pt_rep.loaded_recipes == 1u32 && pt_idx.index.recipes[0u64].energy_cost == 1000i64
 
     // Build compact MRC2 (5 recipes) + MTAG (4 custom-registry tags + 1 item tag).
     let tc: datapack.TagCompiler = datapack.TagCompiler.new()

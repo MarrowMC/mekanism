@@ -1918,9 +1918,9 @@ priv fn mpb_build_mcnt_clot_builder(mcnt_view: [u8]) -> pack.ClotBuilder {
 ///   `assets/mekanismgenerators/lang/en_us.json`, and `SECT_LOCALIZATION` unshadowed.
 pub fn build_mekanism_mcnt_clot() -> Vec<u8> {
     let mcnt = mpb_build_mcnt_blob()
-    let mrcp = build_mekanism_recipe_mrcp()
+    let mrcp = build_mekanism_recipe_mrcp2_with_mcnt(mcnt.view_of())
     let clot = mpb_build_mcnt_clot_builder(mcnt.view_of())
-    clot.set_section_bytes(pack.SECT_RECIPE_GRAPH, MEK_RECIPE_COUNT_FULL_TOTAL, mrcp.view_of())
+    clot.set_section_bytes(pack.SECT_RECIPE_GRAPH, datapack.mrcp2_recipe_count(mrcp.view_of()), mrcp.view_of())
     clot.finish()
 }
 
